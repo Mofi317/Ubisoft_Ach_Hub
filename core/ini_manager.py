@@ -12,6 +12,8 @@ Optional key/section restriction checking is opt-in via `enforce_restrictions=Tr
 
 from __future__ import annotations
 
+import codecs
+import locale
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,7 +22,6 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from core.atomic_io import (
     atomic_copy_file,
     atomic_write_text as _core_atomic_write_text,
-    clear_readonly_attribute as _clear_readonly_attr,
 )
 
 _SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:[;#].*)?$")
@@ -91,13 +92,76 @@ def is_restricted_ini_item(section: Optional[str], key: Optional[str] = None) ->
     return None
 
 
-def _atomic_write_text(path: Path, text: str, create_backup: bool = False) -> Path:
+def _looks_like_cp1256_arabic(raw: bytes) -> bool:
+    """Detect contiguous Windows-1256 Arabic letter byte runs (0xC1..0xDA, 0xE1..0xED)."""
+    run = 0
+    for b in raw:
+        if (0xC1 <= b <= 0xDA) or (0xE1 <= b <= 0xED):
+            run += 1
+            if run >= 2:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def read_text_preserving_encoding(
+    path: Path,
+    encoding: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Read an INI file without `errors='replace'`, detecting and preserving its encoding.
+
+    Tries UTF-8 BOM, UTF-16 BOM, strict UTF-8, then Windows ANSI encodings (`cp1256` for
+    Arabic runs, preferred OS encoding, `cp1252`, `latin-1`) so non-UTF8 INI files are
+    never corrupted with `U+FFFD` replacement characters.
+    """
+    raw = Path(path).read_bytes()
+    if encoding:
+        return raw.decode(encoding), encoding
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16"), "utf-16"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        pass
+
+    preferred = (locale.getpreferredencoding(False) or "").strip().lower()
+    candidates: List[str] = []
+    if _looks_like_cp1256_arabic(raw):
+        candidates.append("cp1256")
+    if preferred and preferred not in ("utf-8", "utf8", "ascii", "ansi_x3.4-1968"):
+        if preferred not in candidates:
+            candidates.append(preferred)
+    for enc in ("cp1252", "cp1256", "latin-1"):
+        if enc not in candidates:
+            candidates.append(enc)
+
+    for enc in candidates:
+        try:
+            return raw.decode(enc), enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("latin-1"), "latin-1"
+
+
+def _atomic_write_text(
+    path: Path,
+    text: str,
+    create_backup: bool = False,
+    encoding: str = "utf-8",
+) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     if create_backup and target.is_file():
         bak = target.with_suffix(target.suffix + ".bak")
         atomic_copy_file(target, bak, prefix=".inibak_")
-    return _core_atomic_write_text(target, text, prefix=".ini_")
+    try:
+        return _core_atomic_write_text(target, text, prefix=".ini_", encoding=encoding)
+    except UnicodeEncodeError:
+        # Fallback to UTF-8 only if newly edited text contains characters outside the original ANSI codepage
+        return _core_atomic_write_text(target, text, prefix=".ini_", encoding="utf-8")
 
 
 @dataclass
@@ -112,13 +176,14 @@ class _IniLine:
 
 
 class IniDocument:
-    """Line-preserving INI representation that keeps comments and untouched entries intact."""
+    """Line-preserving INI representation that keeps comments, untouched entries, and encoding intact."""
 
-    def __init__(self, lines: Optional[List[_IniLine]] = None) -> None:
+    def __init__(self, lines: Optional[List[_IniLine]] = None, encoding: str = "utf-8") -> None:
         self._lines: List[_IniLine] = list(lines) if lines else []
+        self.encoding: str = encoding
 
     @classmethod
-    def parse(cls, text: str) -> "IniDocument":
+    def parse(cls, text: str, *, encoding: str = "utf-8") -> "IniDocument":
         parsed: List[_IniLine] = []
         current_section: Optional[str] = None
         cleaned_text = text.lstrip("\ufeff")
@@ -148,11 +213,12 @@ class IniDocument:
                 )
                 continue
             parsed.append(_IniLine(kind="raw", raw=raw_line, section=current_section))
-        return cls(parsed)
+        return cls(parsed, encoding=encoding)
 
     @classmethod
-    def from_file(cls, path: Path) -> "IniDocument":
-        return cls.parse(Path(path).read_text(encoding="utf-8-sig", errors="replace"))
+    def from_file(cls, path: Path, *, encoding: Optional[str] = None) -> "IniDocument":
+        text, detected_enc = read_text_preserving_encoding(Path(path), encoding=encoding)
+        return cls.parse(text, encoding=detected_enc)
 
     def to_text(self) -> str:
         out: List[str] = []
@@ -428,8 +494,9 @@ def validate_ini_file(
     p = Path(path)
     if not p.is_file():
         return IniValidationResult(valid=False, errors=[f"INI file not found: {p}"])
+    text, _enc = read_text_preserving_encoding(p)
     return validate_ini_text(
-        p.read_text(encoding="utf-8-sig", errors="replace"),
+        text,
         required_sections=required_sections,
         allowed_values=allowed_values,
         enforce_restrictions=enforce_restrictions,
@@ -480,8 +547,8 @@ class IniManager:
 
         return self.save(doc, target, create_backup=False, enforce_restrictions=enforce)
 
-    def load(self, path: Path) -> IniDocument:
-        return IniDocument.from_file(Path(path))
+    def load(self, path: Path, *, encoding: Optional[str] = None) -> IniDocument:
+        return IniDocument.from_file(Path(path), encoding=encoding)
 
     def save(
         self,
@@ -497,7 +564,12 @@ class IniManager:
             raise RestrictedIniKeyError("; ".join(validation.errors))
         if not validation.valid:
             raise IniValidationError("; ".join(validation.errors))
-        return _atomic_write_text(Path(path), text, create_backup=create_backup)
+        return _atomic_write_text(
+            Path(path),
+            text,
+            create_backup=create_backup,
+            encoding=getattr(doc, "encoding", "utf-8") or "utf-8",
+        )
 
     def edit_entries(
         self,
@@ -572,10 +644,12 @@ class IniManager:
             raise RestrictedIniKeyError("; ".join(validation.errors))
         if not validation.valid:
             raise IniValidationError("; ".join(validation.errors))
+        text, detected_enc = read_text_preserving_encoding(src)
         return _atomic_write_text(
             Path(export_path),
-            src.read_text(encoding="utf-8-sig", errors="replace"),
+            text,
             create_backup=False,
+            encoding=detected_enc,
         )
 
 

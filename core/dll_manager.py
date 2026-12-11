@@ -12,12 +12,14 @@ Optional filename restriction checking is opt-in via `enforce_restrictions=True`
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.atomic_io import quarantine_corrupt_file
 from core.detector import detect_pe_arch, inspect_pe_file, scan_game_folder
 from core.file_deployer import (
     ConfirmCallback,
@@ -29,6 +31,8 @@ from core.file_deployer import (
     compute_sha256,
     is_protected_drm_loader,
 )
+
+_LOGGER = logging.getLogger("ubisoft_ach_hub")
 
 
 class DLLValidationError(ValueError):
@@ -146,10 +150,31 @@ class DLLManager:
         if not self.history_path.is_file():
             return []
         try:
-            data = json.loads(self.history_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
+            data = json.loads(self.history_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            backup = quarantine_corrupt_file(self.history_path, move=True)
+            warn = (
+                f"[DLLManager] Corrupt dll_history.json at '{self.history_path}' ({exc}); "
+                f"quarantined to '{backup}'."
+            )
+            _LOGGER.warning(warn)
+            self._emit_log(warn)
             return []
+        except OSError as exc:
+            warn = f"[DLLManager] Could not read dll_history.json at '{self.history_path}': {exc}"
+            _LOGGER.warning(warn)
+            self._emit_log(warn)
+            return []
+        if not isinstance(data, list):
+            backup = quarantine_corrupt_file(self.history_path, move=True)
+            warn = (
+                f"[DLLManager] Invalid dll_history.json root type ({type(data).__name__}); "
+                f"quarantined to '{backup}'."
+            )
+            _LOGGER.warning(warn)
+            self._emit_log(warn)
+            return []
+        return data
 
     def _append_history(self, rec: DLLDeploymentRecord) -> None:
         history = self._load_history_raw()
@@ -328,6 +353,27 @@ class DLLManager:
             dry_run=dry_run,
             confirmed=True,  # Confirmation enforced above with DLL-specific prompt
         )
+
+        if not dry_run and deploy_res.status != "completed":
+            fail_rec = DLLDeploymentRecord(
+                deployment_id=f"dll_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:8]}",
+                timestamp=_utc_iso(),
+                action=action,
+                source_path=str(validation.source_dll.resolve()),
+                target_path=str(validation.target_path),
+                dll_arch=validation.dll_arch,
+                target_arch=validation.target_arch,
+                deployed_sha256=None,
+                previous_sha256=validation.existing_sha256,
+                backup_id=deploy_res.backup_entry.backup_id if deploy_res.backup_entry else None,
+                status="failed",
+                notes=deploy_res.message or f"Deployment failed with status={deploy_res.status}",
+            )
+            self._append_history(fail_rec)
+            self._emit_log(
+                f"[DLLManager] FAILED {action.upper()} {validation.target_path.name}: {fail_rec.notes}"
+            )
+            raise OSError(fail_rec.notes)
 
         rec = DLLDeploymentRecord(
             deployment_id=f"dll_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:8]}",

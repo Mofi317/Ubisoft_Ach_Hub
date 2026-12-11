@@ -11,7 +11,10 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$AppVersion = "1.0.1"
+$AppVersion = (python -c "from core.version import __version__; print(__version__)").Trim()
+if ($LASTEXITCODE -ne 0 -or -not $AppVersion) {
+    throw "Could not read __version__ from core/version.py"
+}
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host "[1/4] Running unit tests (pytest)..." -ForegroundColor Cyan

@@ -15,13 +15,13 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
+from core.atomic_io import atomic_write_text as _core_atomic_write_text
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer
 from core.gse_writer import GSESavesWriter, WriteResult
 from core.mapper import get_achievement_metadata, load_custom_mappings_for_game, map_achievement_id
@@ -40,7 +40,7 @@ from core.pe_detector import (
     parse_pe,
     validate_ubiapi_dll,
 )
-from core.runtime_paths import PROJECT_ROOT, RuntimePaths
+from core.runtime_paths import DATA_ROOT, PROJECT_ROOT, RuntimePaths, get_writable_data_dir
 
 from .base import BaseAdapter, LogCallback
 
@@ -70,7 +70,7 @@ REG_QWORD = 11
 _SUPPORTED_REG_TYPES = frozenset({REG_SZ, REG_BINARY, REG_DWORD, REG_QWORD})
 
 DEFAULT_LUMAPLAY_ACCOUNT_ID = "c91c91c9-1c91-c91c-91c9-1c91c91c91c9"
-DEFAULT_LUMAPLAY_BACKUP_DIR = PROJECT_ROOT / "deploy_backups" / "lumaplay"
+DEFAULT_LUMAPLAY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "lumaplay"
 
 
 def is_unlocked_registry_value(val_data: Any, val_type: Optional[int] = None) -> bool:
@@ -1101,25 +1101,7 @@ def generate_lumaplay_ini(
 
 
 def _atomic_write_text_clearing_readonly(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        try:
-            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
-    fd, tmp_name = tempfile.mkstemp(prefix=".lumaplay_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    _core_atomic_write_text(target, content, prefix=".lumaplay_")
 
 
 def deploy_lumaplay_runtime(
@@ -1146,7 +1128,11 @@ def deploy_lumaplay_runtime(
     """
     folder = Path(game_dir)
     rp = runtime_paths or RuntimePaths.from_root(PROJECT_ROOT)
-    effective_backup_root = Path(backup_root) if backup_root is not None else DEFAULT_LUMAPLAY_BACKUP_DIR
+    effective_backup_root = (
+        Path(backup_root)
+        if backup_root is not None
+        else (get_writable_data_dir() / "deploy_backups" / "lumaplay")
+    )
 
     inspection = inspect_game_folder(folder, main_exe=main_exe)
     report = LumaPlayDeploymentReport(
@@ -1349,7 +1335,7 @@ def rollback_lumaplay_deployment(
 ) -> List[str]:
     """Roll back a LumaPlayDeploymentReport by restoring backups and removing newly created files."""
     errors: List[str] = []
-    backup_root = report.backup_root or DEFAULT_LUMAPLAY_BACKUP_DIR
+    backup_root = report.backup_root or (get_writable_data_dir() / "deploy_backups" / "lumaplay")
     deployer = FileDeployer(
         backup_root=backup_root,
         enforce_restrictions=False,
@@ -1357,9 +1343,12 @@ def rollback_lumaplay_deployment(
     )
 
     for entry in reversed(report.backups):
-        res = deployer.restore_backup(entry.backup_id, confirmed=True)
-        if res.status != "completed":
-            errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+        try:
+            res = deployer.restore_backup(entry.backup_id, confirmed=True)
+            if res.status != "completed":
+                errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+        except Exception as exc:
+            errors.append(f"Restore error for {entry.original_path} ({entry.backup_id}): {exc}")
 
     for created in reversed(report.created_files):
         if created.exists():

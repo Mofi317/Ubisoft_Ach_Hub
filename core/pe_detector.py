@@ -24,10 +24,12 @@ external dependencies:
 
 from __future__ import annotations
 
+import mmap
+import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 # PE constants
 PE_MACHINE_X86 = 0x014C
@@ -622,21 +624,14 @@ def _parse_version_resource(
     return _parse_vs_versioninfo(version_blob)
 
 
-def parse_pe(file_path: Path | str) -> ParsedPE:
-    """Parse a Windows PE32 / PE32+ file using only Python's standard `struct` module."""
-    target = Path(file_path)
-    if not target.is_file():
-        return ParsedPE(path=target, is_pe=False, error="File does not exist.")
-    try:
-        data = target.read_bytes()
-    except OSError as exc:
-        return ParsedPE(path=target, is_pe=False, error=str(exc))
-
-    if len(data) < 0x40 or data[:2] != b"MZ":
+def _parse_pe_buffer(target: Path, data: Any) -> ParsedPE:
+    """Parse a Windows PE32 / PE32+ buffer (`bytes` or read-only `mmap`)."""
+    data_len = len(data)
+    if data_len < 0x40 or data[:2] != b"MZ":
         return ParsedPE(path=target, is_pe=False, error="Missing MZ DOS header.")
 
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
-    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+    if pe_off + 24 > data_len or data[pe_off : pe_off + 4] != b"PE\x00\x00":
         return ParsedPE(path=target, is_pe=False, error="Missing PE signature.")
 
     machine, num_sections, timestamp, _sym_ptr, _num_syms, opt_size, characteristics = (
@@ -651,7 +646,7 @@ def parse_pe(file_path: Path | str) -> ParsedPE:
     is_dll = bool(characteristics & IMAGE_FILE_DLL)
 
     opt_off = pe_off + 24
-    if opt_size < 2 or opt_off + opt_size > len(data):
+    if opt_size < 2 or opt_off + opt_size > data_len:
         return ParsedPE(
             path=target,
             is_pe=False,
@@ -701,7 +696,7 @@ def parse_pe(file_path: Path | str) -> ParsedPE:
     sections: List[PESection] = []
     for idx in range(min(num_sections, MAX_SECTIONS)):
         s_pos = sec_off + idx * 40
-        if s_pos + 40 > len(data):
+        if s_pos + 40 > data_len:
             break
         raw_name = data[s_pos : s_pos + 8].rstrip(b"\x00").decode("ascii", errors="replace")
         vsize, vrva, rsize, rptr = struct.unpack_from("<IIII", data, s_pos + 8)
@@ -749,6 +744,24 @@ def parse_pe(file_path: Path | str) -> ParsedPE:
         has_ubisoft_signature=has_ubi_sig,
         version_strings=version_strings,
     )
+
+
+def parse_pe(file_path: Path | str) -> ParsedPE:
+    """Parse a Windows PE32 / PE32+ file via read-only `mmap` (immediate close, zero heap copy)."""
+    target = Path(file_path)
+    if not target.is_file():
+        return ParsedPE(path=target, is_pe=False, error="File does not exist.")
+    try:
+        with target.open("rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
+            if file_size == 0:
+                return ParsedPE(path=target, is_pe=False, error="Empty file (0 bytes).")
+            if file_size < 0x40:
+                return ParsedPE(path=target, is_pe=False, error="Missing MZ DOS header.")
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                return _parse_pe_buffer(target, mm)
+    except (OSError, ValueError) as exc:
+        return ParsedPE(path=target, is_pe=False, error=str(exc))
 
 
 def _classify_profile(

@@ -12,11 +12,16 @@ Builds a fast-launching windowed directory distribution via COLLECT(...):
 """
 
 import os
+import re
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
-APP_VERSION = "1.0.1"
+_ver_text = (ROOT / "core" / "version.py").read_text(encoding="utf-8")
+_ver_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', _ver_text, re.MULTILINE)
+if not _ver_match:
+    raise RuntimeError("Could not read __version__ from core/version.py")
+APP_VERSION = _ver_match.group(1)
 BUILD_MODE = os.environ.get("UBIHUB_BUILD_MODE", "full").strip().lower()
 IS_PUBLIC = BUILD_MODE == "public"
 DIST_DIR_NAME = (

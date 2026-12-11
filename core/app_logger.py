@@ -18,8 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.runtime_paths import BUNDLE_ROOT, PROJECT_ROOT, resolve_runtime_root
+from core.version import __version__ as APP_VERSION
 
-APP_VERSION = "1.0.1"
 LOGGER_NAME = "ubisoft_ach_hub"
 
 _LOG_FILE_PATH: Path = PROJECT_ROOT / "logs" / "ubisoft_ach_hub.log"

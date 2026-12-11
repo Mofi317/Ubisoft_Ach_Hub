@@ -2,14 +2,18 @@
 setlocal
 cd /d "%~dp0"
 
-if exist "%~dp0dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO\Ubisoft_Ach_Hub.exe" (
-    start "" "%~dp0dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO\Ubisoft_Ach_Hub.exe" %*
-    goto :eof
+for /d %%D in ("%~dp0dist\Ubisoft_Ach_Hub_*Full_AIO*") do (
+    if exist "%%~fD\Ubisoft_Ach_Hub.exe" (
+        start "" "%%~fD\Ubisoft_Ach_Hub.exe" %*
+        goto :eof
+    )
 )
 
-if exist "%~dp0dist\Ubisoft_Ach_Hub_v1.0.0_Public\Ubisoft_Ach_Hub.exe" (
-    start "" "%~dp0dist\Ubisoft_Ach_Hub_v1.0.0_Public\Ubisoft_Ach_Hub.exe" %*
-    goto :eof
+for /d %%D in ("%~dp0dist\Ubisoft_Ach_Hub_*Public*") do (
+    if exist "%%~fD\Ubisoft_Ach_Hub.exe" (
+        start "" "%%~fD\Ubisoft_Ach_Hub.exe" %*
+        goto :eof
+    )
 )
 
 if exist "%~dp0dist\Ubisoft_Ach_Hub.exe" (

@@ -221,12 +221,12 @@ class InMemoryReadWriteRegistryBackend:
 
 
 def normalize_install_dir(install_dir: str) -> str:
-    """Normalize a Windows InstallDir path using ntpath.normpath().
+    """Normalize and validate an absolute Windows InstallDir path using ntpath.normpath().
 
+    - Rejects empty or relative paths (e.g. `.`, `.\\`, `..\\Ubisoft`, `Games\\AC4`) to
+      prevent writing broken relative `InstallDir` values into HKLM.
     - Converts mixed forward/back slashes to Windows backslashes (`\\`).
     - Preserves trailing backslash for drive roots (e.g. `C:` / `C:/` / `C:\\` -> `C:\\`).
-    - Does not append a trailing backslash to subdirectories (research docs confirm
-      UbiAPI.dll only requires a valid non-empty path, not a forced trailing slash on subdirs).
     """
     cleaned = str(install_dir or "").strip()
     if not cleaned:
@@ -237,6 +237,14 @@ def normalize_install_dir(install_dir: str) -> str:
     norm = ntpath.normpath(cleaned)
     if len(norm) == 2 and norm[0].isalpha() and norm[1] == ":":
         return f"{norm[0].upper()}:\\"
+    is_drive_abs = len(norm) >= 3 and norm[0].isalpha() and norm[1] == ":" and norm[2] == "\\"
+    is_unc_abs = norm.startswith("\\\\") and len(norm) > 2
+    if not (is_drive_abs or is_unc_abs):
+        raise ValueError(
+            f"install_dir must be an absolute Windows path (got relative path {install_dir!r})."
+        )
+    if is_drive_abs:
+        norm = f"{norm[0].upper()}{norm[1:]}"
     return norm
 
 

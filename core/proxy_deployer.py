@@ -15,11 +15,11 @@ from __future__ import annotations
 import os
 import re
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from core.atomic_io import atomic_write_text as _core_atomic_write_text
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer
 from core.mapper import map_achievement_id
 from core.pe_detector import (
@@ -29,13 +29,13 @@ from core.pe_detector import (
     inspect_game_folder,
     parse_pe,
 )
-from core.runtime_paths import PROJECT_ROOT, resolve_runtime_root
+from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
 
 LogCallback = Callable[[str], None]
 
 PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
 DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
-DEFAULT_PROXY_BACKUP_DIR = PROJECT_ROOT / "deploy_backups" / "r1_proxy"
+DEFAULT_PROXY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "r1_proxy"
 
 
 @dataclass
@@ -214,25 +214,7 @@ def generate_proxy_map_ini(
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists():
-        try:
-            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-        except OSError:
-            pass
-    fd, tmp_name = tempfile.mkstemp(prefix=".proxy_ini_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(content)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    _core_atomic_write_text(target, content, prefix=".proxy_ini_")
 
 
 def deploy_r1_proxy(
@@ -252,7 +234,11 @@ def deploy_r1_proxy(
     """Deploy the lightweight universal R1 achievement proxy + uplay_ach_map.ini."""
     folder = Path(game_dir)
     proxy_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
-    bkp_root = Path(backup_root) if backup_root is not None else DEFAULT_PROXY_BACKUP_DIR
+    bkp_root = (
+        Path(backup_root)
+        if backup_root is not None
+        else (get_writable_data_dir() / "deploy_backups" / "r1_proxy")
+    )
 
     inspection = inspect_game_folder(folder, main_exe=main_exe)
     report = ProxyDeploymentReport(
@@ -435,7 +421,7 @@ def rollback_r1_proxy(
 ) -> List[str]:
     """Restore backed-up original loader and remove proxy-created files."""
     errors: List[str] = []
-    bkp_root = report.backup_root or DEFAULT_PROXY_BACKUP_DIR
+    bkp_root = report.backup_root or (get_writable_data_dir() / "deploy_backups" / "r1_proxy")
     deployer = FileDeployer(
         backup_root=bkp_root,
         enforce_restrictions=False,
@@ -443,9 +429,12 @@ def rollback_r1_proxy(
     )
 
     for entry in reversed(report.backups):
-        res = deployer.restore_backup(entry.backup_id, confirmed=True)
-        if res.status != "completed":
-            errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+        try:
+            res = deployer.restore_backup(entry.backup_id, confirmed=True)
+            if res.status != "completed":
+                errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+        except Exception as exc:
+            errors.append(f"Restore error for {entry.original_path} ({entry.backup_id}): {exc}")
 
     for created in reversed(report.created_files):
         if created.exists():

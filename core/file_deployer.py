@@ -15,7 +15,6 @@ import errno
 import hashlib
 import json
 import logging
-import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -143,6 +142,7 @@ class BatchDeploymentRecord:
     restored: bool = False
     restored_at: Optional[str] = None
     status: str = "completed"  # in_progress | completed | partial | failed
+    created_file_hashes: Dict[str, str] = field(default_factory=dict)  # {path: sha256_at_deploy}
 
 
 @dataclass(frozen=True)
@@ -157,6 +157,7 @@ class BatchRestoreReport:
     errors: List[str] = field(default_factory=list)
     dry_run: bool = False
     message: str = ""
+    preserved_modified_files: List[str] = field(default_factory=list)
 
 
 def compute_sha256(file_path: Path, chunk_size: int = 65536) -> str:
@@ -616,14 +617,21 @@ class FileDeployer:
                 message=msg,
             )
 
+        wrote_ok = False
         try:
             _atomic_copy_file(src, dst)
+            wrote_ok = True
             verified_hash = compute_sha256(dst) if verify_hash else src_hash
         except OSError as exc:
             is_av_block = (
                 exc.errno == errno.EINVAL
                 or getattr(exc, "winerror", None) == 225
-                or isinstance(exc, FileNotFoundError)
+                or (
+                    isinstance(exc, FileNotFoundError)
+                    and wrote_ok
+                    and src.is_file()
+                    and not dst.exists()
+                )
             )
             if is_av_block:
                 msg = (
@@ -1051,6 +1059,7 @@ class FileDeployer:
         batch_id = f"batch_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:8]}"
         batch_ts = _utc_iso()
         created_files: List[str] = []
+        created_file_hashes: Dict[str, str] = {}
         replaced_files: List[Dict[str, str]] = []
 
         def _current_created_dirs() -> List[str]:
@@ -1072,6 +1081,7 @@ class FileDeployer:
                 restored=False,
                 restored_at=None,
                 status=status_val,
+                created_file_hashes=dict(created_file_hashes),
             )
 
         batch.batch_id = batch_id
@@ -1110,6 +1120,8 @@ class FileDeployer:
                             )
                     else:
                         created_files.append(dst_str)
+                        if res.dest_sha256:
+                            created_file_hashes[dst_str] = res.dest_sha256
                     self._upsert_batch_record(_make_record("in_progress"))
         except Exception:
             aborted = True
@@ -1136,11 +1148,13 @@ class FileDeployer:
         dry_run: bool = False,
         confirmed: bool = True,
         confirm_callback: Optional[ConfirmCallback] = None,
+        force_delete_modified: bool = False,
     ) -> BatchRestoreReport:
-        """Fully roll back a `deploy_folder` batch: restore replaced files, delete created files, remove empty created dirs.
+        """Fully roll back a `deploy_folder` batch: restore replaced files, delete unmodified created files, remove empty created dirs.
 
-        Per-file failures are captured in `report.errors` so the remaining files in the batch
-        still restore cleanly instead of aborting mid-rollback.
+        Files created by this batch that were later modified by the user (SHA-256 differs from
+        `created_file_hashes`) are automatically backed up and preserved in place unless
+        `force_delete_modified=True`. Per-file failures are captured in `report.errors`.
         """
         record = self.get_folder_deployment(batch_id)
         if record is None:
@@ -1156,6 +1170,7 @@ class FileDeployer:
 
         restored_files: List[str] = []
         deleted_files: List[str] = []
+        preserved_modified_files: List[str] = []
         removed_dirs: List[str] = []
         errors: List[str] = []
 
@@ -1179,12 +1194,35 @@ class FileDeployer:
                 errors.append(msg)
                 self._emit_log(f"[FileDeployer] {msg}")
 
-        # 2. Delete ONLY newly created files added by this deployment (never pre-existing/unrelated files)
+        # 2. Delete ONLY newly created files added by this deployment (preserve user-modified files)
         for file_str in record.created_files:
             p = Path(file_str)
             try:
                 if not p.is_file():
                     continue
+                expected_hash = record.created_file_hashes.get(file_str)
+                if expected_hash:
+                    actual_hash = compute_sha256(p)
+                    if actual_hash != expected_hash:
+                        if not force_delete_modified:
+                            if not dry_run:
+                                self.backup_file(
+                                    p,
+                                    operation="pre_rollback_modified",
+                                    note=f"Preserved user-modified created file during rollback of {batch_id}",
+                                )
+                            preserved_modified_files.append(file_str)
+                            self._emit_log(
+                                f"[FileDeployer] Preserved user-modified file '{p.name}' "
+                                f"(hash changed since deploy; safety backup recorded)."
+                            )
+                            continue
+                        if not dry_run:
+                            self.backup_file(
+                                p,
+                                operation="pre_rollback_force_delete_modified",
+                                note=f"Backup of user-modified file before forced rollback delete ({batch_id})",
+                            )
                 if not dry_run:
                     _clear_readonly_attr(p)
                     p.unlink()
@@ -1249,6 +1287,7 @@ class FileDeployer:
         summary_msg = (
             f"Batch {batch_id} ({status}): restored {len(restored_files)} file(s), "
             f"deleted {len(deleted_files)} created file(s), removed {len(removed_dirs)} empty folder(s)"
+            + (f", preserved {len(preserved_modified_files)} user-modified file(s)" if preserved_modified_files else "")
             + (f", {len(errors)} error(s)." if errors else ".")
         )
         if not dry_run:
@@ -1274,4 +1313,5 @@ class FileDeployer:
             errors=errors,
             dry_run=dry_run,
             message=summary_msg,
+            preserved_modified_files=preserved_modified_files,
         )

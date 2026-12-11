@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
+import re
 import shutil
 import time
 from dataclasses import asdict, dataclass, field
@@ -24,6 +26,41 @@ from core.gse_writer import default_appdata_root
 
 SKIPPED_BINARY_EXTENSIONS = frozenset({".exe", ".dll"})
 IN_FOLDER_SAVE_CANDIDATES = ("Saves", "Profile", "save3dmgames")
+_UNSAFE_KEY_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def sanitize_game_key(game_key: str) -> str:
+    """Validate and return a safe single-segment directory key for SaveVault."""
+    raw = str(game_key or "").strip()
+    if not raw:
+        return "unknown_game"
+    if (
+        ".." in raw
+        or "/" in raw
+        or "\\" in raw
+        or ":" in raw
+        or _UNSAFE_KEY_CHARS_RE.search(raw)
+        or raw in (".", "..")
+    ):
+        raise ValueError(f"Unsafe game_key for SaveVault: {game_key!r}")
+    return raw
+
+
+def _safe_resolve_under(base_dir: Path, rel_path: str | Path) -> Path:
+    """Resolve `rel_path` strictly inside `base_dir`, blocking traversal and absolute paths."""
+    raw_str = str(rel_path or "").strip()
+    if not raw_str or "\x00" in raw_str:
+        raise ValueError(f"Invalid snapshot entry path: {rel_path!r}")
+    if ntpath.isabs(raw_str) or raw_str.startswith(("/", "\\")):
+        raise ValueError(f"Absolute snapshot entry path blocked: {rel_path!r}")
+    rel = Path(raw_str)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"Path traversal in snapshot entry blocked: {rel_path!r}")
+    base_resolved = Path(base_dir).resolve()
+    candidate = (base_resolved / rel).resolve()
+    if not candidate.is_relative_to(base_resolved) or candidate == base_resolved:
+        raise ValueError(f"Snapshot entry escapes base directory: {rel_path!r}")
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -69,6 +106,7 @@ class RestoreResult:
     restored_files: int
     skipped_files: int
     message: str
+    safety_backup_id: Optional[str] = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -139,12 +177,12 @@ class SaveVault:
         if not src.is_dir():
             raise FileNotFoundError(f"Save directory does not exist: {src}")
 
-        key_clean = game_key.strip() or "unknown_game"
+        key_clean = sanitize_game_key(game_key)
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-        snap_dir = self.vault_root / key_clean / ts
+        snap_dir = _safe_resolve_under(self.vault_root, Path(key_clean) / ts)
         suffix_idx = 1
         while snap_dir.exists():
-            snap_dir = self.vault_root / key_clean / f"{ts}_{suffix_idx}"
+            snap_dir = _safe_resolve_under(self.vault_root, Path(key_clean) / f"{ts}_{suffix_idx}")
             suffix_idx += 1
 
         data_dir = snap_dir / "data"
@@ -240,10 +278,13 @@ class SaveVault:
         snapshot: SnapshotMetadata,
         target_dir_override: Optional[Path] = None,
         verify_hashes: bool = True,
+        create_safety_backup: bool = True,
     ) -> RestoreResult:
-        """Restore a snapshot into its original save folder (or override) after SHA-256 checks.
+        """Restore a snapshot into its original save folder (or override) after SHA-256 & path checks.
 
-        Never deletes or overwrites game executables (.exe) or DLLs (.dll).
+        Never deletes or overwrites game executables (.exe) or DLLs (.dll), rejects path
+        traversal / absolute `rel_path` entries, and creates an automatic pre-restore safety
+        snapshot when `target_dir` already contains save files.
         """
         snap_dir = Path(snapshot.snapshot_dir)
         data_dir = snap_dir / "data"
@@ -253,10 +294,16 @@ class SaveVault:
         target_dir = Path(target_dir_override) if target_dir_override else Path(snapshot.source_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Verify snapshot integrity before restoring any files
+        # 1. Validate ALL entry paths strictly inside data_dir and target_dir before touching disk
+        validated_entries: List[tuple[SnapshotFileEntry, Path, Path]] = []
+        for entry in snapshot.files:
+            src_file = _safe_resolve_under(data_dir, entry.rel_path)
+            dst_file = _safe_resolve_under(target_dir, entry.rel_path)
+            validated_entries.append((entry, src_file, dst_file))
+
+        # 2. Verify snapshot integrity before creating safety backup or restoring any files
         if verify_hashes:
-            for entry in snapshot.files:
-                src_file = data_dir / Path(entry.rel_path)
+            for entry, src_file, _dst_file in validated_entries:
                 if not src_file.is_file():
                     raise FileNotFoundError(f"Snapshot file missing: {src_file}")
                 actual = _sha256_file(src_file)
@@ -266,22 +313,38 @@ class SaveVault:
                         f"expected {entry.sha256}, got {actual}"
                     )
 
+        # 3. Pre-restore safety snapshot of existing save files in target_dir
+        safety_backup_id: Optional[str] = None
+        if create_safety_backup and target_dir.is_dir():
+            has_existing_saves = any(
+                item.is_file() and item.suffix.lower() not in SKIPPED_BINARY_EXTENSIONS
+                for item in target_dir.rglob("*")
+            )
+            if has_existing_saves:
+                safe_key = sanitize_game_key(snapshot.game_key)
+                safety_meta = self.create_snapshot(
+                    game_key=safe_key,
+                    source_dir=target_dir,
+                    game_name=snapshot.game_name or safe_key,
+                    note=f"Pre-restore safety snapshot before restoring {snapshot.snapshot_id}",
+                )
+                safety_backup_id = safety_meta.snapshot_id
+
         restored = 0
         skipped = 0
-        for entry in snapshot.files:
-            rel = Path(entry.rel_path)
-            if rel.suffix.lower() in SKIPPED_BINARY_EXTENSIONS:
+        for entry, src_file, dst_file in validated_entries:
+            if dst_file.suffix.lower() in SKIPPED_BINARY_EXTENSIONS:
                 skipped += 1
                 continue
-            src_file = data_dir / rel
-            dst_file = target_dir / rel
             atomic_copy_file(src_file, dst_file, prefix=".restore_")
             restored += 1
 
+        safety_note = f" (pre-restore safety snapshot: {safety_backup_id})" if safety_backup_id else ""
         return RestoreResult(
             snapshot_id=snapshot.snapshot_id,
             target_dir=target_dir,
             restored_files=restored,
             skipped_files=skipped,
-            message=f"Restored {restored} save file(s) to '{target_dir}'.",
+            message=f"Restored {restored} save file(s) to '{target_dir}'{safety_note}.",
+            safety_backup_id=safety_backup_id,
         )

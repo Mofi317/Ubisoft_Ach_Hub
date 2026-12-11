@@ -23,7 +23,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
+import queue
 import subprocess
 import sys
 import threading
@@ -32,6 +32,23 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def _show_fatal_startup_dialog(title: str, message: str) -> None:
+    """Display a fatal startup error dialog even when `console=False` or Tk fails to initialize."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(0, str(message), str(title), 0x10)
+            return
+        except Exception:
+            pass
+    try:
+        tmp_root = tk.Tk()
+        tmp_root.withdraw()
+        messagebox.showerror(title, message, parent=tmp_root)
+        tmp_root.destroy()
+    except Exception:
+        pass
 
 _REPO_OR_EXE_DIR = (
     Path(sys.executable).resolve().parent
@@ -55,7 +72,12 @@ from adapters.lumaplay import (  # noqa: E402
     parse_lumaplay_log,
     rollback_lumaplay_deployment,
 )
-from core.atomic_io import atomic_write_json, quarantine_corrupt_file  # noqa: E402
+from core.atomic_io import (  # noqa: E402
+    atomic_write_json,
+    atomic_write_text,
+    quarantine_corrupt_file,
+)
+from core.diagnostics import export_diagnostics_zip  # noqa: E402
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -84,7 +106,12 @@ from core.file_deployer import (  # noqa: E402
     RestrictedTargetError,
 )
 from core.gse_writer import GSESavesWriter, default_gse_saves_root  # noqa: E402
-from core.ini_manager import IniDocument, IniManager, validate_ini_text  # noqa: E402
+from core.ini_manager import (  # noqa: E402
+    IniDocument,
+    IniManager,
+    read_text_preserving_encoding,
+    validate_ini_text,
+)
 from core.mapper import (  # noqa: E402
     export_achievements_schema,
     get_achievement_metadata,
@@ -646,9 +673,19 @@ class UbisoftAchHubGUI:
         )
         self.registry_manager = LumaPlayRegistryManager()
 
-        self._stop_event = threading.Event()
+        self._watch_stop_event: Optional[threading.Event] = None
         self._watch_thread: Optional[threading.Thread] = None
         self._auto_watchers: Dict[str, Tuple[threading.Event, threading.Thread]] = {}
+        self._ui_log_queue: queue.Queue[str] = queue.Queue()
+        self._ui_status_queue: queue.Queue[str] = queue.Queue()
+        self._settings_lock = threading.Lock()
+        self._runtime_settings: Dict[str, Any] = {
+            "gse_root": str(default_gse_saves_root()),
+            "mirror_goldberg": bool(self.config.mirror_goldberg),
+            "dry_run": False,
+            "selected_adapter": ADAPTER_OPTIONS[0],
+            "log_override": "",
+        }
         self._last_scan: Optional[DetectionResult] = None
         self._last_lumaplay_deploy: Optional[LumaPlayDeploymentReport] = None
         self._last_proxy_deploy: Optional[ProxyDeploymentReport] = None
@@ -714,6 +751,17 @@ class UbisoftAchHubGUI:
         self.tray_autowatch_var = tk.BooleanVar(value=self.config.tray_autowatch_enabled)
         self.mirror_goldberg_var = tk.BooleanVar(value=self.config.mirror_goldberg)
 
+        # Keep thread-safe runtime settings snapshot synchronized from main UI thread
+        for _var in (
+            self.gse_root_var,
+            self.mirror_goldberg_var,
+            self.dry_run_var,
+            self.selected_adapter_var,
+            self.log_override_var,
+        ):
+            _var.trace_add("write", lambda *_a: self._sync_runtime_settings_snapshot())
+        self._sync_runtime_settings_snapshot()
+
         self.tray_service = TrayAutoWatchService(
             get_registered_games=lambda: list(self.config.registered_games),
             on_game_launched=self._on_autowatch_game_launched,
@@ -738,6 +786,7 @@ class UbisoftAchHubGUI:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
         self.root.bind("<Unmap>", self._on_window_unmap)
+        self._pump_ui_queues()
 
     # --- Helper utilities ---
 
@@ -794,24 +843,112 @@ class UbisoftAchHubGUI:
         self._refresh_snapshots_list()
         self._refresh_quick_play_status()
 
+    MAX_UI_LOG_LINES = 1000
+    MAX_QUICK_LOG_LINES = 250
+
+    def _sync_runtime_settings_snapshot(self) -> None:
+        """Copy Tk settings vars into a lock-protected dict on the main thread for worker threads."""
+        snapshot = {
+            "gse_root": self.gse_root_var.get().strip() or str(default_gse_saves_root()),
+            "mirror_goldberg": bool(self.mirror_goldberg_var.get()),
+            "dry_run": bool(self.dry_run_var.get()),
+            "selected_adapter": self.selected_adapter_var.get() or ADAPTER_OPTIONS[0],
+            "log_override": self.log_override_var.get().strip(),
+        }
+        with self._settings_lock:
+            self._runtime_settings = snapshot
+
+    def _get_runtime_settings_snapshot(self) -> Dict[str, Any]:
+        with self._settings_lock:
+            return dict(self._runtime_settings)
+
     def _log_threadsafe(self, msg: str) -> None:
         log_info(msg)
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {msg}"
+        if hasattr(self, "_ui_log_queue"):
+            self._ui_log_queue.put(line)
+
+    def _trim_textbox_lines(self, widget: Any, max_lines: int) -> None:
         try:
-            self.root.after(0, lambda: self._append_log_line(line))
+            line_count = int(str(widget.index("end-1c")).split(".")[0])
+            if line_count > max_lines:
+                excess = line_count - max_lines
+                widget.delete("1.0", f"{excess + 1}.0")
         except Exception:
             pass
 
     def _append_log_line(self, line: str) -> None:
         if hasattr(self, "log_box"):
             self.log_box.insert("end", line + "\n")
+            self._trim_textbox_lines(self.log_box, self.MAX_UI_LOG_LINES)
             self.log_box.see("end")
         if hasattr(self, "quick_log_box"):
             self.quick_log_box.configure(state="normal")
             self.quick_log_box.insert("end", line + "\n")
+            self._trim_textbox_lines(self.quick_log_box, self.MAX_QUICK_LOG_LINES)
             self.quick_log_box.see("end")
             self.quick_log_box.configure(state="disabled")
+
+    def _pump_ui_queues(self) -> None:
+        """Drain background log and status queues on the main Tk thread (bounded per tick)."""
+        if self._quitting:
+            return
+        try:
+            for _ in range(100):
+                try:
+                    line = self._ui_log_queue.get_nowait()
+                except queue.Empty:
+                    break
+                self._append_log_line(line)
+
+            latest_status: Optional[str] = None
+            while True:
+                try:
+                    latest_status = self._ui_status_queue.get_nowait()
+                except queue.Empty:
+                    break
+            if latest_status is not None and hasattr(self, "status_var"):
+                self.status_var.set(latest_status)
+        except tk.TclError:
+            return
+        try:
+            self.root.after(100, self._pump_ui_queues)
+        except tk.TclError:
+            pass
+
+    def _export_diagnostics_zip(self) -> None:
+        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        default_name = f"diagnostics-{ts}.zip"
+        chosen = filedialog.asksaveasfilename(
+            title="Export Redacted Diagnostics ZIP",
+            initialdir=str(self.logs_dir),
+            initialfile=default_name,
+            defaultextension=".zip",
+            filetypes=[("ZIP Archive", "*.zip")],
+        )
+        if not chosen:
+            return
+        try:
+            out_path = export_diagnostics_zip(
+                output_dir=Path(chosen).parent,
+                output_file=Path(chosen),
+                app_dir=self.project_root,
+                data_dir=self.data_root,
+                runtime_paths=self.runtime_paths,
+                config_path=self.config_path,
+                log_path=get_log_file_path(),
+                operation_log_path=self.file_deployer.log_path,
+            )
+            self._log_threadsafe(f"[Diagnostics] Exported redacted archive -> {out_path}")
+            messagebox.showinfo(
+                "Diagnostics Exported",
+                f"Saved redacted diagnostics archive to:\n{out_path}\n\n"
+                "(Steam API keys and personal user paths were automatically redacted.)",
+            )
+        except Exception as exc:
+            self._log_threadsafe(f"[Diagnostics] Export failed: {exc}")
+            messagebox.showerror("Diagnostics Export Failed", str(exc))
 
     def _open_app_log(self) -> None:
         log_file = get_log_file_path()
@@ -842,7 +979,8 @@ class UbisoftAchHubGUI:
         return sum(1 for v in data.values() if isinstance(v, dict) and bool(v.get("earned")))
 
     def _set_status_threadsafe(self, text: str) -> None:
-        self.root.after(0, lambda: self.status_var.set(text))
+        if hasattr(self, "_ui_status_queue"):
+            self._ui_status_queue.put(text)
 
     def _make_option_menu(
         self,
@@ -871,16 +1009,18 @@ class UbisoftAchHubGUI:
         return tk.OptionMenu(parent, variable, *values, command=command)
 
     def _build_writer(self) -> GSESavesWriter:
-        gse_root = Path(self.gse_root_var.get().strip() or str(default_gse_saves_root()))
+        snap = self._get_runtime_settings_snapshot()
+        gse_root = Path(snap["gse_root"] or str(default_gse_saves_root()))
         return GSESavesWriter(
             gse_saves_root=gse_root,
-            mirror_goldberg_steam=self.mirror_goldberg_var.get(),
-            dry_run=self.dry_run_var.get(),
+            mirror_goldberg_steam=bool(snap["mirror_goldberg"]),
+            dry_run=bool(snap["dry_run"]),
         )
 
     def _build_adapter(self, adapter_choice: Optional[str] = None) -> BaseAdapter:
-        choice = adapter_choice or self.selected_adapter_var.get()
-        log_override = self.log_override_var.get().strip()
+        snap = self._get_runtime_settings_snapshot()
+        choice = adapter_choice or snap["selected_adapter"]
+        log_override = snap["log_override"]
         log_path = Path(log_override) if log_override else None
 
         if choice == "LumaPlay (R1)":
@@ -957,6 +1097,19 @@ class UbisoftAchHubGUI:
         if HAS_CTK:
             ctk.CTkButton(
                 right_wrap,
+                text="Diagnostics",
+                width=94,
+                height=30,
+                corner_radius=8,
+                fg_color=THEME["slate_btn"],
+                hover_color=THEME["slate_btn_hover"],
+                border_width=1,
+                border_color=THEME["border_strong"],
+                font=("Segoe UI", 11, "bold"),
+                command=self._export_diagnostics_zip,
+            ).pack(side="right", padx=(6, 0))
+            ctk.CTkButton(
+                right_wrap,
                 text="App Log",
                 width=82,
                 height=30,
@@ -979,6 +1132,7 @@ class UbisoftAchHubGUI:
                 pady=4,
             ).pack(side="right")
         else:
+            Button(right_wrap, text="Diagnostics", command=self._export_diagnostics_zip).pack(side="right", padx=(6, 0))
             Button(right_wrap, text="App Log", command=self._open_app_log).pack(side="right", padx=(8, 0))
             Label(right_wrap, text="Auto-Backup Active", font=("Segoe UI", 9)).pack(side="right")
 
@@ -2521,7 +2675,7 @@ class UbisoftAchHubGUI:
                     operation="lumaplay_id_autofix",
                     note=f"Auto-fix UplayGameID {rep.expected_uplay_id} -> {rep.observed_uplay_id}",
                 )
-                raw_ini = ini_file.read_text(encoding="utf-8-sig", errors="replace")
+                raw_ini, ini_enc = read_text_preserving_encoding(ini_file)
                 import re as _re
 
                 updated_ini = _re.sub(
@@ -2529,7 +2683,7 @@ class UbisoftAchHubGUI:
                     rf"\g<1>{rep.observed_uplay_id}",
                     raw_ini,
                 )
-                ini_file.write_text(updated_ini, encoding="utf-8")
+                atomic_write_text(ini_file, updated_ini, prefix=".lumaplay_", encoding=ini_enc)
                 self._log_threadsafe(
                     f"[LumaPlay Log] Auto-fixed UplayGameID -> {rep.observed_uplay_id} in {ini_file}"
                 )
@@ -2555,14 +2709,15 @@ class UbisoftAchHubGUI:
         game_dir_str = self.game_dir_var.get().strip()
         game_dir = Path(game_dir_str) if game_dir_str else None
 
-        self._stop_event.clear()
+        stop_ev = threading.Event()
+        self._watch_stop_event = stop_ev
         self._set_status_threadsafe(f"Watching [{adapter.display_name}] -> {game['name']}")
 
         def _worker() -> None:
             adapter.watch_live(
                 game=game,
                 writer=writer,
-                stop_event=self._stop_event,
+                stop_event=stop_ev,
                 game_dir=game_dir,
                 poll_interval=1.0,
             )
@@ -2572,7 +2727,10 @@ class UbisoftAchHubGUI:
         self._watch_thread.start()
 
     def _stop_watcher(self) -> None:
-        self._stop_event.set()
+        stop_ev = self._watch_stop_event
+        self._watch_stop_event = None
+        if stop_ev is not None:
+            stop_ev.set()
         if self._watch_thread and self._watch_thread.is_alive():
             self._watch_thread.join(timeout=2.5)
         self._watch_thread = None
@@ -3276,20 +3434,21 @@ class UbisoftAchHubGUI:
 
 
 def main() -> int:
-    setup_app_logger(get_writable_data_dir(PROJECT_ROOT) / "logs")
     try:
+        setup_app_logger(get_writable_data_dir(PROJECT_ROOT) / "logs")
         app = UbisoftAchHubGUI(PROJECT_ROOT)
         app.run()
         return 0
     except Exception as exc:
-        log_error(f"Fatal startup error: {exc}", exc_info=True)
         try:
-            messagebox.showerror(
-                "Ubisoft Achievements Hub — Fatal Error",
-                f"Startup failed:\n{exc}\n\nDetails saved to:\n{get_log_file_path()}",
-            )
+            log_error(f"Fatal startup error: {exc}", exc_info=True)
+            log_hint = f"\n\nDetails saved to:\n{get_log_file_path()}"
         except Exception:
-            pass
+            log_hint = ""
+        _show_fatal_startup_dialog(
+            "Ubisoft Achievements Hub — Fatal Error",
+            f"Startup failed:\n{exc}{log_hint}",
+        )
         return 1
 
 
