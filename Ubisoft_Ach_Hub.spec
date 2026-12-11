@@ -17,7 +17,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 ROOT = Path(SPECPATH).resolve()
 BUILD_MODE = os.environ.get("UBIHUB_BUILD_MODE", "full").strip().lower()
 IS_PUBLIC = BUILD_MODE == "public"
-EXE_NAME = "Ubisoft_Ach_Hub_v2.0_Public" if IS_PUBLIC else "Ubisoft_Ach_Hub"
+APP_VERSION = "1.0.0"
+EXE_NAME = f"Ubisoft_Ach_Hub_v{APP_VERSION}_Public" if IS_PUBLIC else f"Ubisoft_Ach_Hub_v{APP_VERSION}"
 
 datas = [
     (str(ROOT / "games_db.json"), "."),

@@ -316,7 +316,7 @@ class UplaySteamCatalogue:
         def _default_fetch(url: str, to: float) -> bytes:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "UbisoftAchHub/2.0", "Accept": "application/json"},
+                headers={"User-Agent": "UbisoftAchHub/1.0", "Accept": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=to) as resp:
                 return resp.read()

@@ -168,7 +168,7 @@ ADAPTER_OPTIONS = (
 )
 
 CREDITS_TEXT = (
-    "Universal Ubisoft Achievements Hub is built for the PC gaming preservation and "
+    f"Universal Ubisoft Achievements Hub v{APP_VERSION} is built for the PC gaming preservation and "
     "achievement-tracking community with Read & Write configuration management, automatic backups, and safety guards.\n\n"
     "Open-Source Credits & Attribution:\n"
     "  • Achievement Watcher contributors (xan105, Shirow / Achievement Watcher Next) — Desktop achievement notification overlay, Ubisoft .spool / RUNE formats & GSE Saves ecosystem\n"

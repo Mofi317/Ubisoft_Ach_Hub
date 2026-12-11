@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,12 +18,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Universal Ubisoft Achievements Hub'),
             StringStruct('FileDescription', 'Universal Ubisoft Achievements Hub (Orbit / R1 / R2 -> GSE Saves)'),
-            StringStruct('FileVersion', '2.0.0.0'),
+            StringStruct('FileVersion', '1.0.0.0'),
             StringStruct('InternalName', 'Ubisoft_Ach_Hub'),
             StringStruct('LegalCopyright', 'Open-Source PC Achievement Tracking Tool'),
-            StringStruct('OriginalFilename', 'Ubisoft_Ach_Hub.exe'),
+            StringStruct('OriginalFilename', 'Ubisoft_Ach_Hub_v1.0.0.exe'),
             StringStruct('ProductName', 'Universal Ubisoft Achievements Hub'),
-            StringStruct('ProductVersion', '2.0.0'),
+            StringStruct('ProductVersion', '1.0.0.0'),
           ]
         )
       ]
