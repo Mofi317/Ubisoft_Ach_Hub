@@ -1,8 +1,8 @@
-# Build standalone EXE(s) via PyInstaller and generate SHA256SUMS.txt
+# Build `--onedir` standalone release package(s) via PyInstaller and zip into dist/
 # Usage:
-#   .\build_exe.ps1                -> builds Full All-in-One EXE (dist\Ubisoft_Ach_Hub_v1.0.0.exe)
-#   .\build_exe.ps1 -Mode public   -> builds clean Public Release EXE (dist\Ubisoft_Ach_Hub_v1.0.0_Public.exe)
-#   .\build_exe.ps1 -Mode both     -> builds both Full and Public EXEs
+#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO.zip)
+#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Public.zip)
+#   .\build_exe.ps1 -Mode both     -> builds both Full AIO and Public ZIPs + dist\SHA256SUMS.txt
 param(
     [ValidateSet("full", "public", "both")]
     [string]$Mode = "full"
@@ -12,38 +12,153 @@ $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $AppVersion = "1.0.0"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-Write-Host "[1/3] Running unit tests (pytest)..." -ForegroundColor Cyan
+Write-Host "[1/4] Running unit tests (pytest)..." -ForegroundColor Cyan
 python -m pytest -q
 if ($LASTEXITCODE -ne 0) {
-    throw "Tests failed. Aborting EXE build."
+    throw "Tests failed. Aborting build."
 }
 
 $modesToBuild = if ($Mode -eq "both") { @("public", "full") } else { @($Mode) }
 
 foreach ($m in $modesToBuild) {
-    Write-Host "[2/3] Building mode='$m' (v$AppVersion) via PyInstaller..." -ForegroundColor Cyan
+    $dirName = if ($m -eq "public") {
+        "Ubisoft_Ach_Hub_v${AppVersion}_Public"
+    } else {
+        "Ubisoft_Ach_Hub_v${AppVersion}_Full_AIO"
+    }
+    $outDir = Join-Path $PSScriptRoot "dist\$dirName"
+    $zipPath = Join-Path $PSScriptRoot "dist\${dirName}.zip"
+
+    Write-Host "[2/4] Building --onedir mode='$m' (v$AppVersion) via PyInstaller..." -ForegroundColor Cyan
+    if (Test-Path $outDir) { Remove-Item -Path $outDir -Recurse -Force }
+    if (Test-Path $zipPath) { Remove-Item -Path $zipPath -Force }
+
     $env:UBIHUB_BUILD_MODE = $m
     python -m PyInstaller --noconfirm --clean Ubisoft_Ach_Hub.spec
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed for mode='$m'."
     }
-    $exeName = if ($m -eq "public") { "Ubisoft_Ach_Hub_v${AppVersion}_Public.exe" } else { "Ubisoft_Ach_Hub_v${AppVersion}.exe" }
-    $exePath = Join-Path $PSScriptRoot "dist\$exeName"
-    $sizeMb = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
-    Write-Host "Build succeeded ($m): $exePath ($sizeMb MB)" -ForegroundColor Green
+
+    Write-Host "[3/4] Staging root files (games_db.json, runtime/, HOW_TO_USE.txt) & creating ZIP..." -ForegroundColor Cyan
+
+    # Place games_db.json directly beside Ubisoft_Ach_Hub.exe (NOT inside _internal/)
+    Copy-Item -Path (Join-Path $PSScriptRoot "games_db.json") -Destination (Join-Path $outDir "games_db.json") -Force
+
+    # Stage runtime/ directly beside Ubisoft_Ach_Hub.exe (NOT inside _internal/)
+    $srcRuntime = Join-Path $PSScriptRoot "runtime"
+    $dstRuntime = Join-Path $outDir "runtime"
+    New-Item -ItemType Directory -Path $dstRuntime -Force | Out-Null
+
+    if ($m -eq "full") {
+        # Full All-in-One: bundle all local loaders, LumaPlay x86/x64, R1/R2 proxies, README & manifest
+        $srcFiles = Get-ChildItem -Path $srcRuntime -Recurse -File | Where-Object { $_.Name -ne ".gitkeep" }
+        foreach ($f in $srcFiles) {
+            $rel = $f.FullName.Substring($srcRuntime.Length).TrimStart("\")
+            $target = Join-Path $dstRuntime $rel
+            $targetParent = Split-Path -Path $target -Parent
+            if (-not (Test-Path $targetParent)) {
+                New-Item -ItemType Directory -Path $targetParent -Force | Out-Null
+            }
+            Copy-Item -Path $f.FullName -Destination $target -Force
+        }
+
+        $howTo = @"
+Universal Ubisoft Achievements Hub v$AppVersion (Full All-in-One)
+===========================================================
+
+Quick Start (3 Steps):
+1. Extract this entire folder anywhere writable (e.g. C:\Tools\Ubisoft_Ach_Hub), then run Ubisoft_Ach_Hub.exe.
+2. In Quick Play, click "Browse Folder" -> select your game folder -> click "Auto-Detect" -> click "Setup & Play Now (Auto)".
+3. Play & unlock achievements! Click "Check Game Log" to verify unlocks, or "Rollback Last Setup" to restore original files anytime.
+
+Windows Defender / Antivirus Note:
+If Windows Defender flags LumaPlay or a proxy DLL, add an exclusion for this folder (and your game folder), then re-extract if needed.
+For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+"@
+    } else {
+        # Clean Public Release: ONLY open-source metadata, R1/R2 proxies, and our dynamic x86 loader
+        foreach ($meta in @("README.md", "manifest.json")) {
+            $mf = Join-Path $srcRuntime $meta
+            if (Test-Path $mf) {
+                Copy-Item -Path $mf -Destination (Join-Path $dstRuntime $meta) -Force
+            }
+        }
+        $srcProxy = Join-Path $srcRuntime "proxy"
+        $dstProxy = Join-Path $dstRuntime "proxy"
+        New-Item -ItemType Directory -Path $dstProxy -Force | Out-Null
+        if (Test-Path $srcProxy) {
+            Get-ChildItem -Path $srcProxy -Filter "*.dll" -File | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination (Join-Path $dstProxy $_.Name) -Force
+            }
+        }
+        $dynLoader = Join-Path $srcRuntime "loaders\r1_x86\uplay_r1_loader_dynamic_all.dll"
+        $dstR1x86 = Join-Path $dstRuntime "loaders\r1_x86"
+        New-Item -ItemType Directory -Path $dstR1x86 -Force | Out-Null
+        if (Test-Path $dynLoader) {
+            Copy-Item -Path $dynLoader -Destination (Join-Path $dstR1x86 "uplay_r1_loader_dynamic_all.dll") -Force
+        }
+        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64", "lumaplay\x86", "lumaplay\x64")) {
+            New-Item -ItemType Directory -Path (Join-Path $dstRuntime $emptySub) -Force | Out-Null
+        }
+
+        $howTo = @"
+Universal Ubisoft Achievements Hub v$AppVersion (Open-Source Public Build)
+====================================================================
+
+Quick Start (3 Steps):
+1. Extract this entire folder anywhere writable (e.g. C:\Tools\Ubisoft_Ach_Hub), then run Ubisoft_Ach_Hub.exe.
+2. In Quick Play, click "Browse Folder" -> select your game folder -> click "Auto-Detect" -> click "Setup & Play Now (Auto)".
+3. Play & unlock achievements! Click "Check Game Log" to verify unlocks, or "Rollback Last Setup" to restore original files anytime.
+
+Note:
+This Public build ships with our open-source Universal Light R1 & R2 Proxies (works out of the box on Orbit, R1 & R2 titles).
+Optional LumaPlay / signed Ubisoft loaders can be placed inside runtime\ (see runtime\README.md).
+If Windows Defender flags a proxy DLL, add an exclusion for this folder and your game folder.
+For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+"@
+    }
+
+    [System.IO.File]::WriteAllText((Join-Path $outDir "HOW_TO_USE.txt"), ($howTo -replace "`r`n", "`n" -replace "`n", "`r`n"), $utf8NoBom)
+
+    # Compress with Python zipfile (fast, deterministic, clean top-level folder inside ZIP)
+    $zipScript = @'
+import sys, zipfile
+from pathlib import Path
+
+src_dir = Path(sys.argv[1]).resolve()
+zip_file = Path(sys.argv[2]).resolve()
+parent = src_dir.parent
+
+with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for item in sorted(src_dir.rglob("*")):
+        rel = item.relative_to(parent).as_posix()
+        if item.is_dir():
+            # Preserve empty directories (e.g., Public BYOB placeholders)
+            if not any(item.iterdir()):
+                zf.writestr(rel.rstrip("/") + "/", b"")
+        elif item.is_file():
+            zf.write(item, arcname=rel)
+'@
+    $zipScript | python - $outDir $zipPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ZIP packaging failed for mode='$m'."
+    }
+
+    $zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+    Write-Host "Packaged ($m): $zipPath ($zipMb MB)" -ForegroundColor Green
 }
 
-Write-Host "[3/3] Generating dist\SHA256SUMS.txt..." -ForegroundColor Cyan
+Write-Host "[4/4] Generating dist\SHA256SUMS.txt..." -ForegroundColor Cyan
 $distDir = Join-Path $PSScriptRoot "dist"
-$exes = Get-ChildItem -Path $distDir -Filter "Ubisoft_Ach_Hub_v${AppVersion}*.exe" -File | Sort-Object Name
+$zips = Get-ChildItem -Path $distDir -Filter "Ubisoft_Ach_Hub_v${AppVersion}_*.zip" -File | Sort-Object Name
 $lines = @()
-foreach ($exe in $exes) {
-    $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $lines += "$hash  $($exe.Name)"
+foreach ($z in $zips) {
+    $hash = (Get-FileHash -Path $z.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $lines += "$hash  $($z.Name)"
 }
 $sumsPath = Join-Path $distDir "SHA256SUMS.txt"
-$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($sumsPath, (($lines -join "`n") + "`n"), $utf8NoBom)
 Write-Host "Wrote checksums: $sumsPath" -ForegroundColor Green
 Get-Content $sumsPath

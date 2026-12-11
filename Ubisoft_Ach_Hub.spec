@@ -1,13 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification for Ubisoft Achievements Hub.
+"""PyInstaller `--onedir` specification for Universal Ubisoft Achievements Hub.
 
-Supports two build modes controlled via UBIHUB_BUILD_MODE env var:
-  - "public": Bundles ONLY 100% original open-source assets (Python GUI,
-              games_db.json, and our own compiled R1/R2 Light Proxy DLLs).
-              Excludes third-party LumaPlay and proprietary Ubisoft DLLs so the
-              resulting EXE is safe for public GitHub Releases.
-  - "full"  : (default) Bundles all locally populated runtime/ assets for
-              personal offline all-in-one use.
+Builds a fast-launching windowed directory distribution via COLLECT(...):
+  - `Ubisoft_Ach_Hub.exe` sits at the root of the output directory with the
+    custom application icon and Windows v1.0.0.0 version metadata.
+  - Python runtime, CustomTkinter assets, and `assets/app_icon.ico` live cleanly
+    inside `_internal/`.
+  - `games_db.json`, `runtime/`, and `HOW_TO_USE.txt` are staged by `build_exe.ps1`
+    directly beside `Ubisoft_Ach_Hub.exe` (NOT inside `_internal/`) according to
+    `UBIHUB_BUILD_MODE` ("full" vs "public").
 """
 
 import os
@@ -15,39 +16,19 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
+APP_VERSION = "1.0.0"
 BUILD_MODE = os.environ.get("UBIHUB_BUILD_MODE", "full").strip().lower()
 IS_PUBLIC = BUILD_MODE == "public"
-APP_VERSION = "1.0.0"
-EXE_NAME = f"Ubisoft_Ach_Hub_v{APP_VERSION}_Public" if IS_PUBLIC else f"Ubisoft_Ach_Hub_v{APP_VERSION}"
+DIST_DIR_NAME = (
+    f"Ubisoft_Ach_Hub_v{APP_VERSION}_Public"
+    if IS_PUBLIC
+    else f"Ubisoft_Ach_Hub_v{APP_VERSION}_Full_AIO"
+)
 
-datas = [
-    (str(ROOT / "games_db.json"), "."),
-]
+datas = collect_data_files("customtkinter")
 icon_file = ROOT / "assets" / "app_icon.ico"
 if icon_file.is_file():
     datas.append((str(icon_file), "assets"))
-datas += collect_data_files("customtkinter")
-
-runtime_dir = ROOT / "runtime"
-if runtime_dir.is_dir():
-    if IS_PUBLIC:
-        # Include documentation, manifest, and ONLY our original open-source compiled proxies
-        for meta_name in ("README.md", "manifest.json"):
-            meta_file = runtime_dir / meta_name
-            if meta_file.is_file():
-                datas.append((str(meta_file), "runtime"))
-        proxy_dir = runtime_dir / "proxy"
-        if proxy_dir.is_dir():
-            for file_path in sorted(proxy_dir.glob("*.dll")):
-                datas.append((str(file_path), str(Path("runtime") / "proxy")))
-        dyn_loader = runtime_dir / "loaders" / "r1_x86" / "uplay_r1_loader_dynamic_all.dll"
-        if dyn_loader.is_file():
-            datas.append((str(dyn_loader), str(Path("runtime") / "loaders" / "r1_x86")))
-    else:
-        for file_path in runtime_dir.rglob("*"):
-            if file_path.is_file() and file_path.name != ".gitkeep":
-                rel_parent = file_path.parent.relative_to(ROOT)
-                datas.append((str(file_path), str(rel_parent)))
 
 hiddenimports = (
     collect_submodules("adapters")
@@ -74,22 +55,18 @@ a = Analysis(
 )
 
 pyz = PYZ(a.pure)
-
 version_file = ROOT / "version_info.txt"
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name=EXE_NAME,
+    exclude_binaries=True,
+    name="Ubisoft_Ach_Hub",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -98,4 +75,14 @@ exe = EXE(
     entitlements_file=None,
     icon=str(icon_file) if icon_file.is_file() else None,
     version=str(version_file) if version_file.is_file() else None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name=DIST_DIR_NAME,
 )

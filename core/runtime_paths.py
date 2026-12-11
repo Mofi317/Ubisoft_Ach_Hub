@@ -32,9 +32,20 @@ BUNDLE_ROOT = get_bundle_dir()
 
 
 def resolve_runtime_root() -> Path:
-    """Prefer external `<APP_DIR>/runtime` if populated, else fall back to bundled `_MEIPASS`."""
-    ext_runtime = PROJECT_ROOT / "runtime"
+    """Resolve the root directory containing `runtime/`.
+
+    In frozen `--onedir` builds, `runtime/` sits directly beside `Ubisoft_Ach_Hub.exe`
+    (`Path(sys.executable).resolve().parent`), NOT inside `_internal/`.
+    Prefer `<APP_DIR>/runtime` whenever it exists beside the executable (or has binaries),
+    and fall back to `_MEIPASS` only if no external `runtime/` directory is present.
+    """
+    app_dir = get_app_dir()
+    bundle_dir = get_bundle_dir()
+    ext_runtime = app_dir / "runtime"
+    bundle_runtime = bundle_dir / "runtime"
     if ext_runtime.is_dir():
+        if not bundle_runtime.is_dir():
+            return app_dir
         try:
             has_bins = any(
                 p.suffix.lower() in (".dll", ".exe") for p in ext_runtime.rglob("*") if p.is_file()
@@ -42,10 +53,10 @@ def resolve_runtime_root() -> Path:
         except OSError:
             has_bins = False
         if has_bins:
-            return PROJECT_ROOT
-    if (BUNDLE_ROOT / "runtime").is_dir():
-        return BUNDLE_ROOT
-    return PROJECT_ROOT
+            return app_dir
+    if bundle_runtime.is_dir():
+        return bundle_dir
+    return app_dir
 
 
 # Root runtime directory & metadata files

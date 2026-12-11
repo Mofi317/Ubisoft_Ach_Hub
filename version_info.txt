@@ -21,7 +21,7 @@ VSVersionInfo(
             StringStruct('FileVersion', '1.0.0.0'),
             StringStruct('InternalName', 'Ubisoft_Ach_Hub'),
             StringStruct('LegalCopyright', 'Open-Source PC Achievement Tracking Tool'),
-            StringStruct('OriginalFilename', 'Ubisoft_Ach_Hub_v1.0.0.exe'),
+            StringStruct('OriginalFilename', 'Ubisoft_Ach_Hub.exe'),
             StringStruct('ProductName', 'Universal Ubisoft Achievements Hub'),
             StringStruct('ProductVersion', '1.0.0.0'),
           ]

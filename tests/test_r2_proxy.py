@@ -143,6 +143,30 @@ class TestUniversalR2Proxy(unittest.TestCase):
             finally:
                 shutdown_app_logger()
 
+    def test_frozen_onedir_resolves_app_dir_and_runtime_beside_exe(self) -> None:
+        import sys
+        from unittest import mock
+        from core.runtime_paths import get_app_dir, get_bundle_dir, resolve_runtime_root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_exe = root / "Ubisoft_Ach_Hub.exe"
+            fake_exe.write_bytes(b"MZ")
+            internal = root / "_internal"
+            internal.mkdir()
+            (root / "runtime" / "proxy").mkdir(parents=True)
+            (root / "runtime" / "proxy" / "uplay_r1_proxy64.dll").write_bytes(b"MZ")
+            (root / "games_db.json").write_text('{"games": []}', encoding="utf-8")
+
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(sys, "executable", str(fake_exe)), \
+                 mock.patch.object(sys, "_MEIPASS", str(internal), create=True):
+                self.assertEqual(get_app_dir(), root)
+                self.assertEqual(get_bundle_dir(), internal)
+                self.assertEqual(resolve_runtime_root(), root)
+                self.assertTrue((get_app_dir() / "games_db.json").is_file())
+                self.assertTrue((resolve_runtime_root() / "runtime" / "proxy" / "uplay_r1_proxy64.dll").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

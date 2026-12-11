@@ -55,17 +55,17 @@ Ubisoft PC releases span more than a decade of incompatible loader ABIs — from
 
 ## Quick Start
 
-### Option A — Standalone Release Executable (Recommended)
-1. Download **`Ubisoft_Ach_Hub_v1.0.0.exe`** and place it in any writable folder (no Python installation required).
-2. Double-click the executable — on first launch it automatically seeds `games_db.json` and creates `logs/ubisoft_ach_hub.log`.
+### Option A — Standalone Portable Release ZIP (Recommended)
+1. Download the release `.zip` archive (`Ubisoft_Ach_Hub_v1.0.0_Public.zip` from GitHub Releases, or the All-in-One package) and **extract the entire folder** anywhere writable (for example `C:\Tools\Ubisoft_Ach_Hub`).
+2. Double-click **`Ubisoft_Ach_Hub.exe`** (no Python installation required; launches instantly with no temp extraction). `games_db.json`, `runtime\`, and `logs\ubisoft_ach_hub.log` all live directly beside `Ubisoft_Ach_Hub.exe`.
 3. In the **Quick Play** tab:
    - Click **Browse Folder** (select the game root or `bin\` folder) and click **Auto-Detect**.
    - Click **Setup & Play Now (Auto)** to back up existing files, deploy the optimal bridge, and launch the game.
    - After playing, click **Check Game Log** to confirm live unlocks or **Rollback Last Setup** to restore original files cleanly.
 
-> **Verify download integrity:** Compare the executable against `SHA256SUMS.txt` using PowerShell:
+> **Verify archive integrity:** Compare the downloaded `.zip` against `SHA256SUMS.txt` using PowerShell:
 > ```powershell
-> Get-FileHash .\Ubisoft_Ach_Hub_v1.0.0.exe -Algorithm SHA256
+> Get-FileHash .\Ubisoft_Ach_Hub_v1.0.0_*.zip -Algorithm SHA256
 > ```
 
 ### Option B — Run from Source
@@ -75,20 +75,20 @@ python main.py
 ```
 *(Or double-click `Run_Hub.bat`.)*
 
-### Building Standalone `.exe` & Checksums (PyInstaller)
+### Building Portable `--onedir` `.zip` Packages (PyInstaller)
 ```powershell
 pip install pyinstaller
 
-# Full all-in-one build (bundles local runtime/ assets) -> dist\Ubisoft_Ach_Hub_v1.0.0.exe
+# Full All-in-One ZIP (bundles local runtime/ assets beside the EXE) -> dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO.zip
 .\build_exe.ps1
 
-# Clean open-source public build (excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.0.0_Public.exe
+# Clean open-source Public Release ZIP (for GitHub Releases; excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.0.0_Public.zip
 .\build_exe.ps1 -Mode public
 
-# Build both executables + regenerate dist\SHA256SUMS.txt
+# Build both ZIP packages + regenerate dist\SHA256SUMS.txt
 .\build_exe.ps1 -Mode both
 ```
-Any runtime files placed inside an external `runtime/` folder next to the `.exe` automatically take priority over bundled assets.
+Each `--onedir` build places `Ubisoft_Ach_Hub.exe`, `games_db.json`, `HOW_TO_USE.txt`, and `runtime\` directly in the root folder (with Python/GUI internals neatly inside `_internal\`), so you can inspect or drop optional loaders directly into `runtime\` at any time.
 
 ---
 
@@ -136,8 +136,8 @@ Ubisoft_Ach_Hub/
 ├── native_proxy/            # C++ source & .def files for R1/R2 proxies & dynamic loader
 ├── runtime/                 # BYOB / compiled DLLs (excluded from Git via .gitignore)
 ├── tests/                   # Unit & integration test suite (pytest)
-├── Ubisoft_Ach_Hub.spec     # PyInstaller dual-mode build specification (full / public)
-└── build_exe.ps1            # One-command pytest + EXE build + SHA256SUMS generator
+├── Ubisoft_Ach_Hub.spec     # PyInstaller --onedir build specification (full / public)
+└── build_exe.ps1            # One-command pytest + --onedir ZIP packager + SHA256SUMS generator
 ```
 
 ---
