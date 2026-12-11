@@ -1,7 +1,0 @@
-Windows Registry Editor Version 5.00
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Ubisoft\Launcher]
-"InstallDir"=".\\"
-
-[HKEY_LOCAL_MACHINE\SOFTWARE\Ubisoft\Launcher]
-"InstallDir"=".\\"
