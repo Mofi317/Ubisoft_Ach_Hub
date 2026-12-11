@@ -1,0 +1,388 @@
+"""Atomic GSE Saves (and optional Goldberg SteamEmu Saves mirror) achievements.json writer."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Maximum sane Unix epoch in seconds (2100-01-01T00:00:00Z).
+_MAX_VALID_UNIX_SECONDS = 4_102_444_800
+
+
+def normalize_unix_timestamp(value: Any, fallback: Optional[int] = None) -> int:
+    """Normalize a timestamp in seconds, ms, us, or ns into sane Unix seconds.
+
+    Defends against microsecond/nanosecond timestamps reported in AW Next #212
+    (e.g. `1795000000000000`) that crash downstream Date formatters.
+    """
+    default_val = int(time.time()) if fallback is None else int(fallback)
+    if value is None or isinstance(value, bool):
+        return default_val
+    try:
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return default_val
+            num = float(raw)
+        elif isinstance(value, (int, float)):
+            num = float(value)
+        else:
+            return default_val
+    except (TypeError, ValueError):
+        return default_val
+
+    if num <= 0 or num != num or num == float("inf"):  # NaN / <=0 / inf
+        return default_val
+
+    # Scale down nanoseconds -> microseconds -> milliseconds -> seconds
+    if num >= 10_000_000_000_000_000:  # >= 1e16 (nanoseconds)
+        num = num / 1_000_000_000.0
+    elif num >= 10_000_000_000_000:  # >= 1e13 (microseconds)
+        num = num / 1_000_000.0
+    elif num >= 10_000_000_000:  # >= 1e10 (milliseconds)
+        num = num / 1_000.0
+
+    sec = int(num)
+    if sec <= 0 or sec > _MAX_VALID_UNIX_SECONDS:
+        return default_val
+    return sec
+
+
+def clear_readonly_attribute(path: Path) -> None:
+    """Clear the Windows/POSIX read-only flag on an existing output file before atomic replace.
+
+    Prevents Windows `SetRenameInformationFile / EPERM` failures (AW Next #60) when
+    replacing an output JSON file that inherited a read-only NTFS attribute.
+    """
+    try:
+        if path.exists():
+            mode = path.stat().st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def default_appdata_root() -> Path:
+    appdata = os.environ.get("APPDATA")
+    return Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+
+
+def default_gse_saves_root() -> Path:
+    return default_appdata_root() / "GSE Saves"
+
+
+def default_goldberg_steam_saves_root() -> Path:
+    return default_appdata_root() / "Goldberg SteamEmu Saves"
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    """Outcome of recording an unlock into GSE Saves."""
+
+    steam_appid: str
+    api_key: str
+    target_path: Path
+    status: str  # "written", "already_earned", "dry_run"
+    earned_time: int
+    mirrored_path: Optional[Path] = None
+
+
+class GSESavesWriter:
+    """Atomically merges unlocked achievements into GSE Saves/<SteamAppId>/achievements.json.
+
+    - Uses temp-file + os.replace so Achievement Watcher never reads half-written JSON.
+    - Preserves original earned_time if already earned: true (unless force=True for Test AW).
+    - Optionally mirrors writes to %APPDATA%\\Goldberg SteamEmu Saves\\<SteamAppId>\\achievements.json.
+    """
+
+    def __init__(
+        self,
+        gse_saves_root: Optional[Path] = None,
+        mirror_goldberg_steam: bool = False,
+        goldberg_steam_root: Optional[Path] = None,
+        dry_run: bool = False,
+    ) -> None:
+        self.gse_saves_root = Path(gse_saves_root) if gse_saves_root else default_gse_saves_root()
+        self.mirror_goldberg_steam = mirror_goldberg_steam
+        self.goldberg_steam_root = (
+            Path(goldberg_steam_root) if goldberg_steam_root else default_goldberg_steam_saves_root()
+        )
+        self.dry_run = dry_run
+
+    def target_path_for(self, steam_appid: str) -> Path:
+        appid = self._validate_appid(steam_appid)
+        return self.gse_saves_root / appid / "achievements.json"
+
+    def mirror_path_for(self, steam_appid: str) -> Path:
+        appid = self._validate_appid(steam_appid)
+        return self.goldberg_steam_root / appid / "achievements.json"
+
+    @staticmethod
+    def _validate_appid(steam_appid: str) -> str:
+        appid = str(steam_appid).strip()
+        if not appid:
+            raise ValueError("steam_appid must not be empty")
+        if "/" in appid or "\\" in appid or ".." in appid or ":" in appid or "\x00" in appid:
+            raise ValueError(f"Unsafe steam_appid path segment: {steam_appid!r}")
+        return appid
+
+    @staticmethod
+    def _is_earned(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        val = entry.get("earned", False)
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return val != 0
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes")
+        return False
+
+    @staticmethod
+    def _read_existing(path: Path) -> Dict[str, Any]:
+        if not path.is_file():
+            return {}
+        try:
+            text = path.read_text(encoding="utf-8-sig").strip()
+            if not text:
+                return {}
+            data = json.loads(text)
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    @staticmethod
+    def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".ach_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(payload, fh, indent=2, ensure_ascii=False, sort_keys=True)
+                fh.write("\n")
+            clear_readonly_attribute(path)
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+    def _write_single_target(
+        self,
+        path: Path,
+        api_key: str,
+        ts: int,
+        display_name: Optional[str],
+        description: Optional[str],
+        force: bool,
+    ) -> tuple[str, int]:
+        existing = self._read_existing(path)
+        prev = existing.get(api_key)
+
+        if self._is_earned(prev) and not force:
+            raw_prev_ts = prev.get("earned_time", ts)
+            kept_ts = normalize_unix_timestamp(raw_prev_ts, fallback=ts)
+            return "already_earned", kept_ts
+
+        entry: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {}
+        entry["earned"] = True
+        entry["earned_time"] = ts
+        if display_name and ("displayName" not in entry or force):
+            entry["displayName"] = display_name
+        if description and ("description" not in entry or force):
+            entry["description"] = description
+
+        if self.dry_run:
+            return "dry_run", ts
+
+        existing[api_key] = entry
+        self._atomic_write_json(path, existing)
+        return "written", ts
+
+    def record_unlock(
+        self,
+        steam_appid: str,
+        api_key: str,
+        earned_time: Optional[int] = None,
+        display_name: Optional[str] = None,
+        description: Optional[str] = None,
+        force: bool = False,
+    ) -> WriteResult:
+        """Record an achievement unlock into GSE Saves (and optional Goldberg SteamEmu mirror)."""
+        appid = self._validate_appid(steam_appid)
+        key = str(api_key).strip()
+        if not key:
+            raise ValueError("api_key must not be empty")
+
+        ts = normalize_unix_timestamp(earned_time, fallback=int(time.time()))
+        target = self.target_path_for(appid)
+
+        # If mirroring is enabled and not forcing, check whether mirror already has a preserved
+        # earned_time when primary does not, so both roots always converge on the exact same timestamp.
+        effective_ts = ts
+        if self.mirror_goldberg_steam and not force:
+            mirror_target_pre = self.mirror_path_for(appid)
+            primary_existing = self._read_existing(target).get(key)
+            if not self._is_earned(primary_existing):
+                mirror_existing = self._read_existing(mirror_target_pre).get(key)
+                if self._is_earned(mirror_existing):
+                    raw_m_ts = mirror_existing.get("earned_time")
+                    norm_m_ts = normalize_unix_timestamp(raw_m_ts, fallback=0)
+                    if norm_m_ts > 0:
+                        effective_ts = norm_m_ts
+
+        status, final_ts = self._write_single_target(
+            target, key, effective_ts, display_name, description, force=force
+        )
+
+        mirrored: Optional[Path] = None
+        if self.mirror_goldberg_steam:
+            mirror_target = self.mirror_path_for(appid)
+            self._write_single_target(
+                mirror_target, key, final_ts, display_name, description, force=force
+            )
+            mirrored = mirror_target
+
+        return WriteResult(
+            steam_appid=appid,
+            api_key=key,
+            target_path=target,
+            status=status,
+            earned_time=final_ts,
+            mirrored_path=mirrored,
+        )
+
+    def simulate_unlock(
+        self,
+        steam_appid: str,
+        api_key: str,
+        display_name: Optional[str] = None,
+        description: Optional[str] = None,
+        force: bool = True,
+    ) -> WriteResult:
+        """Simulate an unlock (default force=True) to trigger an immediate Achievement Watcher toast."""
+        return self.record_unlock(
+            steam_appid=steam_appid,
+            api_key=api_key,
+            earned_time=int(time.time()),
+            display_name=display_name or f"Simulated Unlock ({api_key})",
+            description=description or "Generated by Ubisoft Achievement Hub Test AW simulator.",
+            force=force,
+        )
+
+    def read_achievements(self, steam_appid: str) -> Dict[str, Any]:
+        """Read current achievements.json payload for `steam_appid` from primary GSE Saves."""
+        target = self.target_path_for(steam_appid)
+        return self._read_existing(target)
+
+    def relock_achievement(
+        self,
+        steam_appid: str,
+        api_key: str,
+        *,
+        remove_entry: bool = False,
+    ) -> WriteResult:
+        """Relock (earned=False, earned_time=0) or remove an achievement entry atomically."""
+        appid = self._validate_appid(steam_appid)
+        key = str(api_key).strip()
+        if not key:
+            raise ValueError("api_key must not be empty")
+
+        def _apply(path: Path) -> str:
+            existing = self._read_existing(path)
+            if key not in existing:
+                return "not_found"
+            if self.dry_run:
+                return "dry_run"
+            if remove_entry:
+                del existing[key]
+            else:
+                entry = dict(existing[key]) if isinstance(existing[key], dict) else {}
+                entry["earned"] = False
+                entry["earned_time"] = 0
+                existing[key] = entry
+            self._atomic_write_json(path, existing)
+            return "relocked"
+
+        target = self.target_path_for(appid)
+        status = _apply(target)
+        mirrored: Optional[Path] = None
+        if self.mirror_goldberg_steam:
+            mirror_target = self.mirror_path_for(appid)
+            _apply(mirror_target)
+            mirrored = mirror_target
+
+        return WriteResult(
+            steam_appid=appid,
+            api_key=key,
+            target_path=target,
+            status=status,
+            earned_time=0,
+            mirrored_path=mirrored,
+        )
+
+    def reset_game_achievements(
+        self,
+        steam_appid: str,
+        *,
+        remove_file: bool = False,
+    ) -> int:
+        """Relock all achievements in place (or delete achievements.json) for `steam_appid`.
+
+        Returns the number of achievement entries affected in the primary file.
+        """
+        appid = self._validate_appid(steam_appid)
+
+        def _reset_target(path: Path) -> int:
+            existing = self._read_existing(path)
+            count = len(existing)
+            if self.dry_run:
+                return count
+            if remove_file:
+                if path.is_file():
+                    clear_readonly_attribute(path)
+                    path.unlink()
+                return count
+            if not existing:
+                return 0
+            relocked: Dict[str, Any] = {}
+            for k, val in existing.items():
+                entry = dict(val) if isinstance(val, dict) else {}
+                entry["earned"] = False
+                entry["earned_time"] = 0
+                relocked[k] = entry
+            self._atomic_write_json(path, relocked)
+            return count
+
+        target = self.target_path_for(appid)
+        affected = _reset_target(target)
+        if self.mirror_goldberg_steam:
+            _reset_target(self.mirror_path_for(appid))
+        return affected
+
+    def write_raw_achievements(
+        self,
+        steam_appid: str,
+        payload: Dict[str, Any],
+    ) -> Path:
+        """Atomically write a complete validated achievements.json dict to GSE Saves (+ mirror)."""
+        appid = self._validate_appid(steam_appid)
+        if not isinstance(payload, dict):
+            raise ValueError("achievements payload must be a JSON object")
+        target = self.target_path_for(appid)
+        if not self.dry_run:
+            self._atomic_write_json(target, payload)
+            if self.mirror_goldberg_steam:
+                self._atomic_write_json(self.mirror_path_for(appid), payload)
+        return target

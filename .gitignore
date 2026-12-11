@@ -1,0 +1,30 @@
+# Python bytecode, caches & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build outputs & archives
+build/
+dist/
+*.zip
+
+# User configuration, secrets, backups, save vaults & runtime logs
+hub_config.json
+save_vault/
+deploy_backups/
+logs/
+*.log
+state/
+app_settings.ini
+custom_games.json
+
+# User-supplied / compiled runtime binaries (keep runtime/README.md, manifest.json & .gitkeep)
+runtime/**/*.dll
+runtime/**/*.exe
+runtime/**/*.wav
+
+# Research scratch notes (optional local downloads)
+research/

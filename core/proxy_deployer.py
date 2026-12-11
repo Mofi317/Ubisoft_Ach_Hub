@@ -1,0 +1,458 @@
+"""Universal lightweight Uplay R1 achievement proxy deployer (x86 & x64).
+
+Works on Orbit + R1 hybrid titles (e.g., Assassin's Creed Revelations, 2011 era)
+and any Uplay R1 title that does not enforce Authenticode signature checks on
+`uplay_r1_loader*.dll`:
+  - Preserves the game's existing working loader/crack as `uplay_r1_orig32.dll`
+    (or `uplay_r1_orig64.dll`), so saves/login/Orbit keep working untouched.
+  - Installs the statically-linked lightweight proxy as `uplay_r1_loader*.dll`.
+  - Generates `uplay_ach_map.ini` pointing at GSE Saves (and optional Goldberg).
+  - Supports full backup and 1-click rollback via `FileDeployer`.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer
+from core.mapper import map_achievement_id
+from core.pe_detector import (
+    PROFILE_UPC_R2,
+    UPC_R2_LOADER_NAMES,
+    GameFolderInspection,
+    inspect_game_folder,
+    parse_pe,
+)
+from core.runtime_paths import PROJECT_ROOT, resolve_runtime_root
+
+LogCallback = Callable[[str], None]
+
+PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
+DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
+DEFAULT_PROXY_BACKUP_DIR = PROJECT_ROOT / "deploy_backups" / "r1_proxy"
+
+
+@dataclass
+class ProxyLogReport:
+    """Parsed summary of a game's `uplay_ach_debug.log` written by Light R1/R2 Proxy."""
+
+    log_path: Path
+    exists: bool
+    healthy: bool = False
+    generation: Optional[str] = None
+    arch: Optional[str] = None
+    self_dll: Optional[str] = None
+    orig_dll: Optional[str] = None
+    orig_loaded: Optional[bool] = None
+    steam_appid: Optional[str] = None
+    write_gse: Optional[bool] = None
+    map_entries: Optional[int] = None
+    id_offset: Optional[int] = None
+    product_id: Optional[str] = None
+    unlocked_keys: List[str] = field(default_factory=list)
+    last_lines: List[str] = field(default_factory=list)
+    issues: List[str] = field(default_factory=list)
+
+
+_PROXY_INIT_RE = re.compile(
+    r"\[(?P<tag>R2-x64|R2-x86|x64|x86)\]\s+Universal(?:\s+R2)?\s+Proxy initialized\.\s+"
+    r"Self=(?P<self>[^\s|]+)\s*\|\s*Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LOADED|MISSING)\)\s*\|\s*"
+    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
+    r"MapEntries=(?P<entries>\d+)\s*\|\s*IdOffset=(?P<offset>-?\d+)"
+)
+_PROXY_UNLOCK_RE = re.compile(
+    r"(?:UPLAY_ACH_EarnAchievement|UPLAY_ACH_Write|UPC_AchievementUnlock)\s*->\s*"
+    r"RawID=(?P<raw>\d+)\s*\|\s*MappedID=(?P<mapped>-?\d+)\s*->\s*Key=(?P<key>\S+)"
+)
+_PROXY_UPC_INIT_RE = re.compile(r"UPC_Init called\s*->\s*Version=\d+\s*\|\s*ProductId=(?P<pid>-?\d+)")
+
+
+def parse_proxy_log(log_path: Path | str) -> ProxyLogReport:
+    """Parse `uplay_ach_debug.log` produced by our Universal R1/R2 Light Proxy."""
+    target = Path(log_path)
+    report = ProxyLogReport(log_path=target, exists=target.is_file())
+    if not report.exists:
+        report.issues.append(
+            f"Proxy log not found yet ({target.name}). Launch the game once (or unlock an achievement for UPLAY_Startup builds)."
+        )
+        return report
+
+    try:
+        lines = [ln.strip() for ln in target.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError as exc:
+        report.issues.append(f"Failed to read proxy log: {exc}")
+        return report
+
+    report.last_lines = lines[-12:]
+    seen_keys: List[str] = []
+    for line in lines:
+        m_init = _PROXY_INIT_RE.search(line)
+        if m_init:
+            tag = m_init.group("tag")
+            report.generation = "R2" if tag.startswith("R2-") else "R1"
+            report.arch = "x64" if "x64" in tag else "x86"
+            report.self_dll = m_init.group("self")
+            report.orig_dll = m_init.group("orig")
+            report.orig_loaded = m_init.group("orig_state") == "LOADED"
+            appid = m_init.group("appid")
+            report.steam_appid = None if appid == "(not set)" else appid
+            report.write_gse = m_init.group("gse") == "1"
+            report.map_entries = int(m_init.group("entries"))
+            report.id_offset = int(m_init.group("offset"))
+            continue
+
+        m_pid = _PROXY_UPC_INIT_RE.search(line)
+        if m_pid:
+            report.product_id = m_pid.group("pid")
+            continue
+
+        m_ach = _PROXY_UNLOCK_RE.search(line)
+        if m_ach:
+            entry = f"{m_ach.group('key')} (RawID={m_ach.group('raw')})"
+            if entry not in seen_keys:
+                seen_keys.append(entry)
+
+    report.unlocked_keys = seen_keys
+    if report.orig_loaded is False:
+        report.issues.append(
+            f"Original loader '{report.orig_dll}' was MISSING when proxy initialized (check antivirus/quarantine)."
+        )
+    if not report.steam_appid:
+        report.issues.append("SteamAppId was not set in uplay_ach_map.ini.")
+    if report.self_dll is None:
+        report.issues.append("Proxy log exists but no initialization line was found.")
+
+    report.healthy = bool(report.self_dll and report.orig_loaded is not False and not report.issues)
+    return report
+
+
+@dataclass
+class ProxyDeploymentReport:
+    """Outcome of deploying the lightweight universal R1 achievement proxy."""
+
+    ok: bool
+    game_dir: Path
+    exe_dir: Optional[Path]
+    game_exe: Optional[Path]
+    inspection: GameFolderInspection
+    arch: Optional[str] = None
+    proxy_source: Optional[Path] = None
+    target_loader_path: Optional[Path] = None
+    orig_loader_path: Optional[Path] = None
+    ini_path: Optional[Path] = None
+    backup_root: Optional[Path] = None
+    dry_run: bool = False
+    deployments: List[DeploymentResult] = field(default_factory=list)
+    backups: List[BackupEntry] = field(default_factory=list)
+    created_files: List[Path] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+
+
+def is_universal_proxy_dll(dll_path: Path) -> bool:
+    """Return True if dll_path is already our compiled Universal Uplay R1 Proxy."""
+    if not dll_path.is_file():
+        return False
+    pe = parse_pe(dll_path)
+    return bool(pe.is_pe and PROXY_MARKER_EXPORT in set(pe.export_names))
+
+
+def generate_proxy_map_ini(
+    game: Dict[str, Any],
+    *,
+    write_gse: bool = True,
+    write_goldberg: bool = False,
+    write_codex: bool = False,
+    custom_json_dir: str = "",
+    id_offset: int = 0,
+    debug_log: bool = True,
+) -> str:
+    """Generate uplay_ach_map.ini for the lightweight universal R1 proxy."""
+    steam_appid = str(game.get("steam_appid", "") or "").strip()
+    if not steam_appid:
+        raise ValueError(
+            f"Game '{game.get('name') or game.get('slug') or 'unknown'}' has no SteamAppId configured."
+        )
+    key_prefix = str(game.get("key_prefix", "") or "").strip()
+
+    lines: List[str] = [
+        "[Settings]",
+        f"SteamAppId = {steam_appid}",
+        f"KeyPrefix = {key_prefix}",
+        f"IdOffset = {int(id_offset)}",
+        f"WriteGSE = {1 if write_gse else 0}",
+        f"WriteGoldberg = {1 if write_goldberg else 0}",
+        f"WriteCodex = {1 if write_codex else 0}",
+        f"CustomJsonDir = {custom_json_dir.strip()}",
+        f"DebugLog = {1 if debug_log else 0}",
+        "",
+        "[Map]",
+    ]
+
+    raw_achs = game.get("achievements", {})
+    if isinstance(raw_achs, dict):
+        sortable = sorted(
+            raw_achs.items(),
+            key=lambda kv: (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0])),
+        )
+        for raw_key, _meta in sortable:
+            digits = "".join(ch for ch in str(raw_key) if ch.isdigit())
+            if not digits:
+                continue
+            api_key = map_achievement_id(digits, game)
+            if api_key:
+                lines.append(f"{int(digits)} = {api_key}")
+
+    lines.extend(["", "[ActionMap]"])
+    return "\n".join(lines) + "\n"
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        try:
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".proxy_ini_", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def deploy_r1_proxy(
+    game: Dict[str, Any],
+    game_dir: Path | str,
+    *,
+    proxy_runtime_dir: Optional[Path | str] = None,
+    backup_root: Optional[Path | str] = None,
+    main_exe: Optional[Path | str] = None,
+    write_gse: bool = True,
+    write_goldberg: bool = False,
+    custom_json_dir: str = "",
+    id_offset: int = 0,
+    dry_run: bool = False,
+    on_log: Optional[LogCallback] = None,
+) -> ProxyDeploymentReport:
+    """Deploy the lightweight universal R1 achievement proxy + uplay_ach_map.ini."""
+    folder = Path(game_dir)
+    proxy_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
+    bkp_root = Path(backup_root) if backup_root is not None else DEFAULT_PROXY_BACKUP_DIR
+
+    inspection = inspect_game_folder(folder, main_exe=main_exe)
+    report = ProxyDeploymentReport(
+        ok=False,
+        game_dir=folder,
+        exe_dir=inspection.main_exe.parent if inspection.main_exe else None,
+        game_exe=inspection.main_exe,
+        inspection=inspection,
+        arch=inspection.arch,
+        backup_root=bkp_root,
+        dry_run=dry_run,
+    )
+
+    if inspection.main_exe is None or inspection.exe_report is None or not inspection.exe_report.is_valid_pe:
+        report.errors.append("Cannot deploy R1 proxy: no valid game executable found.")
+        return report
+
+    imported_fns = set(inspection.exe_report.imported_uplay_functions or [])
+    has_visible_startup = bool(
+        imported_fns & {"UPLAY_Init", "UPLAY_Startup", "UPLAY_Start", "UPLAY_StartCN", "UPC_Init"}
+    )
+    if has_visible_startup and not (
+        imported_fns
+        & {
+            "UPLAY_ACH_EarnAchievement",
+            "UPLAY_ACH_Write",
+            "UPLAY_WIN_SetActionsCompleted",
+            "UPC_AchievementUnlock",
+        }
+    ):
+        report.warnings.append(
+            f"WARNING: '{inspection.main_exe.name}' does not import any Uplay achievement API "
+            "(UPLAY_ACH_EarnAchievement / UPLAY_ACH_Write / UPC_AchievementUnlock). "
+            "This older EXE build may not fire achievements."
+        )
+
+    arch = inspection.exe_report.arch
+    if arch not in ("x86", "x64"):
+        report.errors.append(f"Unsupported game architecture for proxy: {arch}")
+        return report
+
+    exe_dir = inspection.main_exe.parent
+    imported_lower = {n.lower() for n in (inspection.exe_report.imported_loaders or [])}
+    is_r2 = (
+        inspection.profile == PROFILE_UPC_R2
+        or bool(imported_lower & UPC_R2_LOADER_NAMES)
+        or (
+            not imported_lower
+            and any((exe_dir / name).is_file() for name in UPC_R2_LOADER_NAMES)
+        )
+    )
+
+    if is_r2:
+        if arch == "x64":
+            proxy_src = proxy_dir / "uplay_r2_proxy64.dll"
+            orig_name = "uplay_r2_orig64.dll"
+            upc_candidate = "upc_r2_loader64.dll"
+            uplay_candidate = "uplay_r2_loader64.dll"
+        else:
+            proxy_src = proxy_dir / "uplay_r2_proxy32.dll"
+            orig_name = "uplay_r2_orig32.dll"
+            upc_candidate = "upc_r2_loader.dll"
+            uplay_candidate = "uplay_r2_loader.dll"
+    else:
+        if arch == "x64":
+            proxy_src = proxy_dir / "uplay_r1_proxy64.dll"
+            orig_name = "uplay_r1_orig64.dll"
+            upc_candidate = "upc_r1_loader64.dll"
+            uplay_candidate = "uplay_r1_loader64.dll"
+        else:
+            proxy_src = proxy_dir / "uplay_r1_proxy32.dll"
+            orig_name = "uplay_r1_orig32.dll"
+            upc_candidate = "upc_r1_loader.dll"
+            uplay_candidate = "uplay_r1_loader.dll"
+
+    # Auto-detect whether this game imports upc_*_loader*.dll or uplay_*_loader*.dll
+    if upc_candidate in imported_lower:
+        loader_name = upc_candidate
+    elif uplay_candidate in imported_lower:
+        loader_name = uplay_candidate
+    elif (exe_dir / upc_candidate).is_file() and not (exe_dir / uplay_candidate).is_file():
+        loader_name = upc_candidate
+    else:
+        loader_name = uplay_candidate
+
+    report.proxy_source = proxy_src
+    target_loader = exe_dir / loader_name
+    orig_loader = exe_dir / orig_name
+    ini_target = exe_dir / "uplay_ach_map.ini"
+    report.target_loader_path = target_loader
+    report.orig_loader_path = orig_loader
+    report.ini_path = ini_target
+
+    if not proxy_src.is_file():
+        report.errors.append(f"Compiled proxy DLL not found: {proxy_src}")
+        return report
+
+    try:
+        ini_text = generate_proxy_map_ini(
+            game,
+            write_gse=write_gse,
+            write_goldberg=write_goldberg,
+            custom_json_dir=custom_json_dir,
+            id_offset=id_offset,
+        )
+    except ValueError as exc:
+        report.errors.append(str(exc))
+        return report
+
+    deployer = FileDeployer(
+        backup_root=bkp_root,
+        enforce_restrictions=False,
+        on_log=on_log,
+    )
+
+    def _deploy(src: Path, dst: Path) -> Optional[DeploymentResult]:
+        existed = dst.exists()
+        res = deployer.deploy_file(
+            src,
+            dst,
+            mode="replace" if existed else "copy",
+            create_backup=True,
+            verify_hash=True,
+            dry_run=dry_run,
+            confirmed=True,
+        )
+        report.deployments.append(res)
+        if res.backup_entry is not None:
+            report.backups.append(res.backup_entry)
+        if not dry_run and not existed and res.status == "completed":
+            report.created_files.append(dst)
+        if res.status not in ("completed", "skipped", "dry_run"):
+            report.errors.append(f"Failed to deploy '{dst.name}': {res.message}")
+            return None
+        return res
+
+    # Preserve existing loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
+    already_proxy = is_universal_proxy_dll(target_loader)
+    if target_loader.is_file() and not already_proxy and not orig_loader.is_file():
+        if _deploy(target_loader, orig_loader) is None:
+            return report
+    elif already_proxy and orig_loader.is_file():
+        report.warnings.append(f"Existing proxy detected; keeping preserved {orig_name}.")
+
+    # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
+    if _deploy(proxy_src, target_loader) is None:
+        return report
+
+    # Write uplay_ach_map.ini atomically (with backup if overwriting)
+    if not dry_run:
+        ini_existed = ini_target.exists()
+        if ini_existed:
+            bkp = deployer.backup_file(
+                ini_target,
+                operation="r1_proxy_ini",
+                note=f"Pre-overwrite backup for {game.get('slug', 'game')}",
+            )
+            if bkp is not None:
+                report.backups.append(bkp)
+        _atomic_write_text(ini_target, ini_text)
+        if not ini_existed:
+            report.created_files.append(ini_target)
+
+    if on_log:
+        gen_tag = "R2 Proxy" if is_r2 else "R1 Proxy"
+        on_log(
+            f"[{gen_tag}] Installed {proxy_src.name} -> {target_loader.name} "
+            f"(orig={orig_loader.name}, SteamAppId={game.get('steam_appid')}, "
+            f"WriteGSE={int(write_gse)}, WriteGoldberg={int(write_goldberg)})."
+        )
+
+    report.ok = True
+    return report
+
+
+def rollback_r1_proxy(
+    report: ProxyDeploymentReport,
+    *,
+    on_log: Optional[LogCallback] = None,
+) -> List[str]:
+    """Restore backed-up original loader and remove proxy-created files."""
+    errors: List[str] = []
+    bkp_root = report.backup_root or DEFAULT_PROXY_BACKUP_DIR
+    deployer = FileDeployer(
+        backup_root=bkp_root,
+        enforce_restrictions=False,
+        on_log=on_log,
+    )
+
+    for entry in reversed(report.backups):
+        res = deployer.restore_backup(entry.backup_id, confirmed=True)
+        if res.status != "completed":
+            errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+
+    for created in reversed(report.created_files):
+        if created.exists():
+            try:
+                os.chmod(created, stat.S_IWRITE | stat.S_IREAD)
+                created.unlink()
+            except OSError as exc:
+                errors.append(f"Failed to remove {created}: {exc}")
+
+    return errors

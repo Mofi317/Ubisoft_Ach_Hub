@@ -1,0 +1,1175 @@
+"""Pure-Python (struct-only) PE inspector for Ubisoft game folders and loader DLLs.
+
+Inspects Windows PE32 / PE32+ executables and DLLs before deployment with zero
+external dependencies:
+- Parses Static Import Table (DataDirectory[1]) and Delay Import Table
+  (DataDirectory[13]) of the main game executable so unused/stray DLLs in the
+  game folder never mislead API detection.
+- Detects PE architecture (x86 / x64), imported Ubisoft loader(s), exact
+  imported UPLAY_* / UPC_* functions, and the game's API profile:
+    * "r1_2011_orbit" — ubiorbitapi_r2_loader + uplay_r1_loader (UPLAY_Init / UPLAY_ACH_Write)
+    * "r1_2013"       — uplay_r1_loader with UPLAY_Startup
+    * "r1_2018"       — uplay_r1_loader with UPLAY_Start / UPLAY_StartCN
+    * "upc_r1"        — upc_r1_loader / upc_r1_loader64
+    * "upc_r2"        — upc_r2_loader / upc_r2_loader64 / uplay_r2_loader*
+- Inspects existing loader DLLs in the game folder and flags each as
+  "CLEAN_ORIGINAL" or "CRACK/MODIFIED" using:
+    * Authenticode Security Directory presence + "Ubisoft" in certificate
+    * Forwarded exports count == 0 (rejects RELOADED-style forwarded proxies)
+    * Static imports include ADVAPI32.dll
+- Validates candidate UbiAPI.dll files (InternalName uplay_r1.dll or
+  uplay_r164.dll, >= 100 exports, Ubisoft signed, matching arch) before
+  deployment into LumaPlayFiles.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+# PE constants
+PE_MACHINE_X86 = 0x014C
+PE_MACHINE_X64 = 0x8664
+PE32_MAGIC = 0x10B
+PE32PLUS_MAGIC = 0x20B
+IMAGE_FILE_DLL = 0x2000
+
+# Data directory indices
+DIR_EXPORT = 0
+DIR_IMPORT = 1
+DIR_RESOURCE = 2
+DIR_SECURITY = 4
+DIR_DELAY_IMPORT = 13
+
+RT_VERSION = 16
+
+# Safety bounds against malformed/crafted PE files
+MAX_SECTIONS = 256
+MAX_IMPORT_DESCRIPTORS = 4096
+MAX_THUNKS_PER_DLL = 65536
+MAX_EXPORTS = 65536
+MAX_RESOURCE_DEPTH = 6
+
+# Recognized Ubisoft loader DLL filenames (lowercase)
+ORBIT_LOADER_NAMES = frozenset(
+    {
+        "ubiorbitapi_r2_loader.dll",
+        "ubiorbitapi_r2_loader64.dll",
+    }
+)
+UPLAY_R1_LOADER_NAMES = frozenset(
+    {
+        "uplay_r1_loader.dll",
+        "uplay_r1_loader64.dll",
+    }
+)
+UPC_R1_LOADER_NAMES = frozenset(
+    {
+        "upc_r1_loader.dll",
+        "upc_r1_loader64.dll",
+    }
+)
+UPC_R2_LOADER_NAMES = frozenset(
+    {
+        "upc_r2_loader.dll",
+        "upc_r2_loader64.dll",
+        "uplay_r2_loader.dll",
+        "uplay_r2_loader64.dll",
+    }
+)
+ALL_UBISOFT_LOADER_NAMES = (
+    ORBIT_LOADER_NAMES | UPLAY_R1_LOADER_NAMES | UPC_R1_LOADER_NAMES | UPC_R2_LOADER_NAMES
+)
+
+# Profile identifiers
+PROFILE_R1_2011_ORBIT = "r1_2011_orbit"
+PROFILE_R1_2013 = "r1_2013"
+PROFILE_R1_2018 = "r1_2018"
+PROFILE_UPC_R1 = "upc_r1"
+PROFILE_UPC_R2 = "upc_r2"
+PROFILE_ORBIT_ONLY = "orbit_only"
+PROFILE_R1_UNKNOWN = "r1_unknown"
+PROFILE_NONE = "none"
+
+# Loader DLL inspection verdicts
+DLL_STATUS_CLEAN_ORIGINAL = "CLEAN_ORIGINAL"
+DLL_STATUS_CRACK_MODIFIED = "CRACK/MODIFIED"
+DLL_STATUS_INVALID_PE = "INVALID_PE"
+
+# UbiAPI.dll validation constants
+VALID_UBIAPI_INTERNAL_NAMES = frozenset(
+    {
+        "uplay_r1.dll",
+        "uplay_r164.dll",
+        "ubisoft connect api r1",
+        "uplay api r1",
+    }
+)
+_UBIAPI_ARCH_SPECIFIC_NAMES = {
+    "uplay_r1.dll": "x86",
+    "uplay_r164.dll": "x64",
+}
+MIN_UBIAPI_EXPORTS = 100
+
+# Non-game helper executable name patterns deprioritized during folder scanning
+_IGNORED_EXE_SUBSTRINGS = (
+    "unins",
+    "uninstall",
+    "dxsetup",
+    "vcredist",
+    "redist",
+    "ubisoftconnect",
+    "uplayinstaller",
+    "lumaplay",
+    "crashreport",
+    "crashhandler",
+    "crashdump",
+    "easyanticheat",
+    "battleye",
+    "beservice",
+    "dotNetFx",
+    "ndp4",
+    "directx",
+    "punkbuster",
+    "pbsvc",
+    "gu.exe",
+    "updater",
+    "editor",
+    "benchmark",
+    "launcher",
+    "gdf",
+    "firewall",
+    "setup",
+    "install",
+    "config",
+    "ige_",
+    "wpf",
+    "injector",
+    "quicksfv",
+)
+
+# Non-game support/redist subdirectories skipped during EXE and loader scanning
+_IGNORED_SCAN_DIRS = frozenset(
+    {
+        "_redist",
+        "redist",
+        "_commonredist",
+        "support",
+        "directx",
+        "vcredist",
+        "dotnet",
+        "nodvd",
+        "md5",
+        "__pycache__",
+    }
+)
+
+# Suspicious PE section prefixes commonly emitted by scene cracks / packers
+_SUSPICIOUS_CRACK_SECTION_PREFIXES = (
+    ".3dm",
+    ".rld",
+    ".vmp",
+    ".upx",
+    ".themida",
+    ".enigma",
+    ".aspack",
+)
+
+
+@dataclass(frozen=True)
+class PESection:
+    """Single PE section header."""
+
+    name: str
+    virtual_size: int
+    virtual_address: int
+    raw_size: int
+    raw_ptr: int
+
+
+@dataclass(frozen=True)
+class ParsedPE:
+    """Parsed structural view of a Windows PE32 / PE32+ binary."""
+
+    path: Path
+    is_pe: bool
+    arch: Optional[str] = None  # "x86" | "x64" | None
+    is_dll: bool = False
+    machine: Optional[int] = None
+    timestamp: Optional[int] = None
+    image_base: int = 0
+    sections: Tuple[PESection, ...] = ()
+    static_imports: Dict[str, List[str]] = field(default_factory=dict)
+    delay_imports: Dict[str, List[str]] = field(default_factory=dict)
+    export_names: List[str] = field(default_factory=list)
+    export_count: int = 0
+    forwarded_exports: List[str] = field(default_factory=list)
+    forwarded_export_count: int = 0
+    has_security_directory: bool = False
+    security_directory_size: int = 0
+    has_ubisoft_signature: bool = False
+    version_strings: Dict[str, str] = field(default_factory=dict)
+    error: Optional[str] = None
+
+    @property
+    def internal_name(self) -> Optional[str]:
+        return self.version_strings.get("InternalName")
+
+
+@dataclass(frozen=True)
+class ExeImportReport:
+    """API classification derived strictly from a game executable's import tables."""
+
+    exe_path: Path
+    is_valid_pe: bool
+    arch: Optional[str]
+    profile: str
+    imported_loaders: List[str] = field(default_factory=list)
+    static_imported_loaders: List[str] = field(default_factory=list)
+    delay_imported_loaders: List[str] = field(default_factory=list)
+    imported_uplay_functions: List[str] = field(default_factory=list)
+    loader_functions: Dict[str, List[str]] = field(default_factory=dict)
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class LoaderDLLInspection:
+    """Integrity/cleanliness verdict for an existing Ubisoft loader DLL."""
+
+    path: Path
+    filename: str
+    status: str  # "CLEAN_ORIGINAL" | "CRACK/MODIFIED" | "INVALID_PE"
+    is_clean_original: bool
+    arch: Optional[str]
+    has_security_directory: bool
+    has_ubisoft_signature: bool
+    export_count: int
+    forwarded_export_count: int
+    forwarded_exports: List[str] = field(default_factory=list)
+    imports_advapi32: bool = False
+    static_import_dlls: List[str] = field(default_factory=list)
+    internal_name: Optional[str] = None
+    reasons: List[str] = field(default_factory=list)
+    imported_by_exe: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class UbiAPIValidationResult:
+    """Validation result for a candidate UbiAPI.dll (uplay_r1.dll / uplay_r164.dll)."""
+
+    path: Path
+    valid: bool
+    arch: Optional[str]
+    internal_name: Optional[str]
+    export_count: int
+    forwarded_export_count: int
+    has_ubisoft_signature: bool
+    reasons: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class GameFolderInspection:
+    """Complete pre-deployment PE inspection result for a Ubisoft game folder."""
+
+    game_dir: Path
+    main_exe: Optional[Path]
+    exe_report: Optional[ExeImportReport]
+    arch: Optional[str]
+    profile: str
+    recommended_loader_asset: Optional[str]
+    folder_loaders: List[LoaderDLLInspection] = field(default_factory=list)
+    unused_folder_dlls: List[Path] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+def _read_c_string(data: bytes, offset: Optional[int], max_len: int = 512) -> Optional[str]:
+    if offset is None or offset < 0 or offset >= len(data):
+        return None
+    end = data.find(b"\x00", offset, min(len(data), offset + max_len))
+    if end == -1:
+        return None
+    return data[offset:end].decode("ascii", errors="replace")
+
+
+def _rva_to_offset(rva: int, sections: Sequence[PESection]) -> Optional[int]:
+    if rva <= 0:
+        return None
+    for sec in sections:
+        span = max(sec.virtual_size, sec.raw_size)
+        if sec.virtual_address <= rva < sec.virtual_address + span:
+            rel = rva - sec.virtual_address
+            if rel < sec.raw_size:
+                return sec.raw_ptr + rel
+            return None
+    return None
+
+
+def _parse_thunk_table(
+    data: bytes,
+    table_rva: int,
+    is_pe64: bool,
+    sections: Sequence[PESection],
+    image_base: int = 0,
+    values_are_va: bool = False,
+) -> List[str]:
+    table_off = _rva_to_offset(table_rva, sections)
+    if table_off is None:
+        return []
+    entry_size = 8 if is_pe64 else 4
+    fmt = "<Q" if is_pe64 else "<I"
+    ordinal_flag = 0x8000000000000000 if is_pe64 else 0x80000000
+
+    functions: List[str] = []
+    pos = table_off
+    for _ in range(MAX_THUNKS_PER_DLL):
+        if pos + entry_size > len(data):
+            break
+        val = struct.unpack_from(fmt, data, pos)[0]
+        pos += entry_size
+        if val == 0:
+            break
+        if val & ordinal_flag:
+            continue
+        name_rva = (val - image_base) if (values_are_va and val >= image_base) else val
+        hint_name_off = _rva_to_offset(name_rva, sections)
+        if hint_name_off is None or hint_name_off + 2 >= len(data):
+            continue
+        fn_name = _read_c_string(data, hint_name_off + 2)
+        if fn_name:
+            functions.append(fn_name)
+    return functions
+
+
+def _parse_static_imports(
+    data: bytes,
+    imp_rva: int,
+    is_pe64: bool,
+    sections: Sequence[PESection],
+) -> Dict[str, List[str]]:
+    imports: Dict[str, List[str]] = {}
+    if not imp_rva:
+        return imports
+    desc_off = _rva_to_offset(imp_rva, sections)
+    if desc_off is None:
+        return imports
+
+    pos = desc_off
+    for _ in range(MAX_IMPORT_DESCRIPTORS):
+        if pos + 20 > len(data):
+            break
+        oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", data, pos)
+        pos += 20
+        if oft == 0 and name_rva == 0 and ft == 0:
+            break
+        dll_name = _read_c_string(data, _rva_to_offset(name_rva, sections))
+        if not dll_name:
+            continue
+        thunk_rva = oft if oft != 0 else ft
+        funcs = _parse_thunk_table(data, thunk_rva, is_pe64, sections) if thunk_rva else []
+        imports.setdefault(dll_name, []).extend(funcs)
+    return imports
+
+
+def _parse_delay_imports(
+    data: bytes,
+    delay_rva: int,
+    is_pe64: bool,
+    image_base: int,
+    sections: Sequence[PESection],
+) -> Dict[str, List[str]]:
+    imports: Dict[str, List[str]] = {}
+    if not delay_rva:
+        return imports
+    desc_off = _rva_to_offset(delay_rva, sections)
+    if desc_off is None:
+        return imports
+
+    pos = desc_off
+    for _ in range(MAX_IMPORT_DESCRIPTORS):
+        if pos + 32 > len(data):
+            break
+        attrs, name_ptr, _hmod, _iat, int_ptr, _biat, _uiat, _ts = struct.unpack_from(
+            "<IIIIIIII", data, pos
+        )
+        pos += 32
+        if name_ptr == 0 and int_ptr == 0:
+            break
+        uses_rva = bool(attrs & 1)
+        if uses_rva:
+            name_rva = name_ptr
+            int_rva = int_ptr
+        else:
+            name_rva = name_ptr - image_base if name_ptr >= image_base else 0
+            int_rva = int_ptr - image_base if int_ptr >= image_base else 0
+        dll_name = _read_c_string(data, _rva_to_offset(name_rva, sections))
+        if not dll_name:
+            continue
+        funcs = (
+            _parse_thunk_table(
+                data,
+                int_rva,
+                is_pe64,
+                sections,
+                image_base=image_base,
+                values_are_va=not uses_rva,
+            )
+            if int_rva
+            else []
+        )
+        imports.setdefault(dll_name, []).extend(funcs)
+    return imports
+
+
+def _parse_exports(
+    data: bytes,
+    exp_rva: int,
+    exp_size: int,
+    sections: Sequence[PESection],
+) -> Tuple[List[str], int, List[str]]:
+    if not exp_rva or exp_size <= 0:
+        return [], 0, []
+    exp_off = _rva_to_offset(exp_rva, sections)
+    if exp_off is None or exp_off + 40 > len(data):
+        return [], 0, []
+
+    num_funcs, num_names, funcs_rva, names_rva, _ords_rva = struct.unpack_from(
+        "<IIIII", data, exp_off + 20
+    )
+    num_funcs = min(num_funcs, MAX_EXPORTS)
+    num_names = min(num_names, MAX_EXPORTS)
+
+    export_names: List[str] = []
+    if num_names and names_rva:
+        names_off = _rva_to_offset(names_rva, sections)
+        if names_off is not None:
+            for idx in range(num_names):
+                entry_pos = names_off + idx * 4
+                if entry_pos + 4 > len(data):
+                    break
+                nrva = struct.unpack_from("<I", data, entry_pos)[0]
+                name = _read_c_string(data, _rva_to_offset(nrva, sections))
+                if name:
+                    export_names.append(name)
+
+    non_zero_funcs = 0
+    forwarded_exports: List[str] = []
+    if num_funcs and funcs_rva:
+        funcs_off = _rva_to_offset(funcs_rva, sections)
+        if funcs_off is not None:
+            exp_end = exp_rva + exp_size
+            for idx in range(num_funcs):
+                entry_pos = funcs_off + idx * 4
+                if entry_pos + 4 > len(data):
+                    break
+                frva = struct.unpack_from("<I", data, entry_pos)[0]
+                if frva == 0:
+                    continue
+                non_zero_funcs += 1
+                if exp_rva <= frva < exp_end:
+                    target = _read_c_string(data, _rva_to_offset(frva, sections))
+                    forwarded_exports.append(target or f"rva:0x{frva:x}")
+
+    export_count = non_zero_funcs if non_zero_funcs > 0 else len(export_names)
+    return export_names, export_count, forwarded_exports
+
+
+def _parse_security_directory(
+    data: bytes,
+    sec_file_offset: int,
+    sec_size: int,
+) -> Tuple[bool, int, bool]:
+    # Note: DataDirectory[4] uses a raw FILE OFFSET, not an RVA.
+    if sec_file_offset <= 0 or sec_size < 8 or sec_file_offset + sec_size > len(data):
+        return False, 0, False
+
+    blob = data[sec_file_offset : sec_file_offset + sec_size]
+    lower_blob = blob.lower()
+    has_ubi = (b"ubisoft" in lower_blob) or ("ubisoft".encode("utf-16le") in lower_blob)
+    return True, sec_size, has_ubi
+
+
+def _align4(pos: int) -> int:
+    return (pos + 3) & ~3
+
+
+def _read_utf16le_z(buf: bytes, pos: int, limit: int) -> Tuple[str, int]:
+    """Read a null-terminated UTF-16LE string and return (text, next_pos)."""
+    cur = pos
+    while cur + 2 <= limit:
+        if buf[cur] == 0 and buf[cur + 1] == 0:
+            text = buf[pos:cur].decode("utf-16le", errors="replace")
+            return text, cur + 2
+        cur += 2
+    return buf[pos:limit].decode("utf-16le", errors="replace"), limit
+
+
+def _parse_vs_versioninfo(blob: bytes) -> Dict[str, str]:
+    """Parse StringFileInfo key/value strings from a Windows VS_VERSIONINFO blob."""
+    result: Dict[str, str] = {}
+    if len(blob) < 6:
+        return result
+
+    def walk_node(start: int, end: int, parent_key: str = "") -> None:
+        if start + 6 > end:
+            return
+        w_length, w_value_length, w_type = struct.unpack_from("<HHH", blob, start)
+        if w_length < 6:
+            return
+        node_end = min(start + w_length, end)
+        key, after_key = _read_utf16le_z(blob, start + 6, node_end)
+        val_start = _align4(after_key)
+
+        if key == "VS_VERSION_INFO":
+            # Fixed value length is in bytes
+            child_pos = _align4(val_start + w_value_length)
+            while child_pos + 6 <= node_end:
+                c_len = struct.unpack_from("<H", blob, child_pos)[0]
+                if c_len < 6:
+                    break
+                walk_node(child_pos, min(child_pos + c_len, node_end), parent_key=key)
+                child_pos = _align4(child_pos + c_len)
+        elif key == "StringFileInfo":
+            child_pos = val_start
+            while child_pos + 6 <= node_end:
+                c_len = struct.unpack_from("<H", blob, child_pos)[0]
+                if c_len < 6:
+                    break
+                walk_node(child_pos, min(child_pos + c_len, node_end), parent_key=key)
+                child_pos = _align4(child_pos + c_len)
+        elif parent_key == "StringFileInfo":
+            # Language/codepage StringTable
+            child_pos = val_start
+            while child_pos + 6 <= node_end:
+                c_len = struct.unpack_from("<H", blob, child_pos)[0]
+                if c_len < 6:
+                    break
+                walk_node(child_pos, min(child_pos + c_len, node_end), parent_key="StringTable")
+                child_pos = _align4(child_pos + c_len)
+        elif parent_key == "StringTable":
+            # Individual String entry: wValueLength is in UTF-16 code units (WORDs) for text
+            if w_type == 1 and val_start <= node_end:
+                if w_value_length > 0:
+                    val_end = min(val_start + w_value_length * 2, node_end)
+                    val_text = (
+                        blob[val_start:val_end]
+                        .decode("utf-16le", errors="replace")
+                        .rstrip("\x00")
+                    )
+                else:
+                    val_text, _ = _read_utf16le_z(blob, val_start, node_end)
+                if key and key not in result:
+                    result[key] = val_text
+
+    walk_node(0, len(blob))
+    return result
+
+
+def _parse_version_resource(
+    data: bytes,
+    res_rva: int,
+    sections: Sequence[PESection],
+) -> Dict[str, str]:
+    if not res_rva:
+        return {}
+    res_base_off = _rva_to_offset(res_rva, sections)
+    if res_base_off is None:
+        return {}
+
+    def walk_dir(dir_off: int, depth: int, in_version_branch: bool) -> Optional[bytes]:
+        if depth > MAX_RESOURCE_DEPTH or dir_off + 16 > len(data):
+            return None
+        num_named, num_id = struct.unpack_from("<HH", data, dir_off + 12)
+        total = min(num_named + num_id, 512)
+        entry_pos = dir_off + 16
+        for _ in range(total):
+            if entry_pos + 8 > len(data):
+                break
+            name_or_id, offset_to_data = struct.unpack_from("<II", data, entry_pos)
+            entry_pos += 8
+            if depth == 0:
+                # Top-level resource type: RT_VERSION (ID 16, high bit clear)
+                if (name_or_id & 0x80000000) or name_or_id != RT_VERSION:
+                    continue
+                branch = True
+            else:
+                branch = in_version_branch
+            if not branch:
+                continue
+
+            is_subdir = bool(offset_to_data & 0x80000000)
+            rel_off = offset_to_data & 0x7FFFFFFF
+            target_off = res_base_off + rel_off
+            if is_subdir:
+                found = walk_dir(target_off, depth + 1, True)
+                if found is not None:
+                    return found
+            else:
+                if target_off + 16 > len(data):
+                    continue
+                data_rva, data_size, _codepage, _reserved = struct.unpack_from(
+                    "<IIII", data, target_off
+                )
+                raw_off = _rva_to_offset(data_rva, sections)
+                if raw_off is not None and data_size > 0 and raw_off + data_size <= len(data):
+                    return data[raw_off : raw_off + data_size]
+        return None
+
+    version_blob = walk_dir(res_base_off, 0, False)
+    if not version_blob:
+        return {}
+    return _parse_vs_versioninfo(version_blob)
+
+
+def parse_pe(file_path: Path | str) -> ParsedPE:
+    """Parse a Windows PE32 / PE32+ file using only Python's standard `struct` module."""
+    target = Path(file_path)
+    if not target.is_file():
+        return ParsedPE(path=target, is_pe=False, error="File does not exist.")
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        return ParsedPE(path=target, is_pe=False, error=str(exc))
+
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return ParsedPE(path=target, is_pe=False, error="Missing MZ DOS header.")
+
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return ParsedPE(path=target, is_pe=False, error="Missing PE signature.")
+
+    machine, num_sections, timestamp, _sym_ptr, _num_syms, opt_size, characteristics = (
+        struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    )
+    if machine == PE_MACHINE_X86:
+        arch: Optional[str] = "x86"
+    elif machine == PE_MACHINE_X64:
+        arch = "x64"
+    else:
+        arch = None
+    is_dll = bool(characteristics & IMAGE_FILE_DLL)
+
+    opt_off = pe_off + 24
+    if opt_size < 2 or opt_off + opt_size > len(data):
+        return ParsedPE(
+            path=target,
+            is_pe=False,
+            arch=arch,
+            is_dll=is_dll,
+            machine=machine,
+            error="Truncated optional header.",
+        )
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == PE32_MAGIC:
+        is_pe64 = False
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0] if opt_size >= 32 else 0
+        num_dd_off = opt_off + 92
+        dd_off = opt_off + 96
+    elif magic == PE32PLUS_MAGIC:
+        is_pe64 = True
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0] if opt_size >= 32 else 0
+        num_dd_off = opt_off + 108
+        dd_off = opt_off + 112
+    else:
+        return ParsedPE(
+            path=target,
+            is_pe=False,
+            arch=arch,
+            is_dll=is_dll,
+            machine=machine,
+            error=f"Unsupported optional header magic: 0x{magic:x}",
+        )
+
+    num_dd = 0
+    if num_dd_off + 4 <= opt_off + opt_size:
+        num_dd = min(struct.unpack_from("<I", data, num_dd_off)[0], 16)
+
+    data_dirs: List[Tuple[int, int]] = []
+    for idx in range(num_dd):
+        entry_off = dd_off + idx * 8
+        if entry_off + 8 <= opt_off + opt_size:
+            data_dirs.append(struct.unpack_from("<II", data, entry_off))
+        else:
+            data_dirs.append((0, 0))
+
+    def get_dd(index: int) -> Tuple[int, int]:
+        return data_dirs[index] if index < len(data_dirs) else (0, 0)
+
+    sec_off = opt_off + opt_size
+    sections: List[PESection] = []
+    for idx in range(min(num_sections, MAX_SECTIONS)):
+        s_pos = sec_off + idx * 40
+        if s_pos + 40 > len(data):
+            break
+        raw_name = data[s_pos : s_pos + 8].rstrip(b"\x00").decode("ascii", errors="replace")
+        vsize, vrva, rsize, rptr = struct.unpack_from("<IIII", data, s_pos + 8)
+        sections.append(
+            PESection(
+                name=raw_name,
+                virtual_size=vsize,
+                virtual_address=vrva,
+                raw_size=rsize,
+                raw_ptr=rptr,
+            )
+        )
+
+    exp_rva, exp_size = get_dd(DIR_EXPORT)
+    imp_rva, _imp_size = get_dd(DIR_IMPORT)
+    res_rva, _res_size = get_dd(DIR_RESOURCE)
+    sec_file_off, sec_dir_size = get_dd(DIR_SECURITY)
+    delay_rva, _delay_size = get_dd(DIR_DELAY_IMPORT)
+
+    static_imports = _parse_static_imports(data, imp_rva, is_pe64, sections)
+    delay_imports = _parse_delay_imports(data, delay_rva, is_pe64, image_base, sections)
+    export_names, export_count, forwarded_exports = _parse_exports(
+        data, exp_rva, exp_size, sections
+    )
+    has_sec, sec_sz, has_ubi_sig = _parse_security_directory(data, sec_file_off, sec_dir_size)
+    version_strings = _parse_version_resource(data, res_rva, sections)
+
+    return ParsedPE(
+        path=target,
+        is_pe=True,
+        arch=arch,
+        is_dll=is_dll,
+        machine=machine,
+        timestamp=timestamp,
+        image_base=image_base,
+        sections=tuple(sections),
+        static_imports=static_imports,
+        delay_imports=delay_imports,
+        export_names=export_names,
+        export_count=export_count,
+        forwarded_exports=forwarded_exports,
+        forwarded_export_count=len(forwarded_exports),
+        has_security_directory=has_sec,
+        security_directory_size=sec_sz,
+        has_ubisoft_signature=has_ubi_sig,
+        version_strings=version_strings,
+    )
+
+
+def _classify_profile(
+    imported_loaders_lower: Set[str],
+    uplay_functions: Set[str],
+) -> str:
+    if imported_loaders_lower & UPC_R2_LOADER_NAMES:
+        return PROFILE_UPC_R2
+    if imported_loaders_lower & UPC_R1_LOADER_NAMES:
+        return PROFILE_UPC_R1
+
+    has_orbit = bool(imported_loaders_lower & ORBIT_LOADER_NAMES)
+    has_r1 = bool(imported_loaders_lower & UPLAY_R1_LOADER_NAMES)
+
+    if has_r1:
+        if "UPLAY_Start" in uplay_functions or "UPLAY_StartCN" in uplay_functions:
+            return PROFILE_R1_2018
+        if "UPLAY_Startup" in uplay_functions:
+            return PROFILE_R1_2013
+        if has_orbit or "UPLAY_Init" in uplay_functions:
+            return PROFILE_R1_2011_ORBIT
+        return PROFILE_R1_UNKNOWN
+
+    if has_orbit:
+        return PROFILE_ORBIT_ONLY
+
+    return PROFILE_NONE
+
+
+def inspect_exe_imports(exe_path: Path | str) -> ExeImportReport:
+    """Inspect a game executable's Static & Delay Import Tables to classify its Ubisoft API."""
+    target = Path(exe_path)
+    pe = parse_pe(target)
+    if not pe.is_pe:
+        return ExeImportReport(
+            exe_path=target,
+            is_valid_pe=False,
+            arch=pe.arch,
+            profile=PROFILE_NONE,
+            error=pe.error or "Invalid PE file.",
+        )
+
+    static_loaders: List[str] = []
+    delay_loaders: List[str] = []
+    loader_functions: Dict[str, List[str]] = {}
+    uplay_funcs: Set[str] = set()
+    imported_loaders_lower: Set[str] = set()
+
+    def collect(table: Dict[str, List[str]], bucket: List[str]) -> None:
+        for dll_name, funcs in table.items():
+            lower_name = dll_name.lower()
+            if lower_name in ALL_UBISOFT_LOADER_NAMES:
+                imported_loaders_lower.add(lower_name)
+                if lower_name not in {b.lower() for b in bucket}:
+                    bucket.append(dll_name)
+                existing = loader_functions.setdefault(lower_name, [])
+                for fn in funcs:
+                    if fn not in existing:
+                        existing.append(fn)
+                    if fn.startswith(("UPLAY_", "UPC_")):
+                        uplay_funcs.add(fn)
+
+    collect(pe.static_imports, static_loaders)
+    collect(pe.delay_imports, delay_loaders)
+
+    all_loaders = sorted(imported_loaders_lower)
+    profile = _classify_profile(imported_loaders_lower, uplay_funcs)
+
+    return ExeImportReport(
+        exe_path=target,
+        is_valid_pe=True,
+        arch=pe.arch,
+        profile=profile,
+        imported_loaders=all_loaders,
+        static_imported_loaders=static_loaders,
+        delay_imported_loaders=delay_loaders,
+        imported_uplay_functions=sorted(uplay_funcs),
+        loader_functions=loader_functions,
+    )
+
+
+def inspect_loader_dll(
+    dll_path: Path | str,
+    imported_by_exe: Optional[bool] = None,
+) -> LoaderDLLInspection:
+    """Flag an existing Ubisoft loader DLL as CLEAN_ORIGINAL or CRACK/MODIFIED."""
+    target = Path(dll_path)
+    pe = parse_pe(target)
+    if not pe.is_pe or not pe.is_dll:
+        reason = pe.error or ("File is not a PE DLL." if pe.is_pe else "Invalid PE file.")
+        return LoaderDLLInspection(
+            path=target,
+            filename=target.name,
+            status=DLL_STATUS_INVALID_PE,
+            is_clean_original=False,
+            arch=pe.arch,
+            has_security_directory=False,
+            has_ubisoft_signature=False,
+            export_count=0,
+            forwarded_export_count=0,
+            imports_advapi32=False,
+            reasons=[reason],
+            imported_by_exe=imported_by_exe,
+        )
+
+    static_dlls = sorted(pe.static_imports.keys())
+    imports_advapi32 = any(name.lower() == "advapi32.dll" for name in static_dlls)
+
+    reasons: List[str] = []
+    if not pe.has_security_directory:
+        reasons.append("Missing Authenticode Security Directory (unsigned binary).")
+    elif not pe.has_ubisoft_signature:
+        reasons.append("Security Directory certificate does not contain 'Ubisoft'.")
+
+    if pe.forwarded_export_count > 0:
+        reasons.append(
+            f"Contains {pe.forwarded_export_count} forwarded export(s) (proxy/cracked DLL detected)."
+        )
+
+    if not imports_advapi32:
+        reasons.append("Static imports do not include ADVAPI32.dll.")
+
+    suspicious_sections = [
+        sec.name
+        for sec in pe.sections
+        if (
+            sec.name.strip().lower().startswith(_SUSPICIOUS_CRACK_SECTION_PREFIXES)
+            or ("." + sec.name.strip().lower()).startswith(_SUSPICIOUS_CRACK_SECTION_PREFIXES)
+        )
+    ]
+    if suspicious_sections:
+        reasons.append(
+            f"Contains suspicious packer/crack PE section(s): {', '.join(suspicious_sections)}."
+        )
+
+    is_clean = len(reasons) == 0
+    return LoaderDLLInspection(
+        path=target,
+        filename=target.name,
+        status=DLL_STATUS_CLEAN_ORIGINAL if is_clean else DLL_STATUS_CRACK_MODIFIED,
+        is_clean_original=is_clean,
+        arch=pe.arch,
+        has_security_directory=pe.has_security_directory,
+        has_ubisoft_signature=pe.has_ubisoft_signature,
+        export_count=pe.export_count,
+        forwarded_export_count=pe.forwarded_export_count,
+        forwarded_exports=list(pe.forwarded_exports),
+        imports_advapi32=imports_advapi32,
+        static_import_dlls=static_dlls,
+        internal_name=pe.internal_name,
+        reasons=reasons,
+        imported_by_exe=imported_by_exe,
+    )
+
+
+def validate_ubiapi_dll(
+    dll_path: Path | str,
+    expected_arch: Optional[str] = None,
+) -> UbiAPIValidationResult:
+    """Validate a candidate UbiAPI.dll before placing it in LumaPlayFiles.
+
+    Requirements:
+    - Valid PE DLL (x86 or x64)
+    - Version resource InternalName is `uplay_r1.dll` (x86) or `uplay_r164.dll` (x64)
+    - At least 100 exports and 0 forwarded exports
+    - Ubisoft digital signature (Security Directory present + "Ubisoft" in cert)
+    """
+    target = Path(dll_path)
+    pe = parse_pe(target)
+    if not pe.is_pe or not pe.is_dll:
+        reason = pe.error or ("File is not a PE DLL." if pe.is_pe else "Invalid PE file.")
+        return UbiAPIValidationResult(
+            path=target,
+            valid=False,
+            arch=pe.arch,
+            internal_name=pe.internal_name,
+            export_count=0,
+            forwarded_export_count=0,
+            has_ubisoft_signature=False,
+            reasons=[reason],
+        )
+
+    reasons: List[str] = []
+    internal_name = pe.internal_name
+    internal_lower = (internal_name or "").strip().lower()
+    orig_lower = (pe.version_strings.get("OriginalFilename") or "").strip().lower()
+
+    if "loader" in internal_lower or "loader" in orig_lower:
+        reasons.append(
+            f"Invalid InternalName '{internal_name or ''}' "
+            "(loader DLL detected; expected genuine uplay_r1.dll / uplay_r164.dll)."
+        )
+    elif internal_lower not in VALID_UBIAPI_INTERNAL_NAMES:
+        reasons.append(
+            f"Invalid InternalName '{internal_name or ''}' "
+            "(expected 'uplay_r1.dll', 'uplay_r164.dll', or 'Ubisoft Connect API r1')."
+        )
+    elif internal_lower in _UBIAPI_ARCH_SPECIFIC_NAMES:
+        expected_arch_for_name = _UBIAPI_ARCH_SPECIFIC_NAMES[internal_lower]
+        if pe.arch in ("x86", "x64") and pe.arch != expected_arch_for_name:
+            expected_name_for_arch = "uplay_r1.dll" if pe.arch == "x86" else "uplay_r164.dll"
+            reasons.append(
+                f"InternalName '{internal_name}' mismatches PE architecture '{pe.arch}' "
+                f"(expected '{expected_name_for_arch}')."
+            )
+
+    if expected_arch is not None:
+        norm_arch = expected_arch.strip().lower()
+        if norm_arch not in ("x86", "x64"):
+            reasons.append(f"Unsupported expected_arch '{expected_arch}'.")
+        elif pe.arch != norm_arch:
+            reasons.append(
+                f"PE architecture '{pe.arch}' does not match expected '{norm_arch}'."
+            )
+
+    if pe.export_count < MIN_UBIAPI_EXPORTS:
+        reasons.append(
+            f"Export count {pe.export_count} is below minimum {MIN_UBIAPI_EXPORTS}."
+        )
+
+    if pe.forwarded_export_count > 0:
+        reasons.append(
+            f"Contains {pe.forwarded_export_count} forwarded export(s) (not a clean UbiAPI.dll)."
+        )
+
+    if not pe.has_security_directory:
+        reasons.append("Missing Authenticode Security Directory (unsigned binary).")
+    elif not pe.has_ubisoft_signature:
+        reasons.append("Security Directory certificate does not contain 'Ubisoft'.")
+
+    return UbiAPIValidationResult(
+        path=target,
+        valid=len(reasons) == 0,
+        arch=pe.arch,
+        internal_name=internal_name,
+        export_count=pe.export_count,
+        forwarded_export_count=pe.forwarded_export_count,
+        has_ubisoft_signature=pe.has_ubisoft_signature,
+        reasons=reasons,
+    )
+
+
+def _is_ignored_helper_exe(exe_path: Path) -> bool:
+    lower = exe_path.name.lower()
+    return any(token.lower() in lower for token in _IGNORED_EXE_SUBSTRINGS)
+
+
+def _iter_files_bounded(root: Path, suffix: str, max_depth: int = 3) -> List[Path]:
+    found: List[Path] = []
+    suffix_lower = suffix.lower()
+
+    def walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.suffix.lower() == suffix_lower:
+                found.append(entry)
+            elif entry.is_dir() and depth < max_depth and entry.name.lower() not in _IGNORED_SCAN_DIRS:
+                walk(entry, depth + 1)
+
+    walk(root, 0)
+    return found
+
+
+def _select_main_game_exe(game_dir: Path) -> Tuple[Optional[Path], Optional[ExeImportReport]]:
+    candidates = _iter_files_bounded(game_dir, ".exe", max_depth=3)
+    if not candidates:
+        return None, None
+
+    best_score: Tuple[int, int, int, int] = (-1, -1, -1, -1)
+    best_exe: Optional[Path] = None
+    best_report: Optional[ExeImportReport] = None
+
+    for exe in candidates:
+        if _is_ignored_helper_exe(exe):
+            continue
+        report = inspect_exe_imports(exe)
+        if not report.is_valid_pe:
+            continue
+        has_ubisoft_loader = 1 if report.imported_loaders else 0
+        has_known_profile = 1 if report.profile not in (PROFILE_NONE, PROFILE_R1_UNKNOWN) else 0
+        try:
+            rel_depth = len(exe.relative_to(game_dir).parts)
+        except ValueError:
+            rel_depth = 99
+        try:
+            size = exe.stat().st_size
+        except OSError:
+            size = 0
+        score = (has_ubisoft_loader, has_known_profile, -rel_depth, size)
+        if score > best_score:
+            best_score = score
+            best_exe = exe
+            best_report = report
+
+    return best_exe, best_report
+
+
+def _recommend_loader_asset(profile: str, arch: Optional[str]) -> Optional[str]:
+    if arch == "x64":
+        if profile in (PROFILE_R1_2011_ORBIT, PROFILE_R1_2013, PROFILE_R1_2018, PROFILE_R1_UNKNOWN):
+            return "runtime/loaders/r1_x64/uplay_r1_loader64.dll"
+        if profile == PROFILE_UPC_R2:
+            return "runtime/loaders/r2_x64/upc_r2_loader64.dll"
+        return None
+
+    if arch == "x86":
+        if profile == PROFILE_R1_2011_ORBIT:
+            return "runtime/loaders/r1_x86/uplay_r1_loader_2011.dll"
+        if profile == PROFILE_R1_2013:
+            return "runtime/loaders/r1_x86/uplay_r1_loader_2013.dll"
+        if profile == PROFILE_R1_2018:
+            return "runtime/loaders/r1_x86/uplay_r1_loader_2018.dll"
+        if profile == PROFILE_UPC_R2:
+            return "runtime/loaders/r2_x86/upc_r2_loader.dll"
+    return None
+
+
+def inspect_game_folder(
+    game_dir: Path | str,
+    main_exe: Optional[Path | str] = None,
+) -> GameFolderInspection:
+    """Inspect a Ubisoft game folder before deployment.
+
+    Always classifies the game's API strictly from the main game EXE's Static
+    and Delay Import Tables, then audits every Ubisoft loader DLL found in the
+    folder as CLEAN_ORIGINAL vs CRACK/MODIFIED and flags unused stray DLLs.
+    """
+    folder = Path(game_dir)
+    warnings: List[str] = []
+
+    if main_exe is not None:
+        selected_exe: Optional[Path] = Path(main_exe)
+        exe_report: Optional[ExeImportReport] = inspect_exe_imports(selected_exe)
+    else:
+        selected_exe, exe_report = _select_main_game_exe(folder)
+
+    arch = exe_report.arch if exe_report else None
+    profile = exe_report.profile if exe_report else PROFILE_NONE
+    imported_set = {name.lower() for name in (exe_report.imported_loaders if exe_report else [])}
+
+    # Companion engine DLL fallback (e.g., Far Cry 4 FarCry4.exe -> FC64.dll, Far Cry 3 farcry3.exe -> FC3_d3d11.dll)
+    if selected_exe is not None and profile == PROFILE_NONE:
+        exe_parent = selected_exe.parent
+        try:
+            companion_dlls = sorted(
+                (
+                    p
+                    for p in exe_parent.iterdir()
+                    if p.is_file()
+                    and p.suffix.lower() == ".dll"
+                    and p.name.lower() not in ALL_UBISOFT_LOADER_NAMES
+                ),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )[:8]
+        except OSError:
+            companion_dlls = []
+        for comp_dll in companion_dlls:
+            comp_rep = inspect_exe_imports(comp_dll)
+            if comp_rep.is_valid_pe and comp_rep.profile != PROFILE_NONE:
+                merged_arch = comp_rep.arch or arch
+                exe_report = ExeImportReport(
+                    exe_path=selected_exe,
+                    is_valid_pe=True,
+                    arch=merged_arch,
+                    profile=comp_rep.profile,
+                    imported_loaders=list(comp_rep.imported_loaders),
+                    static_imported_loaders=list(comp_rep.static_imported_loaders),
+                    delay_imported_loaders=list(comp_rep.delay_imported_loaders),
+                    imported_uplay_functions=list(comp_rep.imported_uplay_functions),
+                    loader_functions={k: list(v) for k, v in comp_rep.loader_functions.items()},
+                    error=None,
+                )
+                arch = merged_arch
+                profile = comp_rep.profile
+                imported_set.update(name.lower() for name in comp_rep.imported_loaders)
+                break
+
+    if selected_exe is None:
+        warnings.append("No valid game executable found in folder.")
+    elif exe_report and not exe_report.is_valid_pe:
+        warnings.append(f"Selected executable is not a valid PE binary: {exe_report.error}")
+
+    # Inspect all Ubisoft loader DLLs present in the folder tree
+    dll_paths = [
+        p
+        for p in _iter_files_bounded(folder, ".dll", max_depth=3)
+        if p.name.lower() in ALL_UBISOFT_LOADER_NAMES
+    ]
+    inspected_loaders: List[LoaderDLLInspection] = []
+    unused_dlls: List[Path] = []
+    for dll_path in dll_paths:
+        is_imported = dll_path.name.lower() in imported_set
+        inspection = inspect_loader_dll(dll_path, imported_by_exe=is_imported)
+        inspected_loaders.append(inspection)
+        if selected_exe is not None and not is_imported:
+            unused_dlls.append(dll_path)
+            warnings.append(
+                f"Unused loader DLL in folder (not imported by {selected_exe.name}): {dll_path.name}"
+            )
+        if not inspection.is_clean_original:
+            warnings.append(
+                f"Loader DLL flagged {inspection.status}: {dll_path.name} "
+                f"({'; '.join(inspection.reasons)})"
+            )
+
+    return GameFolderInspection(
+        game_dir=folder,
+        main_exe=selected_exe,
+        exe_report=exe_report,
+        arch=arch,
+        profile=profile,
+        recommended_loader_asset=_recommend_loader_asset(profile, arch),
+        folder_loaders=inspected_loaders,
+        unused_folder_dlls=unused_dlls,
+        warnings=warnings,
+    )

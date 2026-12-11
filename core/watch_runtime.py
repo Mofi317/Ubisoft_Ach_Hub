@@ -1,0 +1,414 @@
+"""File-watch runtime primitives: stability polling, atomic baseline cache, flood/reset/dup guards, coalescing.
+
+Constants mirror the battle-tested values verified in Achievement Watcher Next's watchdog:
+- wait_for_file_stable: 120ms poll interval, 1200ms max wait, 2 consecutive matching (size, mtime_ns) samples.
+- COPIED_IN_UNLOCKS = 10: a newly appearing save with >10 unlocks is treated as copied-in and baselined silently.
+- RESET_CONFIRM_MS = 1000: a vanished save file must stay absent for >=1000ms before resetting its baseline.
+- DUPLICATE_UNLOCK_MS = 15000: duplicate unlock bursts within 15s are suppressed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+DEFAULT_STABLE_INTERVAL_MS = 120
+DEFAULT_STABLE_MAX_WAIT_MS = 1200
+COPIED_IN_UNLOCKS = 10
+RESET_CONFIRM_MS = 1000
+DUPLICATE_UNLOCK_MS = 15000
+
+
+def wait_for_file_stable(
+    path: Path,
+    interval_ms: int = DEFAULT_STABLE_INTERVAL_MS,
+    max_wait_ms: int = DEFAULT_STABLE_MAX_WAIT_MS,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Wait until `path` exists as a regular file and yields 2 consecutive identical (size, mtime_ns) samples.
+
+    Returns True as soon as two consecutive polls agree, or False if `max_wait_ms` expires
+    (or the file remains missing / unreadable).
+    """
+    target = Path(path)
+    step_s = max(1, int(interval_ms)) / 1000.0
+    deadline = clock_fn() + (max(0, int(max_wait_ms)) / 1000.0)
+    previous: Optional[Tuple[int, int]] = None
+
+    while True:
+        sample: Optional[Tuple[int, int]] = None
+        try:
+            st = target.stat()
+            if target.is_file():
+                sample = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            sample = None
+
+        if sample is not None and previous is not None and sample == previous:
+            return True
+
+        previous = sample
+        now = clock_fn()
+        if now >= deadline:
+            return False
+
+        sleep_for = min(step_s, max(0.0, deadline - now))
+        if sleep_for > 0:
+            sleep_fn(sleep_for)
+
+
+class BaselineCache:
+    """Atomic, corruption-tolerant JSON cache of per-scope baseline unlocked achievement IDs.
+
+    Preserves exact string IDs (including leading-zero identifiers such as '001').
+    Never raises on missing or corrupt cache files during reads.
+    """
+
+    def __init__(self, cache_path: Path) -> None:
+        self.cache_path = Path(cache_path)
+        self._lock = threading.RLock()
+        self._scopes: Dict[str, Set[str]] = self._load_safe()
+
+    def _load_safe(self) -> Dict[str, Set[str]]:
+        if not self.cache_path.is_file():
+            return {}
+        try:
+            raw = self.cache_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, ValueError):
+            return {}
+
+        if not isinstance(parsed, dict):
+            return {}
+
+        raw_scopes = parsed.get("scopes")
+        if not isinstance(raw_scopes, dict):
+            return {}
+
+        clean: Dict[str, Set[str]] = {}
+        for scope_key, ids in raw_scopes.items():
+            if not isinstance(scope_key, str) or not scope_key:
+                continue
+            if not isinstance(ids, list):
+                continue
+            clean[scope_key] = {str(item) for item in ids if isinstance(item, (str, int)) and not isinstance(item, bool)}
+        return clean
+
+    def _persist_locked(self) -> None:
+        payload = {
+            "version": 1,
+            "scopes": {k: sorted(v) for k, v in sorted(self._scopes.items())},
+        }
+        serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".baseline_",
+            suffix=".tmp",
+            dir=str(self.cache_path.parent),
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(serialized)
+            os.replace(tmp_path, self.cache_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+    def get_baseline(self, scope_key: str) -> Optional[Set[str]]:
+        """Return a copy of the stored baseline set for `scope_key`, or None if unseeded."""
+        with self._lock:
+            existing = self._scopes.get(str(scope_key))
+            return set(existing) if existing is not None else None
+
+    def set_baseline(self, scope_key: str, unlocked_ids: Iterable[str]) -> None:
+        """Atomically persist the baseline set for `scope_key`."""
+        key = str(scope_key)
+        clean_set = {str(item) for item in unlocked_ids if item is not None and not isinstance(item, bool)}
+        with self._lock:
+            self._scopes[key] = clean_set
+            self._persist_locked()
+
+    def clear_baseline(self, scope_key: str) -> None:
+        """Remove `scope_key` from the baseline cache and persist atomically."""
+        key = str(scope_key)
+        with self._lock:
+            if key in self._scopes:
+                del self._scopes[key]
+                self._persist_locked()
+
+    def all_scopes(self) -> List[str]:
+        with self._lock:
+            return sorted(self._scopes.keys())
+
+
+@dataclass(frozen=True)
+class UnlockEvaluation:
+    """Outcome of evaluating a scope's current unlocked IDs against UnlockEventGuard."""
+
+    scope_key: str
+    newly_unlocked: Tuple[str, ...]
+    suppressed_duplicates: Tuple[str, ...] = ()
+    seeded_silently: bool = False
+    baseline_size: int = 0
+
+
+class UnlockEventGuard:
+    """Guards live unlock emission against copied-in save floods, duplicate bursts, and atomic-swap resets."""
+
+    def __init__(
+        self,
+        baseline_cache: Optional[BaselineCache] = None,
+        *,
+        copied_in_threshold: int = COPIED_IN_UNLOCKS,
+        reset_confirm_ms: int = RESET_CONFIRM_MS,
+        duplicate_window_ms: int = DUPLICATE_UNLOCK_MS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.baseline_cache = baseline_cache
+        self.copied_in_threshold = max(0, int(copied_in_threshold))
+        self.reset_confirm_ms = max(0, int(reset_confirm_ms))
+        self.duplicate_window_ms = max(0, int(duplicate_window_ms))
+        self._clock = clock
+
+        self._lock = threading.RLock()
+        self._memory_baselines: Dict[str, Set[str]] = {}
+        self._missing_since: Dict[str, float] = {}
+        self._recent_emits: Dict[Tuple[str, str], float] = {}
+
+    def _get_baseline_locked(self, scope_key: str) -> Optional[Set[str]]:
+        if scope_key in self._memory_baselines:
+            return set(self._memory_baselines[scope_key])
+        if self.baseline_cache is not None:
+            loaded = self.baseline_cache.get_baseline(scope_key)
+            if loaded is not None:
+                self._memory_baselines[scope_key] = set(loaded)
+                return set(loaded)
+        return None
+
+    def _save_baseline_locked(self, scope_key: str, ids: Set[str]) -> None:
+        self._memory_baselines[scope_key] = set(ids)
+        if self.baseline_cache is not None:
+            self.baseline_cache.set_baseline(scope_key, ids)
+
+    def _clear_baseline_locked(self, scope_key: str) -> None:
+        self._memory_baselines.pop(scope_key, None)
+        if self.baseline_cache is not None:
+            self.baseline_cache.clear_baseline(scope_key)
+
+    def _prune_duplicates_locked(self, now: float) -> None:
+        window_s = self.duplicate_window_ms / 1000.0
+        expired = [k for k, ts in self._recent_emits.items() if (now - ts) >= window_s]
+        for k in expired:
+            del self._recent_emits[k]
+
+    def _filter_duplicates_locked(
+        self, scope_key: str, candidates: Sequence[str]
+    ) -> Tuple[List[str], List[str]]:
+        now = self._clock()
+        self._prune_duplicates_locked(now)
+        window_s = self.duplicate_window_ms / 1000.0
+
+        emitted: List[str] = []
+        suppressed: List[str] = []
+        for aid in candidates:
+            dup_key = (scope_key, aid)
+            last_at = self._recent_emits.get(dup_key)
+            if last_at is not None and (now - last_at) < window_s:
+                suppressed.append(aid)
+            else:
+                self._recent_emits[dup_key] = now
+                emitted.append(aid)
+        return emitted, suppressed
+
+    def seed_baseline(self, scope_key: str, current_ids: Iterable[str]) -> None:
+        """Silently seed baseline for `scope_key` (e.g., during initial startup scan)."""
+        key = str(scope_key)
+        clean = {str(x) for x in current_ids if x is not None and not isinstance(x, bool)}
+        with self._lock:
+            self._missing_since.pop(key, None)
+            self._save_baseline_locked(key, clean)
+
+    def evaluate(self, scope_key: str, current_ids: Iterable[str]) -> UnlockEvaluation:
+        """Evaluate the current unlocked IDs for `scope_key` and return newly eligible unlocks."""
+        key = str(scope_key)
+        ordered: List[str] = []
+        seen_local: Set[str] = set()
+        for item in current_ids:
+            if item is None or isinstance(item, bool):
+                continue
+            sid = str(item)
+            if sid and sid not in seen_local:
+                seen_local.add(sid)
+                ordered.append(sid)
+
+        with self._lock:
+            # File/source is present -> cancel any pending transient-missing debounce timer.
+            self._missing_since.pop(key, None)
+
+            baseline = self._get_baseline_locked(key)
+            if baseline is None:
+                # First sight of this save/scope.
+                if len(ordered) > self.copied_in_threshold:
+                    self._save_baseline_locked(key, seen_local)
+                    return UnlockEvaluation(
+                        scope_key=key,
+                        newly_unlocked=(),
+                        suppressed_duplicates=(),
+                        seeded_silently=True,
+                        baseline_size=len(seen_local),
+                    )
+                self._save_baseline_locked(key, seen_local)
+                emitted, suppressed = self._filter_duplicates_locked(key, ordered)
+                return UnlockEvaluation(
+                    scope_key=key,
+                    newly_unlocked=tuple(emitted),
+                    suppressed_duplicates=tuple(suppressed),
+                    seeded_silently=False,
+                    baseline_size=len(seen_local),
+                )
+
+            diff = [aid for aid in ordered if aid not in baseline]
+            if diff:
+                updated = baseline | seen_local
+                self._save_baseline_locked(key, updated)
+                emitted, suppressed = self._filter_duplicates_locked(key, diff)
+                return UnlockEvaluation(
+                    scope_key=key,
+                    newly_unlocked=tuple(emitted),
+                    suppressed_duplicates=tuple(suppressed),
+                    seeded_silently=False,
+                    baseline_size=len(updated),
+                )
+
+            return UnlockEvaluation(
+                scope_key=key,
+                newly_unlocked=(),
+                suppressed_duplicates=(),
+                seeded_silently=False,
+                baseline_size=len(baseline),
+            )
+
+    def report_missing(self, scope_key: str) -> bool:
+        """Record that `scope_key`'s backing file is currently absent.
+
+        Returns True ONLY once the file has remained missing for at least `reset_confirm_ms`,
+        at which point the scope's baseline is cleared. Transient disappearances shorter than
+        `reset_confirm_ms` (such as delete-then-rename atomic swaps) return False and preserve
+        the existing baseline.
+        """
+        key = str(scope_key)
+        now = self._clock()
+        with self._lock:
+            first_missing = self._missing_since.get(key)
+            if first_missing is None:
+                self._missing_since[key] = now
+                if self.reset_confirm_ms == 0:
+                    self._missing_since.pop(key, None)
+                    self._clear_baseline_locked(key)
+                    return True
+                return False
+
+            elapsed_ms = (now - first_missing) * 1000.0
+            if elapsed_ms >= self.reset_confirm_ms:
+                self._missing_since.pop(key, None)
+                self._clear_baseline_locked(key)
+                return True
+            return False
+
+
+class ChangeCoalescer:
+    """Thread-safe per-key coalescing executor preventing overlapping watches on the same file.
+
+    - Guarantees at most ONE worker runs for a given `key` at any instant.
+    - Coalesces rapid bursts of overlapping triggers on the same `key` into a single
+      trailing re-run so no final state is lost and no duplicate races occur.
+    - Allows independent keys to execute concurrently.
+    """
+
+    def __init__(self, error_handler: Optional[Callable[[str, Exception], None]] = None) -> None:
+        self._error_handler = error_handler
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._running: Set[str] = set()
+        self._pending: Dict[str, Callable[[], None]] = {}
+        self._active_workers = 0
+
+    def submit(self, key: str, callback: Callable[[], None]) -> bool:
+        """Schedule `callback` for `key`.
+
+        Returns True if a new worker thread was started immediately, or False if `key`
+        was already active and `callback` was coalesced as the trailing re-run.
+        """
+        scope = str(key)
+        with self._lock:
+            if scope in self._running:
+                self._pending[scope] = callback
+                return False
+            self._running.add(scope)
+            self._active_workers += 1
+
+        worker = threading.Thread(
+            target=self._run_loop,
+            args=(scope, callback),
+            daemon=True,
+            name=f"coalescer-{scope[:24]}",
+        )
+        worker.start()
+        return True
+
+    def _run_loop(self, scope: str, initial_callback: Callable[[], None]) -> None:
+        fn: Optional[Callable[[], None]] = initial_callback
+        try:
+            while fn is not None:
+                try:
+                    fn()
+                except Exception as exc:
+                    if self._error_handler is not None:
+                        try:
+                            self._error_handler(scope, exc)
+                        except Exception:
+                            pass
+                with self._lock:
+                    fn = self._pending.pop(scope, None)
+                    if fn is None:
+                        self._running.discard(scope)
+        finally:
+            with self._cond:
+                self._running.discard(scope)
+                self._active_workers = max(0, self._active_workers - 1)
+                if self._active_workers == 0:
+                    self._cond.notify_all()
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Block until all running and coalesced callbacks have completed."""
+        with self._cond:
+            if self._active_workers == 0:
+                return True
+            if timeout is None:
+                while self._active_workers > 0:
+                    self._cond.wait()
+                return True
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while self._active_workers > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def is_active(self, key: str) -> bool:
+        with self._lock:
+            return str(key) in self._running

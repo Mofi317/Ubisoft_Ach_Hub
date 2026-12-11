@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "description": "Verified user-supplied runtime asset layout for LumaPlay and Uplay R1/R2 loaders inside Ubisoft_Ach_Hub.",
+  "directories": {
+    "lumaplay_x86": "runtime/lumaplay/x86",
+    "lumaplay_x64": "runtime/lumaplay/x64",
+    "loaders_r1_x86": "runtime/loaders/r1_x86",
+    "loaders_r1_x64": "runtime/loaders/r1_x64",
+    "loaders_r2_x86": "runtime/loaders/r2_x86",
+    "loaders_r2_x64": "runtime/loaders/r2_x64"
+  },
+  "assets": [
+    {
+      "key": "lumaplay_x86_exe",
+      "category": "lumaplay",
+      "arch": "x86",
+      "relative_path": "runtime/lumaplay/x86/LumaPlay_x86.exe",
+      "optional": false,
+      "notes": "32-bit LumaPlay launcher executable."
+    },
+    {
+      "key": "lumaplay_x86_dll",
+      "category": "lumaplay",
+      "arch": "x86",
+      "relative_path": "runtime/lumaplay/x86/LumaPlay_x86.dll",
+      "optional": false,
+      "notes": "32-bit LumaPlay runtime library."
+    },
+    {
+      "key": "lumaplay_x86_ubiapi_dll",
+      "category": "lumaplay",
+      "arch": "x86",
+      "relative_path": "runtime/lumaplay/x86/UbiAPI.dll",
+      "expected_exports": 136,
+      "source_binary_name": "uplay_r1.dll",
+      "optional": false,
+      "notes": "Genuine 32-bit Ubisoft uplay_r1.dll (136 exports) placed as UbiAPI.dll for LumaPlay x86."
+    },
+    {
+      "key": "lumaplay_x64_exe",
+      "category": "lumaplay",
+      "arch": "x64",
+      "relative_path": "runtime/lumaplay/x64/LumaPlay_x64.exe",
+      "optional": false,
+      "notes": "64-bit LumaPlay launcher executable."
+    },
+    {
+      "key": "lumaplay_x64_dll",
+      "category": "lumaplay",
+      "arch": "x64",
+      "relative_path": "runtime/lumaplay/x64/LumaPlay_x64.dll",
+      "optional": false,
+      "notes": "64-bit LumaPlay runtime library."
+    },
+    {
+      "key": "lumaplay_x64_ubiapi_dll",
+      "category": "lumaplay",
+      "arch": "x64",
+      "relative_path": "runtime/lumaplay/x64/UbiAPI.dll",
+      "expected_exports": 136,
+      "source_binary_name": "uplay_r164.dll",
+      "optional": false,
+      "notes": "Genuine 64-bit Ubisoft uplay_r164.dll (136 exports) placed as UbiAPI.dll for LumaPlay x64."
+    },
+    {
+      "key": "uplay_r1_loader_2011_x86",
+      "category": "loader_r1",
+      "arch": "x86",
+      "variant": "2011",
+      "relative_path": "runtime/loaders/r1_x86/uplay_r1_loader_2011.dll",
+      "expected_exports": 3,
+      "marker_export": "UPLAY_Init",
+      "optional": false,
+      "notes": "Genuine Ubisoft-signed 2011 x86 R1 loader (3 exports: UPLAY_Init, UPLAY_Quit, UPLAY_ACH_Write)."
+    },
+    {
+      "key": "uplay_r1_loader_2013_x86",
+      "category": "loader_r1",
+      "arch": "x86",
+      "variant": "2013",
+      "relative_path": "runtime/loaders/r1_x86/uplay_r1_loader_2013.dll",
+      "expected_exports": 66,
+      "marker_export": "UPLAY_Startup",
+      "optional": false,
+      "notes": "Genuine Ubisoft-signed 2013 x86 R1 loader (66 exports; uses UPLAY_Startup / UPLAY_Release)."
+    },
+    {
+      "key": "uplay_r1_loader_2018_x86",
+      "category": "loader_r1",
+      "arch": "x86",
+      "variant": "2018",
+      "relative_path": "runtime/loaders/r1_x86/uplay_r1_loader_2018.dll",
+      "expected_exports": 106,
+      "marker_export": "UPLAY_Start",
+      "optional": false,
+      "notes": "Genuine Ubisoft-signed 2018 x86 R1 loader (106 exports; uses UPLAY_Start / UPLAY_StartCN)."
+    },
+    {
+      "key": "uplay_r1_loader64_x64",
+      "category": "loader_r1",
+      "arch": "x64",
+      "relative_path": "runtime/loaders/r1_x64/uplay_r1_loader64.dll",
+      "optional": false,
+      "notes": "Genuine Ubisoft-signed 64-bit R1 loader."
+    },
+    {
+      "key": "upc_r2_loader_x86",
+      "category": "loader_r2",
+      "arch": "x86",
+      "relative_path": "runtime/loaders/r2_x86/upc_r2_loader.dll",
+      "optional": true,
+      "notes": "Optional genuine Ubisoft-signed 32-bit R2 loader (e.g., 32-bit Ubisoft Connect R2 titles)."
+    },
+    {
+      "key": "upc_r2_loader64_x64",
+      "category": "loader_r2",
+      "arch": "x64",
+      "relative_path": "runtime/loaders/r2_x64/upc_r2_loader64.dll",
+      "optional": true,
+      "notes": "Optional genuine Ubisoft-signed 64-bit R2 loader (modern Ubisoft Connect R2 titles)."
+    }
+  ]
+}
