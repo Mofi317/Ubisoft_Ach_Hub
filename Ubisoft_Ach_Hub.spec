@@ -22,6 +22,9 @@ EXE_NAME = "Ubisoft_Ach_Hub_v2.0_Public" if IS_PUBLIC else "Ubisoft_Ach_Hub"
 datas = [
     (str(ROOT / "games_db.json"), "."),
 ]
+icon_file = ROOT / "assets" / "app_icon.ico"
+if icon_file.is_file():
+    datas.append((str(icon_file), "assets"))
 datas += collect_data_files("customtkinter")
 
 runtime_dir = ROOT / "runtime"
@@ -71,6 +74,8 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+version_file = ROOT / "version_info.txt"
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -90,4 +95,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(icon_file) if icon_file.is_file() else None,
+    version=str(version_file) if version_file.is_file() else None,
 )

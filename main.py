@@ -615,6 +615,16 @@ class UbisoftAchHubGUI:
         self.root.title(f"{APP_TITLE} v{APP_VERSION}")
         self.root.geometry("1100x840")
         self.root.minsize(960, 720)
+        for ico_cand in (
+            self.project_root / "assets" / "app_icon.ico",
+            BUNDLE_ROOT / "assets" / "app_icon.ico",
+        ):
+            if ico_cand.is_file():
+                try:
+                    self.root.iconbitmap(str(ico_cand))
+                except Exception:
+                    pass
+                break
         install_tk_exception_hook(self.root, on_ui_log=self._log_threadsafe, show_dialog=True)
 
         self.game_labels = self._format_game_labels(self.games)
