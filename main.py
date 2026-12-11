@@ -31,7 +31,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _REPO_OR_EXE_DIR = (
     Path(sys.executable).resolve().parent
@@ -55,6 +55,7 @@ from adapters.lumaplay import (  # noqa: E402
     parse_lumaplay_log,
     rollback_lumaplay_deployment,
 )
+from core.atomic_io import atomic_write_json, quarantine_corrupt_file  # noqa: E402
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -108,6 +109,7 @@ from core.runtime_paths import (  # noqa: E402
     BUNDLE_ROOT,
     PROJECT_ROOT,
     RuntimePaths,
+    get_writable_data_dir,
     resolve_runtime_root,
 )
 from core.save_vault import SaveVault, SnapshotMetadata, detect_save_folders  # noqa: E402
@@ -180,8 +182,57 @@ CREDITS_TEXT = (
 )
 
 
-def load_games_db(path: Path) -> Dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
+def _read_valid_games_db(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("games"), list):
+        return data
+    return None
+
+
+def load_games_db(
+    path: Path,
+    fallback_candidates: Optional[Sequence[Path]] = None,
+) -> Dict[str, Any]:
+    """Load `games_db.json`, safely quarantining & recovering from bundled copy if missing or corrupt."""
+    target = Path(path)
+    if target.is_file():
+        data = _read_valid_games_db(target)
+        if data is not None:
+            return data
+        backup = quarantine_corrupt_file(target, move=True)
+        log_error(
+            f"Corrupt games_db.json at '{target}'; quarantined to '{backup}' and attempting recovery."
+        )
+
+    candidates: Sequence[Path] = (
+        fallback_candidates
+        if fallback_candidates is not None
+        else (PROJECT_ROOT / "games_db.json", BUNDLE_ROOT / "games_db.json")
+    )
+    target_resolved = target.resolve() if target.parent.exists() else target
+    for cand in candidates:
+        cand_path = Path(cand)
+        if not cand_path.is_file():
+            continue
+        try:
+            if cand_path.resolve() == target_resolved:
+                continue
+        except OSError:
+            pass
+        recovered = _read_valid_games_db(cand_path)
+        if recovered is not None:
+            try:
+                atomic_write_json(target, recovered, prefix=".gamesdb_")
+                log_info(f"Recovered games_db.json from '{cand_path}' -> '{target}'")
+            except OSError as exc:
+                log_error(f"Loaded games_db.json from fallback '{cand_path}' (could not persist to '{target}': {exc})")
+            return recovered
+
+    log_error(f"No valid games_db.json found at '{target}' or fallbacks; starting with empty catalog.")
+    return {"games": []}
 
 
 def first_uplay_id_for_game(game: Optional[Dict[str, Any]]) -> str:
@@ -446,13 +497,14 @@ class SchemaFetcherModal:
         def _worker() -> None:
             try:
                 schema = fetch_from_steam(appid, api_key=api_key, timeout=12.0)
-                self.win.after(0, lambda: self._apply_fetched(schema))
+                self.win.after(0, lambda s=schema: self._apply_fetched(s))
             except Exception as exc:
+                msg = str(exc)
                 self.win.after(
                     0,
-                    lambda: (
-                        self.status_var.set(f"Steam fetch failed: {exc}"),
-                        messagebox.showerror("Steam Fetch Failed", str(exc), parent=self.win),
+                    lambda m=msg: (
+                        self.status_var.set(f"Steam fetch failed: {m}"),
+                        messagebox.showerror("Steam Fetch Failed", m, parent=self.win),
                     ),
                 )
 
@@ -551,32 +603,33 @@ class UbisoftAchHubGUI:
 
     def __init__(self, project_root: Path = PROJECT_ROOT, enable_tray_icon: bool = True) -> None:
         self.project_root = Path(project_root)
-        self.logs_dir = self.project_root / "logs"
+        self.data_root = get_writable_data_dir(self.project_root)
+        self.logs_dir = self.data_root / "logs"
         self.app_log_path = setup_app_logger(self.logs_dir)
+        if self.data_root.resolve() != self.project_root.resolve():
+            log_info(
+                f"Application folder '{self.project_root}' is not writable; "
+                f"using fallback data directory '{self.data_root}'."
+            )
 
-        self.db_path = self.project_root / "games_db.json"
-        if not self.db_path.is_file():
-            bundled_db = BUNDLE_ROOT / "games_db.json"
-            if bundled_db.is_file() and bundled_db.resolve() != self.db_path.resolve():
-                try:
-                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(bundled_db, self.db_path)
-                    log_info(f"Seeded writable games_db.json from bundle -> {self.db_path}")
-                except OSError as exc:
-                    log_error(f"Failed to seed games_db.json: {exc}")
-                    self.db_path = bundled_db
-
-        self.config_path = self.project_root / "hub_config.json"
-        self.vault_root = self.project_root / "save_vault"
-        self.deploy_backups_root = self.project_root / "deploy_backups"
-        self.mappings_dir = self.project_root / "mappings"
-        self.schemas_dir = self.project_root / "schemas"
+        self.db_path = self.data_root / "games_db.json"
+        self.config_path = self.data_root / "hub_config.json"
+        self.vault_root = self.data_root / "save_vault"
+        self.deploy_backups_root = self.data_root / "deploy_backups"
+        self.mappings_dir = self.data_root / "mappings"
+        self.schemas_dir = self.data_root / "schemas"
 
         self.config_manager = ConfigManager(self.config_path)
         self.config: HubConfig = self.config_manager.load()
         self.save_vault = SaveVault(self.vault_root)
 
-        self.games_db = load_games_db(self.db_path)
+        self.games_db = load_games_db(
+            self.db_path,
+            fallback_candidates=(
+                self.project_root / "games_db.json",
+                BUNDLE_ROOT / "games_db.json",
+            ),
+        )
         self.games: List[Dict[str, Any]] = list(self.games_db.get("games", []))
 
         self.file_deployer = FileDeployer(
@@ -3173,7 +3226,7 @@ class UbisoftAchHubGUI:
             )
 
     def _on_window_unmap(self, _event: Any) -> None:
-        if self._quitting or not self.tray_service.is_enabled:
+        if self._quitting or not (self.tray_service.is_enabled and self.tray_service.has_active_tray_icon):
             return
         try:
             if self.root.state() == "iconic":
@@ -3183,7 +3236,11 @@ class UbisoftAchHubGUI:
             pass
 
     def _on_window_close_request(self) -> None:
-        if not self._quitting and self.tray_service.is_enabled:
+        if (
+            not self._quitting
+            and self.tray_service.is_enabled
+            and self.tray_service.has_active_tray_icon
+        ):
             self.root.withdraw()
             self._log_threadsafe("[Tray] Window hidden to System Tray (use Tray -> Quit to exit).")
             return
@@ -3219,7 +3276,7 @@ class UbisoftAchHubGUI:
 
 
 def main() -> int:
-    setup_app_logger(PROJECT_ROOT / "logs")
+    setup_app_logger(get_writable_data_dir(PROJECT_ROOT) / "logs")
     try:
         app = UbisoftAchHubGUI(PROJECT_ROOT)
         app.run()

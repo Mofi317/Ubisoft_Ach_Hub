@@ -16,7 +16,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 BUILD_MODE = os.environ.get("UBIHUB_BUILD_MODE", "full").strip().lower()
 IS_PUBLIC = BUILD_MODE == "public"
 DIST_DIR_NAME = (

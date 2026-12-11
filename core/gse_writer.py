@@ -3,13 +3,32 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
-import stat
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from core.atomic_io import (
+    atomic_write_json as _core_atomic_write_json,
+    clear_readonly_attribute,
+    quarantine_corrupt_file,
+)
+
+_LOGGER = logging.getLogger("ubisoft_ach_hub")
+
+
+class CorruptAchievementsError(ValueError):
+    """Raised when an existing achievements.json is corrupt and cannot be safely merged."""
+
+    def __init__(self, path: Path, backup_path: Optional[Path], detail: str) -> None:
+        self.path = Path(path)
+        self.backup_path = backup_path
+        backup_note = f" (backed up to '{backup_path}')" if backup_path else ""
+        super().__init__(
+            f"Refusing to overwrite corrupt achievements file '{self.path}'{backup_note}: {detail}"
+        )
 
 # Maximum sane Unix epoch in seconds (2100-01-01T00:00:00Z).
 _MAX_VALID_UNIX_SECONDS = 4_102_444_800
@@ -52,21 +71,6 @@ def normalize_unix_timestamp(value: Any, fallback: Optional[int] = None) -> int:
     if sec <= 0 or sec > _MAX_VALID_UNIX_SECONDS:
         return default_val
     return sec
-
-
-def clear_readonly_attribute(path: Path) -> None:
-    """Clear the Windows/POSIX read-only flag on an existing output file before atomic replace.
-
-    Prevents Windows `SetRenameInformationFile / EPERM` failures (AW Next #60) when
-    replacing an output JSON file that inherited a read-only NTFS attribute.
-    """
-    try:
-        if path.exists():
-            mode = path.stat().st_mode
-            if not (mode & stat.S_IWRITE):
-                os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
-    except OSError:
-        pass
 
 
 def default_appdata_root() -> Path:
@@ -152,31 +156,45 @@ class GSESavesWriter:
             return {}
         try:
             text = path.read_text(encoding="utf-8-sig").strip()
-            if not text:
-                return {}
-            data = json.loads(text)
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except UnicodeDecodeError as exc:
+            backup = quarantine_corrupt_file(path, move=False)
+            _LOGGER.error(
+                "Corrupt achievements file '%s' (UnicodeDecodeError: %s); preserved backup at '%s'.",
+                path,
+                exc,
+                backup,
+            )
+            raise CorruptAchievementsError(path, backup, str(exc)) from exc
+
+        if not text:
             return {}
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            backup = quarantine_corrupt_file(path, move=False)
+            _LOGGER.error(
+                "Corrupt achievements file '%s' (JSONDecodeError: %s); preserved backup at '%s'.",
+                path,
+                exc,
+                backup,
+            )
+            raise CorruptAchievementsError(path, backup, str(exc)) from exc
+
+        if not isinstance(data, dict):
+            backup = quarantine_corrupt_file(path, move=False)
+            detail = f"expected JSON object, got {type(data).__name__}"
+            _LOGGER.error(
+                "Corrupt achievements file '%s' (%s); preserved backup at '%s'.",
+                path,
+                detail,
+                backup,
+            )
+            raise CorruptAchievementsError(path, backup, detail)
+        return data
 
     @staticmethod
     def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".ach_", suffix=".tmp", dir=str(path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(payload, fh, indent=2, ensure_ascii=False, sort_keys=True)
-                fh.write("\n")
-            clear_readonly_attribute(path)
-            os.replace(tmp_path, path)
-        except Exception:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
+        _core_atomic_write_json(path, payload, prefix=".ach_", sort_keys=True)
 
     def _write_single_target(
         self,

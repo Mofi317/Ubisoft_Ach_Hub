@@ -123,6 +123,11 @@ class TrayAutoWatchService:
     def tray_supported(self) -> bool:
         return pystray is not None and Image is not None
 
+    @property
+    def has_active_tray_icon(self) -> bool:
+        """Return True only when a live System Tray icon instance is actively running."""
+        return self._tray_icon is not None
+
     def _log(self, msg: str) -> None:
         if self._on_log:
             self._on_log(msg)

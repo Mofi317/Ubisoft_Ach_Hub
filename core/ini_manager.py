@@ -12,14 +12,16 @@ Optional key/section restriction checking is opt-in via `enforce_restrictions=Tr
 
 from __future__ import annotations
 
-import os
 import re
-import shutil
-import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from core.atomic_io import (
+    atomic_copy_file,
+    atomic_write_text as _core_atomic_write_text,
+    clear_readonly_attribute as _clear_readonly_attr,
+)
 
 _SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:[;#].*)?$")
 _KEY_VAL_RE = re.compile(r"^(\s*)([^=\s;][^=]*?)(\s*=\s*)(.*)$")
@@ -89,39 +91,13 @@ def is_restricted_ini_item(section: Optional[str], key: Optional[str] = None) ->
     return None
 
 
-def _clear_readonly_attr(path: Path) -> None:
-    try:
-        if path.exists():
-            mode = path.stat().st_mode
-            if not (mode & stat.S_IWRITE):
-                os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
-    except OSError:
-        pass
-
-
 def _atomic_write_text(path: Path, text: str, create_backup: bool = False) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     if create_backup and target.is_file():
         bak = target.with_suffix(target.suffix + ".bak")
-        _clear_readonly_attr(bak)
-        shutil.copy2(target, bak)
-
-    fd, tmp_name = tempfile.mkstemp(prefix=".ini_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        _clear_readonly_attr(target)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
-    return target
+        atomic_copy_file(target, bak, prefix=".inibak_")
+    return _core_atomic_write_text(target, text, prefix=".ini_")
 
 
 @dataclass

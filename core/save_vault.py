@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
-import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.atomic_io import (
+    atomic_copy_file,
+    atomic_write_json as _core_atomic_write_json,
+)
 from core.gse_writer import default_appdata_root
 
 SKIPPED_BINARY_EXTENSIONS = frozenset({".exe", ".dll"})
@@ -78,21 +80,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".vault_", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        os.replace(tmp_path, path)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    _core_atomic_write_json(path, payload, prefix=".vault_")
 
 
 def detect_save_folders(
@@ -287,20 +275,7 @@ class SaveVault:
                 continue
             src_file = data_dir / rel
             dst_file = target_dir / rel
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(prefix=".restore_", suffix=".tmp", dir=str(dst_file.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                os.close(fd)
-                shutil.copy2(src_file, tmp_path)
-                os.replace(tmp_path, dst_file)
-            except Exception:
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-                raise
+            atomic_copy_file(src_file, dst_file, prefix=".restore_")
             restored += 1
 
         return RestoreResult(

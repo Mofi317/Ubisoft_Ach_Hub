@@ -14,10 +14,8 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
-import shutil
-import stat
-import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -25,7 +23,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from core.atomic_io import (
+    atomic_copy_file as _core_atomic_copy_file,
+    atomic_write_json as _core_atomic_write_json,
+    clear_readonly_attribute as _clear_readonly_attr,
+    quarantine_corrupt_file,
+)
 from core.detector import ORBIT_DLLS, R1_DLLS, R2_DLLS, inspect_pe_file
+
+_LOGGER = logging.getLogger("ubisoft_ach_hub")
 
 LogCallback = Callable[[str], None]
 ConfirmCallback = Callable[[str], bool]
@@ -136,6 +142,7 @@ class BatchDeploymentRecord:
     created_dirs: List[str] = field(default_factory=list)
     restored: bool = False
     restored_at: Optional[str] = None
+    status: str = "completed"  # in_progress | completed | partial | failed
 
 
 @dataclass(frozen=True)
@@ -173,55 +180,13 @@ def _utc_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _clear_readonly_attr(path: Path) -> None:
-    """Clear read-only NTFS/POSIX file attribute before overwrite or removal."""
-    try:
-        if path.exists():
-            mode = path.stat().st_mode
-            if not (mode & stat.S_IWRITE):
-                os.chmod(path, mode | stat.S_IWRITE | stat.S_IREAD)
-    except OSError:
-        pass
-
-
 def _atomic_write_json(path: Path, payload: Any) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".json_", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-        _clear_readonly_attr(target)
-        os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    _core_atomic_write_json(path, payload, prefix=".json_")
 
 
 def _atomic_copy_file(source: Path, dest: Path) -> None:
-    """Atomically copy source to dest via a temp file in dest's directory."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".deploy_", suffix=".tmp", dir=str(dest.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.close(fd)
-        shutil.copy2(source, tmp_path)
-        _clear_readonly_attr(tmp_path)
-        _clear_readonly_attr(dest)
-        os.replace(tmp_path, dest)
-    except Exception:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-        raise
+    """Atomically copy source to dest via a temp file with fsync + retry."""
+    _core_atomic_copy_file(source, dest, prefix=".deploy_")
 
 
 def select_arch_source(source_dir: Path, target_arch: Optional[str]) -> Path:
@@ -311,29 +276,65 @@ class FileDeployer:
         if self._on_log:
             self._on_log(msg)
 
-    def _load_manifest(self) -> List[Dict[str, Any]]:
-        if not self.manifest_path.is_file():
+    def _load_json_list_safe(self, path: Path, label: str) -> List[Dict[str, Any]]:
+        if not path.is_file():
             return []
         try:
-            data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            backup = quarantine_corrupt_file(path, move=True)
+            warn_msg = (
+                f"[FileDeployer] Corrupt {label} at '{path}' ({exc}); "
+                f"quarantined to '{backup}' to prevent silent data loss."
+            )
+            _LOGGER.warning(warn_msg)
+            self._emit_log(warn_msg)
             return []
+        except OSError as exc:
+            warn_msg = f"[FileDeployer] Could not read {label} at '{path}': {exc}"
+            _LOGGER.warning(warn_msg)
+            self._emit_log(warn_msg)
+            return []
+
+        if not isinstance(data, list):
+            backup = quarantine_corrupt_file(path, move=True)
+            warn_msg = (
+                f"[FileDeployer] Invalid {label} root type ({type(data).__name__}) at '{path}'; "
+                f"quarantined to '{backup}'."
+            )
+            _LOGGER.warning(warn_msg)
+            self._emit_log(warn_msg)
+            return []
+        return data
+
+    def _load_manifest(self) -> List[Dict[str, Any]]:
+        return self._load_json_list_safe(self.manifest_path, "backup manifest")
 
     def _save_manifest(self, entries: List[Dict[str, Any]]) -> None:
         _atomic_write_json(self.manifest_path, entries)
 
     def _load_batches_raw(self) -> List[Dict[str, Any]]:
-        if not self.batches_path.is_file():
-            return []
-        try:
-            data = json.loads(self.batches_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
-            return []
+        return self._load_json_list_safe(self.batches_path, "batch deployments journal")
 
     def _save_batches_raw(self, entries: List[Dict[str, Any]]) -> None:
         _atomic_write_json(self.batches_path, entries)
+
+    def _upsert_batch_record(self, record: BatchDeploymentRecord) -> None:
+        batches = self._load_batches_raw()
+        rec_dict = asdict(record)
+        for idx, existing in enumerate(batches):
+            if existing.get("batch_id") == record.batch_id:
+                batches[idx] = rec_dict
+                self._save_batches_raw(batches)
+                return
+        batches.append(rec_dict)
+        self._save_batches_raw(batches)
+
+    def _remove_batch_record(self, batch_id: str) -> None:
+        batches = self._load_batches_raw()
+        filtered = [b for b in batches if b.get("batch_id") != batch_id]
+        if len(filtered) != len(batches):
+            self._save_batches_raw(filtered)
 
     def list_folder_deployments(self, include_restored: bool = True) -> List[BatchDeploymentRecord]:
         """Return persisted `deploy_folder` batch records sorted oldest-to-newest."""
@@ -360,13 +361,7 @@ class FileDeployer:
         return ids
 
     def _load_operations(self) -> List[Dict[str, Any]]:
-        if not self.log_path.is_file():
-            return []
-        try:
-            data = json.loads(self.log_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
-            return []
+        return self._load_json_list_safe(self.log_path, "operation log")
 
     def _record_operation(self, rec: OperationRecord) -> None:
         ops = self._load_operations()
@@ -665,7 +660,52 @@ class FileDeployer:
                 message=msg,
             )
         if verify_hash and verified_hash != src_hash:
-            raise IOError(f"Post-write SHA-256 mismatch for {dst}")
+            restore_note = ""
+            if backup_entry is not None:
+                try:
+                    bak_path = Path(backup_entry.backup_path)
+                    _atomic_copy_file(bak_path, dst)
+                    restore_note = f" Automatically restored backup '{backup_entry.backup_id}'."
+                    self._emit_log(
+                        f"[FileDeployer] Post-write SHA-256 mismatch for '{dst}';"
+                        f" auto-restored backup '{backup_entry.backup_id}'."
+                    )
+                except Exception as restore_exc:
+                    restore_note = f" Automatic backup restore failed: {restore_exc}."
+                    _LOGGER.error(
+                        "Failed to auto-restore backup '%s' for '%s' after hash mismatch: %s",
+                        backup_entry.backup_id,
+                        dst,
+                        restore_exc,
+                    )
+            else:
+                try:
+                    if dst.exists():
+                        _clear_readonly_attr(dst)
+                        dst.unlink()
+                        restore_note = " Removed corrupted newly-written destination file."
+                except OSError:
+                    pass
+            err_msg = (
+                f"Post-write SHA-256 mismatch for {dst} "
+                f"(expected {src_hash[:12]}..., got {verified_hash[:12]}...).{restore_note}"
+            )
+            self._record_operation(
+                OperationRecord(
+                    operation_id=uuid.uuid4().hex[:12],
+                    timestamp=_utc_iso(),
+                    action=mode_norm,
+                    source_path=str(src),
+                    dest_path=str(dst),
+                    status="failed",
+                    dry_run=False,
+                    source_sha256=src_hash,
+                    dest_sha256=verified_hash,
+                    backup_id=backup_entry.backup_id if backup_entry else None,
+                    message=err_msg,
+                )
+            )
+            raise IOError(err_msg)
 
         msg = f"{mode_norm.capitalize()} succeeded (SHA-256 verified: {verified_hash[:12]}...)."
         self._record_operation(
@@ -936,8 +976,9 @@ class FileDeployer:
     ) -> BatchDeploymentResult:
         """Recursively deploy all files and subfolders from source_dir into dest_dir with per-file backups.
 
-        Persists a `BatchDeploymentRecord` in `batch_deployments.json` tracking newly created
-        files, replaced files (+ backup_ids), and newly created subdirectories for full rollback.
+        Uses a write-ahead journal in `batch_deployments.json`: persists the batch record with
+        `status='in_progress'` BEFORE copying any files and updates it incrementally after each
+        file so interrupted deployments remain cleanly rollback-capable.
         """
         src_root = Path(source_dir)
         dst_root = Path(dest_dir)
@@ -945,7 +986,7 @@ class FileDeployer:
             raise FileNotFoundError(f"Source directory does not exist: {src_root}")
 
         dst_root_resolved = dst_root.resolve()
-        _selected_root, file_pairs = filter_files_for_arch(src_root, target_arch=None, recursive=True)
+        selected_root, file_pairs = filter_files_for_arch(src_root, target_arch=None, recursive=True)
 
         # Snapshot pre-existing files and newly needed subdirectories BEFORE deployment
         pre_existing_files: Set[str] = set()
@@ -960,56 +1001,130 @@ class FileDeployer:
                     candidate_new_dirs.add(cur_dir)
                 cur_dir = cur_dir.parent
 
-        batch = self.deploy_directory(
+        batch = BatchDeploymentResult(
             source_dir=src_root,
             dest_dir=dst_root,
+            selected_source_dir=selected_root,
             target_arch=None,
             mode="copy",
-            recursive=True,
-            create_backup=create_backup,
-            verify_hash=verify_hash,
             dry_run=dry_run,
-            confirmed=confirmed,
-            confirm_callback=confirm_callback,
         )
 
-        if not dry_run:
-            created_files: List[str] = []
-            replaced_files: List[Dict[str, str]] = []
-            for res in batch.results:
-                if res.status != "completed":
-                    continue
-                dst_str = str(res.dest_path.resolve())
-                if dst_str in pre_existing_files:
-                    if res.backup_entry is not None:
-                        replaced_files.append(
-                            {"original_path": dst_str, "backup_id": res.backup_entry.backup_id}
-                        )
-                else:
-                    created_files.append(dst_str)
+        # Single batch confirmation before writing any journal record or touching files
+        will_overwrite = [dst_root / rel for _src, rel in file_pairs if (dst_root / rel).is_file()]
+        if will_overwrite and not dry_run:
+            self._check_confirmation(
+                f"Deploy (copy) will overwrite {len(will_overwrite)} existing file(s) in '{dst_root}'. Continue?",
+                confirmed=confirmed,
+                confirm_callback=confirm_callback,
+            )
 
-            created_dirs = sorted(
+        if dry_run:
+            for src_file, rel_path in file_pairs:
+                dst_file = dst_root / rel_path
+                try:
+                    res = self.deploy_file(
+                        source_path=src_file,
+                        dest_path=dst_file,
+                        mode="copy",
+                        create_backup=create_backup,
+                        verify_hash=verify_hash,
+                        dry_run=True,
+                        confirmed=True,
+                    )
+                except RestrictedTargetError as exc:
+                    res = DeploymentResult(
+                        action="copy",
+                        status="blocked",
+                        source_path=src_file,
+                        dest_path=dst_file,
+                        dry_run=True,
+                        message=str(exc),
+                    )
+                batch.results.append(res)
+            return batch
+
+        if not file_pairs:
+            return batch
+
+        # Write-ahead journal: persist batch record with status="in_progress" BEFORE copying
+        batch_id = f"batch_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+        batch_ts = _utc_iso()
+        created_files: List[str] = []
+        replaced_files: List[Dict[str, str]] = []
+
+        def _current_created_dirs() -> List[str]:
+            return sorted(
                 (str(d) for d in candidate_new_dirs if d.is_dir()),
                 key=lambda s: (len(Path(s).parts), s),
                 reverse=True,
             )
 
+        def _make_record(status_val: str) -> BatchDeploymentRecord:
+            return BatchDeploymentRecord(
+                batch_id=batch_id,
+                timestamp=batch_ts,
+                source_dir=str(src_root.resolve()),
+                dest_dir=str(dst_root_resolved),
+                created_files=list(created_files),
+                replaced_files=list(replaced_files),
+                created_dirs=_current_created_dirs(),
+                restored=False,
+                restored_at=None,
+                status=status_val,
+            )
+
+        batch.batch_id = batch_id
+        self._upsert_batch_record(_make_record("in_progress"))
+
+        aborted = False
+        try:
+            for src_file, rel_path in file_pairs:
+                dst_file = dst_root / rel_path
+                try:
+                    res = self.deploy_file(
+                        source_path=src_file,
+                        dest_path=dst_file,
+                        mode="copy",
+                        create_backup=create_backup,
+                        verify_hash=verify_hash,
+                        dry_run=False,
+                        confirmed=True,
+                    )
+                except RestrictedTargetError as exc:
+                    res = DeploymentResult(
+                        action="copy",
+                        status="blocked",
+                        source_path=src_file,
+                        dest_path=dst_file,
+                        dry_run=False,
+                        message=str(exc),
+                    )
+                batch.results.append(res)
+                if res.status == "completed":
+                    dst_str = str(res.dest_path.resolve())
+                    if dst_str in pre_existing_files:
+                        if res.backup_entry is not None:
+                            replaced_files.append(
+                                {"original_path": dst_str, "backup_id": res.backup_entry.backup_id}
+                            )
+                    else:
+                        created_files.append(dst_str)
+                    self._upsert_batch_record(_make_record("in_progress"))
+        except Exception:
+            aborted = True
+            fail_status = "partial" if (created_files or replaced_files or _current_created_dirs()) else "failed"
+            self._upsert_batch_record(_make_record(fail_status))
+            raise
+
+        if not aborted:
+            created_dirs = _current_created_dirs()
             if created_files or replaced_files or created_dirs:
-                record = BatchDeploymentRecord(
-                    batch_id=f"batch_{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:8]}",
-                    timestamp=_utc_iso(),
-                    source_dir=str(src_root.resolve()),
-                    dest_dir=str(dst_root_resolved),
-                    created_files=created_files,
-                    replaced_files=replaced_files,
-                    created_dirs=created_dirs,
-                    restored=False,
-                    restored_at=None,
-                )
-                batches = self._load_batches_raw()
-                batches.append(asdict(record))
-                self._save_batches_raw(batches)
-                batch.batch_id = record.batch_id
+                final_status = "partial" if batch.failed_count > 0 else "completed"
+                self._upsert_batch_record(_make_record(final_status))
+            else:
+                self._remove_batch_record(batch_id)
+                batch.batch_id = None
 
         return batch
 

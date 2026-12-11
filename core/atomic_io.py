@@ -1,0 +1,202 @@
+"""Centralized Windows-safe atomic file I/O and corrupt-file quarantine helpers.
+
+Provides:
+- `clear_readonly_attribute`: clears NTFS/POSIX read-only flags before overwrite/unlink.
+- `replace_with_retry`: retries `os.replace()` on transient Windows sharing/AV locks
+  (`PermissionError` / `WinError 5` / `WinError 32`) with incremental backoff.
+- `atomic_write_text` / `atomic_write_json` / `atomic_copy_file`: writes to a sibling
+  temp file, calls `flush()` + `os.fsync()` before closing, and swaps atomically via
+  `replace_with_retry`.
+- `quarantine_corrupt_file`: isolates corrupt JSON/data files to a timestamped
+  `*.corrupt-<timestamp>` sibling so user data is never silently wiped.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import stat
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+DEFAULT_REPLACE_ATTEMPTS = 5
+DEFAULT_RETRY_BASE_DELAY = 0.05
+
+_RETRYABLE_WINERRORS = frozenset({5, 32})
+_RETRYABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+
+def clear_readonly_attribute(path: Path) -> None:
+    """Clear the Windows/POSIX read-only flag on an existing path before overwrite or unlink."""
+    try:
+        p = Path(path)
+        if p.exists():
+            mode = p.stat().st_mode
+            if not (mode & stat.S_IWRITE):
+                os.chmod(p, mode | stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in _RETRYABLE_WINERRORS:
+        return True
+    if exc.errno in _RETRYABLE_ERRNOS:
+        return True
+    return False
+
+
+def replace_with_retry(
+    src: Path,
+    dst: Path,
+    *,
+    max_attempts: int = DEFAULT_REPLACE_ATTEMPTS,
+    base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+) -> None:
+    """Atomically replace `dst` with `src`, retrying on transient Windows lock/AV errors."""
+    attempts = max(1, int(max_attempts))
+    src_path = Path(src)
+    dst_path = Path(dst)
+
+    for attempt in range(1, attempts + 1):
+        clear_readonly_attribute(src_path)
+        clear_readonly_attribute(dst_path)
+        try:
+            os.replace(src_path, dst_path)
+            return
+        except OSError as exc:
+            if attempt >= attempts or not _is_retryable_replace_error(exc):
+                raise
+            time.sleep(base_delay * attempt)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        if path.exists():
+            clear_readonly_attribute(path)
+            path.unlink()
+    except OSError:
+        pass
+
+
+def atomic_write_text(
+    path: Path,
+    text: str,
+    *,
+    prefix: str = ".atomic_",
+    encoding: str = "utf-8",
+    newline: str = "\n",
+    max_attempts: int = DEFAULT_REPLACE_ATTEMPTS,
+    base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+) -> Path:
+    """Write `text` atomically to `path` with `flush()` + `os.fsync()` + retry/backoff."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_with_retry(tmp_path, target, max_attempts=max_attempts, base_delay=base_delay)
+    except Exception:
+        _unlink_quietly(tmp_path)
+        raise
+    return target
+
+
+def atomic_write_json(
+    path: Path,
+    payload: Any,
+    *,
+    prefix: str = ".json_",
+    indent: int = 2,
+    sort_keys: bool = False,
+    ensure_ascii: bool = False,
+    max_attempts: int = DEFAULT_REPLACE_ATTEMPTS,
+    base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+) -> Path:
+    """Serialize `payload` as UTF-8 JSON and write it atomically with `fsync` + retry."""
+    text = json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys) + "\n"
+    return atomic_write_text(
+        path,
+        text,
+        prefix=prefix,
+        max_attempts=max_attempts,
+        base_delay=base_delay,
+    )
+
+
+def atomic_copy_file(
+    source: Path,
+    dest: Path,
+    *,
+    prefix: str = ".copy_",
+    max_attempts: int = DEFAULT_REPLACE_ATTEMPTS,
+    base_delay: float = DEFAULT_RETRY_BASE_DELAY,
+) -> Path:
+    """Atomically copy `source` to `dest` via a sibling temp file with `fsync` + retry."""
+    src_path = Path(source)
+    dst_path = Path(dest)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(dst_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with src_path.open("rb") as sf, os.fdopen(fd, "wb") as df:
+            shutil.copyfileobj(sf, df, length=65536)
+            df.flush()
+            os.fsync(df.fileno())
+        try:
+            shutil.copystat(src_path, tmp_path)
+        except OSError:
+            pass
+        replace_with_retry(tmp_path, dst_path, max_attempts=max_attempts, base_delay=base_delay)
+    except Exception:
+        _unlink_quietly(tmp_path)
+        raise
+    return dst_path
+
+
+def _corrupt_timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+
+
+def quarantine_corrupt_file(path: Path, *, move: bool = True) -> Optional[Path]:
+    """Preserve a corrupt file at `<name>.corrupt-<timestamp>`.
+
+    When `move=True` (default, suitable for self-healing config/manifest stores), moves the
+    file out of the way so subsequent saves do not overwrite the corrupt copy.
+    When `move=False` (suitable for critical user data like `achievements.json`), creates
+    a timestamped backup copy while leaving the original path untouched.
+    """
+    target = Path(path)
+    if not target.is_file():
+        return None
+
+    stamp = _corrupt_timestamp()
+    candidate = target.with_name(f"{target.name}.corrupt-{stamp}")
+    counter = 1
+    while candidate.exists():
+        candidate = target.with_name(f"{target.name}.corrupt-{stamp}_{counter}")
+        counter += 1
+
+    try:
+        if move:
+            try:
+                replace_with_retry(target, candidate)
+                return candidate
+            except OSError:
+                shutil.copy2(target, candidate)
+                return candidate
+        shutil.copy2(target, candidate)
+        return candidate
+    except OSError:
+        return None

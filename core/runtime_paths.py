@@ -7,7 +7,9 @@ LumaPlay and Uplay R1/R2 loader binaries without modifying any existing adapters
 from __future__ import annotations
 
 import json
+import os
 import sys
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -27,8 +29,52 @@ def get_bundle_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def is_dir_writable(path: Path) -> bool:
+    """Test whether `path` is genuinely writable by creating and deleting a small probe file."""
+    target = Path(path)
+    try:
+        if not target.is_dir():
+            return False
+        probe = target / f".write_probe_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+        with probe.open("wb") as fh:
+            fh.write(b"1")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def default_local_appdata_data_dir() -> Path:
+    """Return `%LOCALAPPDATA%\\Ubisoft_Ach_Hub` fallback directory for protected install paths."""
+    local_app = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+    return base / "Ubisoft_Ach_Hub"
+
+
+def get_writable_data_dir(app_dir: Optional[Path] = None) -> Path:
+    """Resolve writable directory for logs, hub_config.json, save_vault, and deploy_backups.
+
+    - Prefers `app_dir` (portable mode beside the executable) whenever `portable.flag` exists
+      or `app_dir` passes a live write probe.
+    - Automatically falls back to `%LOCALAPPDATA%\\Ubisoft_Ach_Hub` if `app_dir` is read-only
+      (e.g., installed under `C:\\Program Files\\...`).
+    """
+    base = Path(app_dir).resolve() if app_dir is not None else get_app_dir()
+    if (base / "portable.flag").exists():
+        return base
+    if is_dir_writable(base):
+        return base
+    fallback = default_local_appdata_data_dir()
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return fallback
+
+
 PROJECT_ROOT = get_app_dir()
 BUNDLE_ROOT = get_bundle_dir()
+DATA_ROOT = get_writable_data_dir(PROJECT_ROOT)
 
 
 def resolve_runtime_root() -> Path:

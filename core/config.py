@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
+import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.atomic_io import atomic_write_json, quarantine_corrupt_file
 from core.runtime_paths import RUNTIME_DIR as DEFAULT_RUNTIME_DIR
+
+_LOGGER = logging.getLogger("ubisoft_ach_hub")
 
 DEFAULT_UBISOFT_CACHE_PATH = Path(
     r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\cache\achievements"
@@ -89,31 +91,33 @@ class ConfigManager:
         if not self.config_path.is_file():
             return HubConfig()
         try:
-            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return HubConfig.from_dict(raw)
-        except (OSError, ValueError):
-            pass
-        return HubConfig()
+            raw = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            backup = quarantine_corrupt_file(self.config_path, move=True)
+            _LOGGER.warning(
+                "Corrupt hub_config.json at '%s' (%s); quarantined to '%s' and loaded defaults.",
+                self.config_path,
+                exc,
+                backup,
+            )
+            return HubConfig()
+        except OSError as exc:
+            _LOGGER.warning("Could not read hub_config.json at '%s': %s", self.config_path, exc)
+            return HubConfig()
+
+        if not isinstance(raw, dict):
+            backup = quarantine_corrupt_file(self.config_path, move=True)
+            _LOGGER.warning(
+                "Invalid hub_config.json root type (%s) at '%s'; quarantined to '%s' and loaded defaults.",
+                type(raw).__name__,
+                self.config_path,
+                backup,
+            )
+            return HubConfig()
+        return HubConfig.from_dict(raw)
 
     def save(self, config: HubConfig) -> Path:
-        target = self.config_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(config.to_dict(), indent=2, ensure_ascii=False) + "\n"
-        fd, tmp_name = tempfile.mkstemp(prefix=".hubcfg_", suffix=".tmp", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(payload)
-            os.replace(tmp_path, target)
-        except Exception:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
-        return target
+        return atomic_write_json(self.config_path, config.to_dict(), prefix=".hubcfg_")
 
     def register_game(self, profile: RegisteredGameProfile) -> HubConfig:
         """Register or update a game profile for Background Auto-Watch and persist."""

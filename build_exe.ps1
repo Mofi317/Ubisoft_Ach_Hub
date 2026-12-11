@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$AppVersion = "1.0.0"
+$AppVersion = "1.0.1"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 Write-Host "[1/4] Running unit tests (pytest)..." -ForegroundColor Cyan
