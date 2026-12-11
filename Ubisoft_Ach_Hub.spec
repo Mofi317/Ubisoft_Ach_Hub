@@ -1,23 +1,49 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification for building standalone Ubisoft_Ach_Hub.exe."""
+"""PyInstaller specification for Ubisoft Achievements Hub.
 
+Supports two build modes controlled via UBIHUB_BUILD_MODE env var:
+  - "public": Bundles ONLY 100% original open-source assets (Python GUI,
+              games_db.json, and our own compiled R1/R2 Light Proxy DLLs).
+              Excludes third-party LumaPlay and proprietary Ubisoft DLLs so the
+              resulting EXE is safe for public GitHub Releases.
+  - "full"  : (default) Bundles all locally populated runtime/ assets for
+              personal offline all-in-one use.
+"""
+
+import os
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).resolve()
+BUILD_MODE = os.environ.get("UBIHUB_BUILD_MODE", "full").strip().lower()
+IS_PUBLIC = BUILD_MODE == "public"
+EXE_NAME = "Ubisoft_Ach_Hub_v2.0_Public" if IS_PUBLIC else "Ubisoft_Ach_Hub"
 
 datas = [
     (str(ROOT / "games_db.json"), "."),
 ]
 datas += collect_data_files("customtkinter")
 
-# Bundle runtime/ assets (proxies, loaders, LumaPlay) when present locally
 runtime_dir = ROOT / "runtime"
 if runtime_dir.is_dir():
-    for file_path in runtime_dir.rglob("*"):
-        if file_path.is_file() and file_path.name != ".gitkeep":
-            rel_parent = file_path.parent.relative_to(ROOT)
-            datas.append((str(file_path), str(rel_parent)))
+    if IS_PUBLIC:
+        # Include documentation, manifest, and ONLY our original open-source compiled proxies
+        for meta_name in ("README.md", "manifest.json"):
+            meta_file = runtime_dir / meta_name
+            if meta_file.is_file():
+                datas.append((str(meta_file), "runtime"))
+        proxy_dir = runtime_dir / "proxy"
+        if proxy_dir.is_dir():
+            for file_path in sorted(proxy_dir.glob("*.dll")):
+                datas.append((str(file_path), str(Path("runtime") / "proxy")))
+        dyn_loader = runtime_dir / "loaders" / "r1_x86" / "uplay_r1_loader_dynamic_all.dll"
+        if dyn_loader.is_file():
+            datas.append((str(dyn_loader), str(Path("runtime") / "loaders" / "r1_x86")))
+    else:
+        for file_path in runtime_dir.rglob("*"):
+            if file_path.is_file() and file_path.name != ".gitkeep":
+                rel_parent = file_path.parent.relative_to(ROOT)
+                datas.append((str(file_path), str(rel_parent)))
 
 hiddenimports = (
     collect_submodules("adapters")
@@ -51,7 +77,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="Ubisoft_Ach_Hub",
+    name=EXE_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
