@@ -796,6 +796,89 @@ class TestPEDetector(unittest.TestCase):
             self.assertIn("uplay_r1_loader64.dll", insp.exe_report.imported_loaders)
             self.assertIn("UPLAY_ACH_EarnAchievement", insp.exe_report.imported_uplay_functions)
 
+    def test_detects_side_loaded_codex_detour_via_binkw64(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rogue_dir = Path(tmp) / "AC_Rogue"
+            rogue_dir.mkdir(parents=True)
+            (rogue_dir / "ACC.exe").write_bytes(
+                _build_synthetic_pe(
+                    arch="x64",
+                    static_imports={
+                        "binkw64.dll": ["BinkOpen"],
+                        "uplay_r1_loader64.dll": ["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+                    },
+                )
+            )
+            (rogue_dir / "uplay_r1_loader64.dll").write_bytes(
+                _build_synthetic_pe(
+                    arch="x64",
+                    is_dll=True,
+                    static_imports={"KERNEL32.dll": ["LoadLibraryW"], "ADVAPI32.dll": ["RegOpenKeyExW"]},
+                    exports=["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+                    cert_signer="Ubisoft Entertainment SA",
+                )
+            )
+            (rogue_dir / "binkw64.dll").write_bytes(
+                _build_synthetic_pe(
+                    arch="x64",
+                    is_dll=True,
+                    static_imports={"KERNEL32.dll": ["CloseHandle"], "codex.dll": ["?CODEX@@YAXXZ"]},
+                    exports=["BinkOpen"],
+                    section_name=".NewIT",
+                )
+            )
+            (rogue_dir / "codex.dll").write_bytes(
+                _build_synthetic_pe(
+                    arch="x64",
+                    is_dll=True,
+                    static_imports={"KERNEL32.dll": ["GetModuleHandleW"]},
+                    exports=["?CODEX@@YAXXZ"],
+                )
+            )
+            insp = inspect_game_folder(rogue_dir)
+            self.assertEqual(insp.arch, "x64")
+            self.assertEqual(insp.profile, PROFILE_R1_2013)
+            self.assertEqual(insp.side_loaded_detours, ["binkw64.dll -> codex.dll"])
+            self.assertTrue(any("Side-loaded Uplay detour detected" in w for w in insp.warnings))
+
+    def test_lumaplay_zero_call_log_and_codex_save_vault_and_rogue_db_arch(self) -> None:
+        import json
+        from adapters.lumaplay import parse_lumaplay_log
+        from core.save_vault import detect_save_folders
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lp_log = root / "LumaPlay.log"
+            lp_log.write_text(
+                "[19:42:20] LumaPlay x64 Loaded!\n[20:25:21] Shutting down LumaPlay x64...\n",
+                encoding="utf-8",
+            )
+            rep = parse_lumaplay_log(lp_log, expected_uplay_id="934")
+            self.assertFalse(rep.healthy)
+            self.assertTrue(any("Zero UPLAY_* API calls reached LumaPlay" in i for i in rep.issues))
+
+            game_dir = root / "Rogue"
+            game_dir.mkdir()
+            (game_dir / "codex.ini").write_text("[global]\nprefix=AssassinsCreedRogue\n", encoding="utf-8")
+            fake_appdata = root / "AppData" / "Roaming"
+            codex_saves = fake_appdata / "uplay" / "CODEX" / "Saves" / "AssassinsCreedRogue"
+            codex_saves.mkdir(parents=True)
+
+            detected = detect_save_folders(
+                {"uplay_ids": ["934"]},
+                game_dir=game_dir,
+                appdata_root=fake_appdata,
+            )
+            codex_hits = [d for d in detected if "CODEX" in d.label and "AssassinsCreedRogue" in d.label]
+            self.assertEqual(len(codex_hits), 1)
+            self.assertTrue(codex_hits[0].exists)
+
+        db_path = Path(__file__).resolve().parent.parent / "games_db.json"
+        db = json.loads(db_path.read_text(encoding="utf-8"))
+        rogue = next(g for g in db["games"] if g["slug"] == "ac_rogue")
+        self.assertEqual(rogue["arch"], "x64")
+        self.assertEqual(rogue["steam_appid"], "311560")
+
 
 if __name__ == "__main__":
     unittest.main()

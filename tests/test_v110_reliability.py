@@ -30,7 +30,7 @@ from core.pe_detector import (
 from core.registry_manager import normalize_install_dir
 from core.runtime_paths import RuntimePaths
 from core.save_vault import SaveVault, SnapshotFileEntry, SnapshotMetadata
-from core.version import __version__
+from core.version import VERSION_TUPLE, __version__
 
 
 def _build_minimal_pe_bytes(machine: int = PE_MACHINE_X64, is_dll: bool = True) -> bytes:
@@ -52,13 +52,14 @@ class TestV110Reliability(unittest.TestCase):
     # --- 1. Single Version Source ---
 
     def test_single_version_source_consistency(self) -> None:
-        self.assertEqual(__version__, "1.1.0")
+        self.assertTrue(__version__)
         self.assertEqual(APP_VERSION, __version__)
         self.assertEqual(app_main.APP_VERSION, __version__)
         ver_info = (Path(__file__).resolve().parent.parent / "version_info.txt").read_text(
             encoding="utf-8"
         )
-        self.assertIn("1.1.0.0", ver_info)
+        expected_tuple_str = ".".join(str(x) for x in VERSION_TUPLE)
+        self.assertIn(expected_tuple_str, ver_info)
 
     # --- 2. SaveVault Security & Pre-Restore Safety Snapshot ---
 
@@ -499,7 +500,7 @@ class TestV110Reliability(unittest.TestCase):
                 self.assertIn("<REDACTED>", redacted_cfg["registered_games"][0]["game_dir"])
 
                 summary = json.loads(zf.read("diagnostics_summary.json").decode("utf-8"))
-                self.assertEqual(summary["app_version"], "1.1.0")
+                self.assertEqual(summary["app_version"], __version__)
                 self.assertIn("runtime_inventory", summary)
 
 

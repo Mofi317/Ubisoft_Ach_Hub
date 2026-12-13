@@ -10,7 +10,7 @@ starts the read-only achievement watcher for that game and stops it upon exit.
 from __future__ import annotations
 
 import threading
-from typing import Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from core.config import RegisteredGameProfile
 

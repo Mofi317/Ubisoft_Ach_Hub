@@ -138,13 +138,34 @@ def detect_save_folders(
         seen.add(key)
         candidates.append(DetectedSaveFolder(label=label, path=path, exists=path.is_dir()))
 
-    # 1. In-folder save directories (read-only check)
+    # 1. In-folder save directories & side-loaded codex.ini prefix (read-only check)
+    codex_prefixes: List[str] = []
     if game_dir:
         gdir = Path(game_dir)
         for sub in IN_FOLDER_SAVE_CANDIDATES:
             cand = gdir / sub
             if cand.is_dir():
                 _add(f"Game Folder / {sub}", cand)
+        for ini_dir in (gdir, gdir / "bin", gdir / "bin_plus"):
+            for ini_name in ("codex.ini", "CODEX.ini"):
+                ini_path = ini_dir / ini_name
+                if ini_path.is_file():
+                    try:
+                        raw_ini = ini_path.read_bytes().decode("cp437", errors="replace")
+                        for ln in raw_ini.splitlines():
+                            stripped = ln.strip()
+                            if stripped.lower().startswith("prefix") and "=" in stripped:
+                                pref = stripped.split("=", 1)[1].strip()
+                                if pref and pref not in codex_prefixes:
+                                    codex_prefixes.append(pref)
+                    except OSError:
+                        pass
+
+    for pref in codex_prefixes:
+        _add(f"AppData uplay CODEX Saves ({pref})", appdata / "uplay" / "CODEX" / "Saves" / pref)
+    codex_saves_root = appdata / "uplay" / "CODEX" / "Saves"
+    if not codex_prefixes and codex_saves_root.is_dir():
+        _add("AppData uplay CODEX Saves", codex_saves_root)
 
     # 2. AppData emulator & Uplay save directories across all configured Uplay IDs
     uplay_ids = [str(uid).strip() for uid in game.get("uplay_ids", []) if str(uid).strip()]

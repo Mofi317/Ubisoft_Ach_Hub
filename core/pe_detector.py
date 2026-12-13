@@ -177,6 +177,32 @@ _SUSPICIOUS_CRACK_SECTION_PREFIXES = (
     ".themida",
     ".enigma",
     ".aspack",
+    ".newit",
+)
+
+# Companion side-loaded Uplay detour / emulator DLL names (e.g. binkw64.dll -> codex.dll)
+_SIDE_LOADED_DETOUR_DLLS = frozenset(
+    {
+        "codex.dll",
+        "codex64.dll",
+        "3dmgame.dll",
+        "ali213.dll",
+    }
+)
+
+_COMMON_SIDELOAD_HOST_DLLS = (
+    "binkw64.dll",
+    "binkw32.dll",
+    "bink2w64.dll",
+    "bink2w32.dll",
+    "dbghelp.dll",
+    "dbghelp64.dll",
+    "winmm.dll",
+    "version.dll",
+    "dinput8.dll",
+    "dsound.dll",
+    "dxgi.dll",
+    "xinput1_3.dll",
 )
 
 
@@ -284,6 +310,7 @@ class GameFolderInspection:
     folder_loaders: List[LoaderDLLInspection] = field(default_factory=list)
     unused_folder_dlls: List[Path] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    side_loaded_detours: List[str] = field(default_factory=list)
 
 
 def _read_c_string(data: bytes, offset: Optional[int], max_len: int = 512) -> Optional[str]:
@@ -1086,6 +1113,78 @@ def _recommend_loader_asset(profile: str, arch: Optional[str]) -> Optional[str]:
     return None
 
 
+def _detect_side_loaded_detours(selected_exe: Optional[Path], exe_dir: Path) -> List[str]:
+    """Detect side-loaded companion DLL detours (e.g., `binkw64.dll -> codex.dll`).
+
+    Some Uplay R1 releases keep `uplay_r1_loader*.dll` untouched and signed on disk,
+    while modifying a companion DLL (such as `binkw64.dll` via `.NewIT`) to load
+    `codex.dll` / `3dmgame.dll` / `ali213.dll`, which hooks `UPLAY_*` in memory and
+    prevents LumaPlay from receiving any API calls.
+    """
+    if not exe_dir.is_dir():
+        return []
+
+    try:
+        files_by_lower = {p.name.lower(): p for p in exe_dir.iterdir() if p.is_file()}
+    except OSError:
+        return []
+
+    candidate_hosts: List[Path] = []
+    seen_hosts: Set[str] = set()
+
+    def _queue_host(dll_name: str) -> None:
+        low = dll_name.lower()
+        if low in seen_hosts or low in ALL_UBISOFT_LOADER_NAMES:
+            return
+        local_path = files_by_lower.get(low)
+        if local_path is not None and local_path.suffix.lower() == ".dll":
+            seen_hosts.add(low)
+            candidate_hosts.append(local_path)
+
+    if selected_exe is not None and selected_exe.is_file():
+        exe_pe = parse_pe(selected_exe)
+        if exe_pe.is_pe:
+            for imp_name in (*exe_pe.static_imports.keys(), *exe_pe.delay_imports.keys()):
+                _queue_host(imp_name)
+
+    for common_name in _COMMON_SIDELOAD_HOST_DLLS:
+        _queue_host(common_name)
+
+    detours: List[str] = []
+    referenced_targets: Set[str] = set()
+
+    for host_path in candidate_hosts:
+        host_pe = parse_pe(host_path)
+        if not host_pe.is_pe:
+            continue
+        imported_names = list(host_pe.static_imports.keys()) + list(host_pe.delay_imports.keys())
+        for imp_dll in imported_names:
+            imp_low = imp_dll.lower()
+            if imp_low in _SIDE_LOADED_DETOUR_DLLS:
+                label = f"{host_path.name} -> {imp_dll}"
+                if label not in detours:
+                    detours.append(label)
+                referenced_targets.add(imp_low)
+                continue
+            target_local = files_by_lower.get(imp_low)
+            if target_local is not None and imp_low not in ALL_UBISOFT_LOADER_NAMES:
+                target_pe = parse_pe(target_local)
+                if target_pe.is_pe and "?CODEX@@YAXXZ" in set(target_pe.export_names):
+                    label = f"{host_path.name} -> {target_local.name}"
+                    if label not in detours:
+                        detours.append(label)
+                    referenced_targets.add(imp_low)
+
+    for detour_name in ("codex.dll", "codex64.dll"):
+        if detour_name in files_by_lower and detour_name not in referenced_targets:
+            d_path = files_by_lower[detour_name]
+            d_pe = parse_pe(d_path)
+            if d_pe.is_pe and "?CODEX@@YAXXZ" in set(d_pe.export_names):
+                detours.append(d_path.name)
+
+    return detours
+
+
 def inspect_game_folder(
     game_dir: Path | str,
     main_exe: Optional[Path | str] = None,
@@ -1175,6 +1274,14 @@ def inspect_game_folder(
                 f"({'; '.join(inspection.reasons)})"
             )
 
+    exe_dir_for_detours = selected_exe.parent if selected_exe is not None else folder
+    side_loaded_detours = _detect_side_loaded_detours(selected_exe, exe_dir_for_detours)
+    if side_loaded_detours:
+        warnings.append(
+            f"Side-loaded Uplay detour detected ({', '.join(side_loaded_detours)}) — "
+            "in-memory hook bypasses LumaPlay; use Light Proxy mode."
+        )
+
     return GameFolderInspection(
         game_dir=folder,
         main_exe=selected_exe,
@@ -1185,4 +1292,5 @@ def inspect_game_folder(
         folder_loaders=inspected_loaders,
         unused_folder_dlls=unused_dlls,
         warnings=warnings,
+        side_loaded_detours=side_loaded_detours,
     )

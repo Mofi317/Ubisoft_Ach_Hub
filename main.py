@@ -1667,6 +1667,11 @@ class UbisoftAchHubGUI:
             status_line = "Auto Plan: Will install Light R2 Proxy (writes directly to GSE Saves)"
         elif profile == PROFILE_R1_2011_ORBIT:
             status_line = "Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)"
+        elif insp.side_loaded_detours:
+            status_line = (
+                f"Auto Plan: Will install Light R1 Proxy "
+                f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
+            )
         elif insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES:
             status_line = "Auto Plan: Will install LumaPlay (required for strict signed-DLL check)"
         else:
@@ -1769,11 +1774,14 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        # Choose automatically: strict-signature games -> LumaPlay; Orbit / upc_r1 / cracked R1 -> Light Proxy
+        # Choose automatically: strict-signature games -> LumaPlay; Orbit / upc_r1 / cracked / side-detour R1 -> Light Proxy
         strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
         has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
         has_cracked_loader = any(not fl.is_clean_original for fl in insp.folder_loaders)
-        if not strict_sig and (insp.profile == PROFILE_R1_2011_ORBIT or has_upc_r1 or has_cracked_loader):
+        has_sideload_detour = bool(insp.side_loaded_detours)
+        if not strict_sig and (
+            insp.profile == PROFILE_R1_2011_ORBIT or has_upc_r1 or has_cracked_loader or has_sideload_detour
+        ):
             rep = self._one_click_setup_r1_proxy(silent_success=True)
             if rep is None or rep.dry_run:
                 self._refresh_quick_play_status()
@@ -2361,6 +2369,12 @@ class UbisoftAchHubGUI:
         insp = inspect_game_folder(game_dir, main_exe=self._resolve_main_exe_for_game(game_dir))
         if not insp.main_exe or not insp.exe_report or not insp.exe_report.is_valid_pe:
             return False, None, "No valid game executable found."
+        if insp.side_loaded_detours:
+            return (
+                False,
+                None,
+                f"Side-loaded Uplay detour active ({', '.join(insp.side_loaded_detours)}); Light Proxy required.",
+            )
         arch = insp.exe_report.arch
         if arch not in ("x86", "x64"):
             return False, None, f"Unsupported EXE architecture: {arch}"
@@ -2430,12 +2444,17 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("1-Click LumaPlay Setup", "Please select a valid game folder first.")
             return None
 
-        # Guard: Orbit+R1 hybrid games (2011 era, e.g., AC Revelations) are unsupported by LumaPlay.
+        # Guard: Orbit+R1 hybrid games and side-loaded detour games (e.g. binkw64.dll -> codex.dll) require Light Proxy.
         gdir = Path(raw_dir)
         pre_insp = inspect_game_folder(gdir, main_exe=self._resolve_main_exe_for_game(gdir))
-        if pre_insp.profile == PROFILE_R1_2011_ORBIT:
+        if pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours:
+            reason_note = (
+                f"side-loaded Uplay detour ({', '.join(pre_insp.side_loaded_detours)})"
+                if pre_insp.side_loaded_detours
+                else "2011 Orbit+R1 game"
+            )
             self._log_threadsafe(
-                "[LumaPlay Setup] Detected 2011 Orbit+R1 game — switching to Light Proxy automatically."
+                f"[LumaPlay Setup] Detected {reason_note} — switching to Light Proxy automatically."
             )
             self._one_click_setup_r1_proxy(silent_success=silent_success)
             return None
@@ -2506,10 +2525,15 @@ class UbisoftAchHubGUI:
                 any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
                 and (exe_dir / "uplay_ach_map.ini").is_file()
             )
-            if pre_insp.profile == PROFILE_R1_2011_ORBIT or proxy_installed:
+            if pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours or proxy_installed:
                 if not proxy_installed:
+                    reason_note = (
+                        f"side-loaded Uplay detour ({', '.join(pre_insp.side_loaded_detours)})"
+                        if pre_insp.side_loaded_detours
+                        else "2011 Orbit+R1 game"
+                    )
                     self._log_threadsafe(
-                        "[Play] Detected 2011 Orbit+R1 game — deploying Light Proxy (GSE Saves)..."
+                        f"[Play] Detected {reason_note} — deploying Light Proxy (GSE Saves)..."
                     )
                     rep = self._one_click_setup_r1_proxy(silent_success=True)
                     if rep is None or rep.dry_run:

@@ -373,6 +373,15 @@ def scan_game_folder(game_dir: Path, games_db: Dict[str, Any]) -> DetectionResul
 
     if uplay_gen == "ORBIT":
         notes.append("Detected legacy ubiorbitapi_r2_loader.dll (unsupported by LumaPlay and Mini_Uplay_API_Emu).")
+    if effective_dir.is_dir():
+        from core.pe_detector import _detect_side_loaded_detours
+
+        detours = _detect_side_loaded_detours(matched_exe, effective_dir)
+        if detours:
+            notes.append(
+                f"Detected side-loaded Uplay detour ({', '.join(detours)}); "
+                "LumaPlay will receive 0 calls — use Light Proxy mode."
+            )
     if matched_game and arch and matched_game.get("arch") and arch != matched_game.get("arch"):
         notes.append(f"Detected PE arch ({arch}) differs from database arch ({matched_game.get('arch')}).")
     if not matched_game:

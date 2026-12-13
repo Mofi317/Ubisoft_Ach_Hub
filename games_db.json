@@ -779,7 +779,7 @@
       "slug": "ac_rogue",
       "name": "Assassin's Creed Rogue",
       "generation": "R1",
-      "arch": "x86",
+      "arch": "x64",
       "exe": "ACC.exe",
       "uplay_ids": [
         "934",

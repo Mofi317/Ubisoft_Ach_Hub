@@ -1467,11 +1467,19 @@ def parse_lumaplay_log(
             "— strong sign of a mismatched or broken UbiAPI.dll."
         )
 
-    missing_uplay_quit = bool(lines and not has_uplay_quit)
-    if missing_uplay_quit:
+    if lines and prev_uplay_call is None:
         issues.append(
-            "Missing UPLAY_Quit in LumaPlay.log — game likely crashed or terminated abnormally."
+            "Zero UPLAY_* API calls reached LumaPlay — a side-loaded detour DLL "
+            "(e.g. binkw64.dll -> codex.dll) likely intercepted Uplay in memory. "
+            "Switch to Light Proxy instead."
         )
+    else:
+        missing_uplay_quit = bool(lines and not has_uplay_quit)
+        if missing_uplay_quit:
+            issues.append(
+                "Missing UPLAY_Quit in LumaPlay.log — game likely crashed or terminated abnormally."
+            )
+    missing_uplay_quit = bool(lines and not has_uplay_quit)
 
     healthy = not issues
     return LumaPlayLogReport(
