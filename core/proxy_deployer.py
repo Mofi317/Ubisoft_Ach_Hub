@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from core.atomic_io import atomic_write_text as _core_atomic_write_text
-from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer
+from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
 from core.mapper import map_achievement_id
 from core.pe_detector import (
     PROFILE_UPC_R2,
@@ -217,6 +217,29 @@ def _atomic_write_text(target: Path, content: str) -> None:
     _core_atomic_write_text(target, content, prefix=".proxy_ini_")
 
 
+def _path_key(path: Path | str) -> str:
+    try:
+        return str(Path(path).resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+def _find_latest_non_proxy_backup(deployer: FileDeployer, target_loader: Path) -> Optional[BackupEntry]:
+    target_key = _path_key(target_loader)
+    for entry in reversed(deployer.list_backups()):
+        if _path_key(entry.original_path) != target_key:
+            continue
+        bak_path = Path(entry.backup_path)
+        if bak_path.is_file() and not is_universal_proxy_dll(bak_path):
+            return entry
+    return None
+
+
+def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
+    target_key = _path_key(target_path)
+    return any(_path_key(entry.original_path) == target_key for entry in deployer.list_backups())
+
+
 def deploy_r1_proxy(
     game: Dict[str, Any],
     game_dir: Path | str,
@@ -354,13 +377,13 @@ def deploy_r1_proxy(
         on_log=on_log,
     )
 
-    def _deploy(src: Path, dst: Path) -> Optional[DeploymentResult]:
+    def _deploy(src: Path, dst: Path, *, create_backup: bool = True) -> Optional[DeploymentResult]:
         existed = dst.exists()
         res = deployer.deploy_file(
             src,
             dst,
             mode="replace" if existed else "copy",
-            create_backup=True,
+            create_backup=create_backup,
             verify_hash=True,
             dry_run=dry_run,
             confirmed=True,
@@ -375,32 +398,85 @@ def deploy_r1_proxy(
             return None
         return res
 
-    # Preserve existing loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
+    # Preserve existing non-proxy loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
     already_proxy = is_universal_proxy_dll(target_loader)
-    if target_loader.is_file() and not already_proxy and not orig_loader.is_file():
-        if _deploy(target_loader, orig_loader) is None:
-            return report
+    if target_loader.is_file() and not already_proxy:
+        if not orig_loader.is_file():
+            if _deploy(target_loader, orig_loader) is None:
+                return report
+        else:
+            target_sha = compute_sha256(target_loader)
+            orig_sha = compute_sha256(orig_loader)
+            if target_sha != orig_sha:
+                # C2: target_loader is a different non-proxy loader than existing orig_loader -> update with backup
+                if _deploy(target_loader, orig_loader, create_backup=True) is None:
+                    return report
+                report.warnings.append(
+                    f"Updated '{orig_name}' from modified non-proxy '{loader_name}' (previous copy backed up)."
+                )
     elif already_proxy and orig_loader.is_file():
         report.warnings.append(f"Existing proxy detected; keeping preserved {orig_name}.")
 
-    # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
-    if _deploy(proxy_src, target_loader) is None:
-        return report
+    # C1: Skip overwriting if proxy is already installed with identical SHA-256, and preserve original rollback record
+    if already_proxy:
+        proxy_sha = compute_sha256(proxy_src)
+        target_sha = compute_sha256(target_loader)
+        if target_sha == proxy_sha:
+            report.deployments.append(
+                DeploymentResult(
+                    action="update",
+                    status="skipped",
+                    source_path=proxy_src,
+                    dest_path=target_loader,
+                    source_sha256=proxy_sha,
+                    dest_sha256=target_sha,
+                    dry_run=dry_run,
+                    message="Proxy DLL already installed with matching SHA-256.",
+                )
+            )
+            report.warnings.append("Proxy DLL already up to date (SHA-256 match); skipped overwrite.")
+        else:
+            # Upgrade older proxy binary without recording the old proxy DLL as an original-loader backup
+            if _deploy(proxy_src, target_loader, create_backup=False) is None:
+                return report
 
-    # Write uplay_ach_map.ini atomically (with backup if overwriting)
+        if not dry_run:
+            prior_bkp = _find_latest_non_proxy_backup(deployer, target_loader)
+            if prior_bkp is not None and all(b.backup_id != prior_bkp.backup_id for b in report.backups):
+                report.backups.append(prior_bkp)
+            if orig_loader.is_file() and not _has_backup_for_path(deployer, orig_loader):
+                if orig_loader not in report.created_files:
+                    report.created_files.append(orig_loader)
+    else:
+        # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
+        if _deploy(proxy_src, target_loader, create_backup=True) is None:
+            return report
+
+    # Write uplay_ach_map.ini atomically (with backup only if overwriting a pre-proxy user file)
     if not dry_run:
         ini_existed = ini_target.exists()
+        ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
+        same_ini = False
         if ini_existed:
-            bkp = deployer.backup_file(
-                ini_target,
-                operation="r1_proxy_ini",
-                note=f"Pre-overwrite backup for {game.get('slug', 'game')}",
-            )
-            if bkp is not None:
-                report.backups.append(bkp)
-        _atomic_write_text(ini_target, ini_text)
-        if not ini_existed:
-            report.created_files.append(ini_target)
+            try:
+                same_ini = ini_target.read_text(encoding="utf-8", errors="replace") == ini_text
+            except OSError:
+                same_ini = False
+
+        if not same_ini:
+            if ini_existed and not already_proxy:
+                bkp = deployer.backup_file(
+                    ini_target,
+                    operation="r1_proxy_ini",
+                    note=f"Pre-overwrite backup for {game.get('slug', 'game')}",
+                )
+                if bkp is not None:
+                    report.backups.append(bkp)
+            _atomic_write_text(ini_target, ini_text)
+
+        if not ini_existed or (already_proxy and not ini_had_prior_backup):
+            if ini_target not in report.created_files:
+                report.created_files.append(ini_target)
 
     if on_log:
         gen_tag = "R2 Proxy" if is_r2 else "R1 Proxy"
@@ -428,13 +504,43 @@ def rollback_r1_proxy(
         on_log=on_log,
     )
 
+    target_key = _path_key(report.target_loader_path) if report.target_loader_path else ""
     for entry in reversed(report.backups):
+        if target_key and _path_key(entry.original_path) == target_key:
+            if is_universal_proxy_dll(Path(entry.backup_path)):
+                continue
         try:
             res = deployer.restore_backup(entry.backup_id, confirmed=True)
             if res.status != "completed":
                 errors.append(f"Restore failed for {entry.original_path}: {res.message}")
         except Exception as exc:
             errors.append(f"Restore error for {entry.original_path} ({entry.backup_id}): {exc}")
+
+    # Defensive fallback: if target_loader is still a proxy DLL, restore from latest non-proxy backup or preserved orig_loader
+    if report.target_loader_path and is_universal_proxy_dll(report.target_loader_path):
+        fallback_bkp = _find_latest_non_proxy_backup(deployer, report.target_loader_path)
+        if fallback_bkp is not None:
+            try:
+                res = deployer.restore_backup(fallback_bkp.backup_id, confirmed=True)
+                if res.status != "completed":
+                    errors.append(f"Fallback restore failed for {report.target_loader_path}: {res.message}")
+            except Exception as exc:
+                errors.append(f"Fallback restore error for {report.target_loader_path}: {exc}")
+        elif (
+            report.orig_loader_path
+            and report.orig_loader_path.is_file()
+            and not is_universal_proxy_dll(report.orig_loader_path)
+        ):
+            res = deployer.deploy_file(
+                report.orig_loader_path,
+                report.target_loader_path,
+                mode="replace",
+                create_backup=False,
+                verify_hash=True,
+                confirmed=True,
+            )
+            if res.status != "completed":
+                errors.append(f"Orig fallback restore failed for {report.target_loader_path}: {res.message}")
 
     for created in reversed(report.created_files):
         if created.exists():

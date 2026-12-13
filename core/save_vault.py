@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import ntpath
+import os
 import re
 import shutil
 import time
@@ -121,6 +122,45 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _core_atomic_write_json(path, payload, prefix=".vault_")
 
 
+def _decode_codex_ini_bytes(raw_bytes: bytes) -> str:
+    """Decode `codex.ini` using UTF-8-SIG first, falling back to CP1252 / Windows MBCS."""
+    encodings = ("utf-8-sig", "cp1252", "mbcs") if os.name == "nt" else ("utf-8-sig", "cp1252")
+    for enc in encodings:
+        try:
+            return raw_bytes.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    fallback_enc = "mbcs" if os.name == "nt" else "cp1252"
+    return raw_bytes.decode(fallback_enc, errors="replace")
+
+
+def _resolve_safe_codex_prefix_dir(pref: str, codex_saves_root: Path) -> Optional[Path]:
+    """Validate a `codex.ini` prefix strictly as a single safe subdirectory under `codex_saves_root`."""
+    cleaned = str(pref or "").strip()
+    if not cleaned:
+        return None
+    if (
+        cleaned in (".", "..")
+        or ".." in cleaned
+        or ":" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ntpath.isabs(cleaned)
+        or Path(cleaned).is_absolute()
+        or _UNSAFE_KEY_CHARS_RE.search(cleaned)
+    ):
+        return None
+    try:
+        root_resolved = codex_saves_root.resolve()
+        candidate_path = codex_saves_root / cleaned
+        candidate_resolved = candidate_path.resolve()
+        if candidate_resolved == root_resolved or not candidate_resolved.is_relative_to(root_resolved):
+            return None
+    except (OSError, ValueError):
+        return None
+    return candidate_path
+
+
 def detect_save_folders(
     game: Dict[str, Any],
     game_dir: Optional[Path] = None,
@@ -139,7 +179,9 @@ def detect_save_folders(
         candidates.append(DetectedSaveFolder(label=label, path=path, exists=path.is_dir()))
 
     # 1. In-folder save directories & side-loaded codex.ini prefix (read-only check)
-    codex_prefixes: List[str] = []
+    codex_saves_root = appdata / "uplay" / "CODEX" / "Saves"
+    codex_targets: List[tuple[str, Path]] = []
+    seen_prefixes: set[str] = set()
     if game_dir:
         gdir = Path(game_dir)
         for sub in IN_FOLDER_SAVE_CANDIDATES:
@@ -151,20 +193,25 @@ def detect_save_folders(
                 ini_path = ini_dir / ini_name
                 if ini_path.is_file():
                     try:
-                        raw_ini = ini_path.read_bytes().decode("cp437", errors="replace")
+                        raw_ini = _decode_codex_ini_bytes(ini_path.read_bytes())
                         for ln in raw_ini.splitlines():
                             stripped = ln.strip()
-                            if stripped.lower().startswith("prefix") and "=" in stripped:
-                                pref = stripped.split("=", 1)[1].strip()
-                                if pref and pref not in codex_prefixes:
-                                    codex_prefixes.append(pref)
+                            if not stripped or stripped.startswith((";", "#")) or "=" not in stripped:
+                                continue
+                            k_part, v_part = stripped.split("=", 1)
+                            if k_part.strip().lower() != "prefix":
+                                continue
+                            pref = v_part.strip()
+                            safe_dir = _resolve_safe_codex_prefix_dir(pref, codex_saves_root)
+                            if safe_dir is not None and pref not in seen_prefixes:
+                                seen_prefixes.add(pref)
+                                codex_targets.append((pref, safe_dir))
                     except OSError:
                         pass
 
-    for pref in codex_prefixes:
-        _add(f"AppData uplay CODEX Saves ({pref})", appdata / "uplay" / "CODEX" / "Saves" / pref)
-    codex_saves_root = appdata / "uplay" / "CODEX" / "Saves"
-    if not codex_prefixes and codex_saves_root.is_dir():
+    for pref, safe_dir in codex_targets:
+        _add(f"AppData uplay CODEX Saves ({pref})", safe_dir)
+    if not codex_targets and codex_saves_root.is_dir():
         _add("AppData uplay CODEX Saves", codex_saves_root)
 
     # 2. AppData emulator & Uplay save directories across all configured Uplay IDs

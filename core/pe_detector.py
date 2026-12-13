@@ -1157,6 +1157,10 @@ def _detect_side_loaded_detours(selected_exe: Optional[Path], exe_dir: Path) -> 
         host_pe = parse_pe(host_path)
         if not host_pe.is_pe:
             continue
+        if "?CODEX@@YAXXZ" in set(host_pe.export_names):
+            if host_path.name not in detours:
+                detours.append(host_path.name)
+            referenced_targets.add(host_path.name.lower())
         imported_names = list(host_pe.static_imports.keys()) + list(host_pe.delay_imports.keys())
         for imp_dll in imported_names:
             imp_low = imp_dll.lower()

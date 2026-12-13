@@ -10,6 +10,7 @@ Constants mirror the battle-tested values verified in Achievement Watcher Next's
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -17,6 +18,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from core.app_logger import log_warning
+from core.atomic_io import replace_with_retry
+
+_logger = logging.getLogger(__name__)
 
 DEFAULT_STABLE_INTERVAL_MS = 120
 DEFAULT_STABLE_MAX_WAIT_MS = 1200
@@ -102,10 +108,10 @@ class BaselineCache:
             clean[scope_key] = {str(item) for item in ids if isinstance(item, (str, int)) and not isinstance(item, bool)}
         return clean
 
-    def _persist_locked(self) -> None:
+    def _persist_scopes_locked(self, scopes: Dict[str, Set[str]]) -> None:
         payload = {
             "version": 1,
-            "scopes": {k: sorted(v) for k, v in sorted(self._scopes.items())},
+            "scopes": {k: sorted(v) for k, v in sorted(scopes.items())},
         }
         serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,7 +124,9 @@ class BaselineCache:
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(serialized)
-            os.replace(tmp_path, self.cache_path)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_with_retry(tmp_path, self.cache_path)
         except Exception:
             if tmp_path.exists():
                 try:
@@ -134,20 +142,24 @@ class BaselineCache:
             return set(existing) if existing is not None else None
 
     def set_baseline(self, scope_key: str, unlocked_ids: Iterable[str]) -> None:
-        """Atomically persist the baseline set for `scope_key`."""
+        """Atomically persist the baseline set for `scope_key` before advancing memory state."""
         key = str(scope_key)
         clean_set = {str(item) for item in unlocked_ids if item is not None and not isinstance(item, bool)}
         with self._lock:
-            self._scopes[key] = clean_set
-            self._persist_locked()
+            next_scopes = {k: set(v) for k, v in self._scopes.items()}
+            next_scopes[key] = clean_set
+            self._persist_scopes_locked(next_scopes)
+            self._scopes = next_scopes
 
     def clear_baseline(self, scope_key: str) -> None:
-        """Remove `scope_key` from the baseline cache and persist atomically."""
+        """Remove `scope_key` from the baseline cache and persist atomically before mutating memory."""
         key = str(scope_key)
         with self._lock:
             if key in self._scopes:
-                del self._scopes[key]
-                self._persist_locked()
+                next_scopes = {k: set(v) for k, v in self._scopes.items()}
+                del next_scopes[key]
+                self._persist_scopes_locked(next_scopes)
+                self._scopes = next_scopes
 
     def all_scopes(self) -> List[str]:
         with self._lock:
@@ -198,15 +210,29 @@ class UnlockEventGuard:
                 return set(loaded)
         return None
 
-    def _save_baseline_locked(self, scope_key: str, ids: Set[str]) -> None:
+    def _save_baseline_locked(self, scope_key: str, ids: Set[str]) -> bool:
+        if self.baseline_cache is not None:
+            try:
+                self.baseline_cache.set_baseline(scope_key, ids)
+            except OSError as exc:
+                msg = f"BaselineCache persistence failed for '{scope_key}' ({self.baseline_cache.cache_path}): {exc}"
+                _logger.warning(msg)
+                log_warning(msg)
+                return False
         self._memory_baselines[scope_key] = set(ids)
-        if self.baseline_cache is not None:
-            self.baseline_cache.set_baseline(scope_key, ids)
+        return True
 
-    def _clear_baseline_locked(self, scope_key: str) -> None:
-        self._memory_baselines.pop(scope_key, None)
+    def _clear_baseline_locked(self, scope_key: str) -> bool:
         if self.baseline_cache is not None:
-            self.baseline_cache.clear_baseline(scope_key)
+            try:
+                self.baseline_cache.clear_baseline(scope_key)
+            except OSError as exc:
+                msg = f"BaselineCache clear failed for '{scope_key}' ({self.baseline_cache.cache_path}): {exc}"
+                _logger.warning(msg)
+                log_warning(msg)
+                return False
+        self._memory_baselines.pop(scope_key, None)
+        return True
 
     def _prune_duplicates_locked(self, now: float) -> None:
         window_s = self.duplicate_window_ms / 1000.0
@@ -316,16 +342,18 @@ class UnlockEventGuard:
             if first_missing is None:
                 self._missing_since[key] = now
                 if self.reset_confirm_ms == 0:
-                    self._missing_since.pop(key, None)
-                    self._clear_baseline_locked(key)
-                    return True
+                    if self._clear_baseline_locked(key):
+                        self._missing_since.pop(key, None)
+                        return True
+                    return False
                 return False
 
             elapsed_ms = (now - first_missing) * 1000.0
             if elapsed_ms >= self.reset_confirm_ms:
-                self._missing_since.pop(key, None)
-                self._clear_baseline_locked(key)
-                return True
+                if self._clear_baseline_locked(key):
+                    self._missing_since.pop(key, None)
+                    return True
+                return False
             return False
 
 
@@ -371,6 +399,7 @@ class ChangeCoalescer:
 
     def _run_loop(self, scope: str, initial_callback: Callable[[], None]) -> None:
         fn: Optional[Callable[[], None]] = initial_callback
+        released = False
         try:
             while fn is not None:
                 try:
@@ -385,9 +414,11 @@ class ChangeCoalescer:
                     fn = self._pending.pop(scope, None)
                     if fn is None:
                         self._running.discard(scope)
+                        released = True
         finally:
             with self._cond:
-                self._running.discard(scope)
+                if not released:
+                    self._running.discard(scope)
                 self._active_workers = max(0, self._active_workers - 1)
                 if self._active_workers == 0:
                     self._cond.notify_all()

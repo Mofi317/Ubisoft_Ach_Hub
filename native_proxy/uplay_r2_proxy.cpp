@@ -1,8 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
+#include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -45,11 +47,46 @@ static bool g_enableLog = true;
 static bool g_initialized = false;
 static std::map<long long, std::string> g_achMap;
 
-static FnUpcInit g_extUpcInit = nullptr;
-static FnUpcUninit g_extUpcUninit = nullptr;
-static FnUpcAchievementUnlock g_extUpcAchUnlock = nullptr;
-static std::vector<std::string> g_reclaimedNotes;
-static volatile int g_landingPadAnchor = 0;
+static std::atomic<FnUpcInit> g_extUpcInit{nullptr};
+static std::atomic<FnUpcUninit> g_extUpcUninit{nullptr};
+static std::atomic<FnUpcAchievementUnlock> g_extUpcAchUnlock{nullptr};
+static std::vector<std::string> g_earlyNotes;
+static int g_totalReclaimedCount = 0;
+static HANDLE g_stopReclaimEvent = nullptr;
+
+// N1: Per-thread RAII re-entrancy guard preventing infinite recursion when an external detour re-enters exports
+static thread_local int g_tlsReentryDepth = 0;
+
+struct ScopedReentryGuard {
+    ScopedReentryGuard() noexcept {
+        ++g_tlsReentryDepth;
+    }
+    ~ScopedReentryGuard() noexcept {
+        --g_tlsReentryDepth;
+    }
+    ScopedReentryGuard(const ScopedReentryGuard&) = delete;
+    ScopedReentryGuard& operator=(const ScopedReentryGuard&) = delete;
+};
+
+// Unified side-loaded detour & companion host DLL list matching core/pe_detector.py
+static const wchar_t* const kKnownDetourAndHostModules[] = {
+    L"codex.dll",
+    L"codex64.dll",
+    L"3dmgame.dll",
+    L"ali213.dll",
+    L"binkw64.dll",
+    L"binkw32.dll",
+    L"bink2w64.dll",
+    L"bink2w32.dll",
+    L"dbghelp.dll",
+    L"dbghelp64.dll",
+    L"winmm.dll",
+    L"version.dll",
+    L"dinput8.dll",
+    L"dsound.dll",
+    L"dxgi.dll",
+    L"xinput1_3.dll",
+};
 
 static std::string WideToUtf8(const std::wstring& w) {
     if (w.empty()) return "";
@@ -75,6 +112,15 @@ static std::wstring Utf8ToWide(const std::string& s) {
     return out;
 }
 
+static void StripUtf8Bom(std::string& s) {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+}
+
 static std::string Trim(const std::string& s) {
     size_t start = s.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return "";
@@ -97,19 +143,44 @@ static void EnsureDirectoriesW(const std::wstring& path) {
 static void WriteLog(const std::string& msg) {
     if (!g_enableLog || g_dllDirW.empty()) return;
     std::wstring logPath = g_dllDirW + L"\\uplay_ach_debug.log";
-    std::ofstream f(logPath.c_str(), std::ios::app);
-    if (!f.is_open()) return;
-    std::time_t now = std::time(nullptr);
-    char buf[64] = {0};
-    struct tm tmv{};
-#ifdef _MSC_VER
-    localtime_s(&tmv, &now);
-#else
-    struct tm* p = std::localtime(&now);
-    if (p) tmv = *p;
-#endif
-    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
-    f << "[" << buf << "][R2-" << kArchName << "] " << msg << "\n";
+    HANDLE hFile = CreateFileW(
+        logPath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char tsBuf[64] = {0};
+    std::snprintf(
+        tsBuf,
+        sizeof(tsBuf),
+        "[%04u-%02u-%02u %02u:%02u:%02u][R2-%s] ",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond),
+        kArchName
+    );
+    std::string line = std::string(tsBuf) + msg + "\r\n";
+    DWORD written = 0;
+    WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(hFile);
+}
+
+static void RecordDiagnosticNoteLocked(const std::string& note) {
+    if (g_initialized) {
+        WriteLog(note);
+    } else {
+        g_earlyNotes.push_back(note);
+    }
 }
 
 static bool ParseBool(const std::string& val) {
@@ -126,12 +197,7 @@ static void LoadConfig() {
     while (std::getline(f, line)) {
         if (firstLine) {
             firstLine = false;
-            if (line.size() >= 3 &&
-                static_cast<unsigned char>(line[0]) == 0xEF &&
-                static_cast<unsigned char>(line[1]) == 0xBB &&
-                static_cast<unsigned char>(line[2]) == 0xBF) {
-                line = line.substr(3);
-            }
+            StripUtf8Bom(line);
         }
         line = Trim(line);
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
@@ -256,29 +322,66 @@ static uintptr_t DetectExternalDetourTarget(const void* exportFn) {
     return 0;
 }
 
-static bool PatchExportToInternal(void* exportFn, const void* internalFn) {
+static std::string FormatHexPtr(uintptr_t addr) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << addr;
+    return oss.str();
+}
+
+// N4: Atomic 8-byte patch preserving trailing 3 bytes via InterlockedCompareExchange64 + verified VirtualProtect restore
+static bool PatchExportToInternal(void* exportFn, const void* internalFn, std::string* outWarn) {
     uintptr_t src = reinterpret_cast<uintptr_t>(exportFn);
     uintptr_t dst = reinterpret_cast<uintptr_t>(internalFn);
     intptr_t delta = static_cast<intptr_t>(dst) - static_cast<intptr_t>(src + 5);
     if (delta < INT32_MIN || delta > INT32_MAX) return false;
 
     DWORD oldProt = 0;
-    if (!VirtualProtect(exportFn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-    uint8_t patch[5];
-    patch[0] = 0xE9;
+    if (!VirtualProtect(exportFn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        if (outWarn) {
+            *outWarn = "VirtualProtect(RWX) failed on export patch (err=" + std::to_string(GetLastError()) + ")";
+        }
+        return false;
+    }
+
+    uint8_t patch5[5];
+    patch5[0] = 0xE9;
     int32_t rel32 = static_cast<int32_t>(delta);
-    std::memcpy(patch + 1, &rel32, sizeof(rel32));
-    std::memcpy(exportFn, patch, sizeof(patch));
-    FlushInstructionCache(GetCurrentProcess(), exportFn, sizeof(patch));
-    DWORD dummy = 0;
-    VirtualProtect(exportFn, 8, oldProt, &dummy);
-    return true;
+    std::memcpy(patch5 + 1, &rel32, sizeof(rel32));
+
+    auto* target64 = reinterpret_cast<volatile LONGLONG*>(exportFn);
+    bool patched = false;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        LONGLONG expected = InterlockedCompareExchange64(target64, 0, 0);
+        LONGLONG desired = expected;
+        std::memcpy(&desired, patch5, sizeof(patch5));
+        if (InterlockedCompareExchange64(target64, desired, expected) == expected) {
+            patched = true;
+            break;
+        }
+    }
+
+    if (patched) {
+        FlushInstructionCache(GetCurrentProcess(), exportFn, 8);
+    }
+
+    DWORD restoredProt = 0;
+    if (!VirtualProtect(exportFn, 8, oldProt, &restoredProt)) {
+        if (outWarn) {
+            *outWarn = "VirtualProtect(restore) failed after export patch (err=" + std::to_string(GetLastError()) + ")";
+        }
+    }
+    return patched;
 }
 
-static std::string FormatHexPtr(uintptr_t addr) {
-    std::ostringstream oss;
-    oss << "0x" << std::hex << addr;
-    return oss.str();
+static std::string DetectMappedCompanionModulesSummary() {
+    std::string found;
+    for (const wchar_t* mod : kKnownDetourAndHostModules) {
+        if (GetModuleHandleW(mod) != nullptr) {
+            if (!found.empty()) found += ",";
+            found += WideToUtf8(mod);
+        }
+    }
+    return found.empty() ? "none" : found;
 }
 
 static void InitProxyLocked() {
@@ -307,6 +410,10 @@ static void InitProxyLocked() {
         g_hOrig = LoadLibraryW(origPath.c_str());
     }
 
+    WriteLog("DLL loaded: Self=" + g_dllNameUtf8 +
+             " | Base=" + FormatHexPtr(g_selfBase) +
+             " | CompanionModules=" + DetectMappedCompanionModulesSummary());
+
     WriteLog("Universal R2 Proxy initialized. Self=" + g_dllNameUtf8 +
              " | Orig=" + std::string(kDefaultOrigDll) +
              " (" + (g_hOrig ? "LOADED" : "MISSING") + ")" +
@@ -316,10 +423,10 @@ static void InitProxyLocked() {
              " | MapEntries=" + std::to_string(g_achMap.size()) +
              " | IdOffset=" + std::to_string(g_idOffset));
 
-    for (const auto& note : g_reclaimedNotes) {
+    for (const auto& note : g_earlyNotes) {
         WriteLog(note);
     }
-    g_reclaimedNotes.clear();
+    g_earlyNotes.clear();
 }
 
 static std::wstring GetAppDataPathW() {
@@ -341,12 +448,14 @@ static std::wstring GetPublicDocsPathW() {
 
 static bool ReadGoldbergJson(const std::wstring& filePath, std::map<std::string, long long>& result) {
     result.clear();
-    std::ifstream f(filePath.c_str());
+    std::ifstream f(filePath.c_str(), std::ios::binary);
     if (!f.is_open()) return true;
 
     std::stringstream ss;
     ss << f.rdbuf();
-    std::string content = Trim(ss.str());
+    std::string raw = ss.str();
+    StripUtf8Bom(raw);
+    std::string content = Trim(raw);
     if (content.empty()) return true;
     if (content.front() != '{' || content.back() != '}') {
         return false;
@@ -389,17 +498,25 @@ static bool ReadGoldbergJson(const std::wstring& filePath, std::map<std::string,
     return true;
 }
 
-static void AtomicReplaceWithRetryW(const std::wstring& tmpPath, const std::wstring& filePath) {
-    SetFileAttributesW(filePath.c_str(), FILE_ATTRIBUTE_NORMAL);
+static bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPath) {
+    SetFileAttributesW(srcPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+    SetFileAttributesW(dstPath.c_str(), FILE_ATTRIBUTE_NORMAL);
     for (int attempt = 0; attempt < 5; ++attempt) {
-        if (MoveFileExW(tmpPath.c_str(), filePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            return;
+        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
         }
         DWORD err = GetLastError();
         if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
             break;
         }
         Sleep(static_cast<DWORD>(15 * (attempt + 1)));
+    }
+    return false;
+}
+
+static void AtomicReplaceWithRetryW(const std::wstring& tmpPath, const std::wstring& filePath) {
+    if (AtomicMoveWithRetryW(tmpPath, filePath)) {
+        return;
     }
     if (CopyFileW(tmpPath.c_str(), filePath.c_str(), FALSE)) {
         DeleteFileW(tmpPath.c_str());
@@ -414,10 +531,20 @@ static void SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& a
 
     std::map<std::string, long long> earned;
     if (!ReadGoldbergJson(filePath, earned)) {
-        std::wstring backupPath = filePath + L".corrupt-" + std::to_wstring(static_cast<long long>(std::time(nullptr)));
-        CopyFileW(filePath.c_str(), backupPath.c_str(), FALSE);
-        WriteLog("ERROR: Corrupt achievements.json detected; backed up to " + WideToUtf8(backupPath) + " and aborted overwrite.");
-        return;
+        long long ts = static_cast<long long>(std::time(nullptr));
+        std::wstring quarantinePath = filePath + L".corrupt-" + std::to_wstring(ts);
+        if (GetFileAttributesW(quarantinePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            quarantinePath += L"-" + std::to_wstring(GetTickCount64());
+        }
+        if (!AtomicMoveWithRetryW(filePath, quarantinePath)) {
+            WriteLog("ERROR: Corrupt achievements.json could not be moved to quarantine (" +
+                     WideToUtf8(quarantinePath) + ", err=" + std::to_string(GetLastError()) +
+                     "); aborted overwrite.");
+            return;
+        }
+        WriteLog("WARNING: Quarantined corrupt achievements.json to " +
+                 WideToUtf8(quarantinePath) + "; continuing with fresh map.");
+        earned.clear();
     }
     if (earned.find(achApiName) != earned.end()) {
         return;
@@ -425,7 +552,7 @@ static void SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& a
     earned[achApiName] = static_cast<long long>(std::time(nullptr));
 
     {
-        std::ofstream out(tmpPath.c_str(), std::ios::trunc);
+        std::ofstream out(tmpPath.c_str(), std::ios::trunc | std::ios::binary);
         if (!out.is_open()) return;
         out << "{\n";
         size_t idx = 0;
@@ -512,40 +639,72 @@ static void RecordAchievementLocked(unsigned int achId, const char* sourceFn) {
     WriteAchievementTargetsLocked(apiName);
 }
 
+static HMODULE GetInitializedOrigModule() {
+    std::lock_guard<std::mutex> lock(g_mtx);
+    InitProxyLocked();
+    return g_hOrig;
+}
+
+template <typename FnPtr>
+static FnPtr LookupProc(HMODULE hMod, const char* symName) {
+    return hMod ? reinterpret_cast<FnPtr>(reinterpret_cast<void*>(GetProcAddress(hMod, symName))) : nullptr;
+}
+
+static int CallOrig_UpcInit(HMODULE hOrig, unsigned int inVersion, int inProductId) {
+    auto fn = LookupProc<FnUpcInit>(hOrig, "UPC_Init");
+    return fn ? fn(inVersion, inProductId) : 0;
+}
+
+static int CallOrig_UpcUninit(HMODULE hOrig) {
+    auto fn = LookupProc<FnUpcUninit>(hOrig, "UPC_Uninit");
+    return fn ? fn() : 0;
+}
+
+static int CallOrig_UpcAchUnlock(
+    HMODULE hOrig,
+    void* inContext,
+    unsigned int inId,
+    void* inOptCallback,
+    void* inOptCallbackData
+) {
+    auto fn = LookupProc<FnUpcAchievementUnlock>(hOrig, "UPC_AchievementUnlock");
+    return fn ? fn(inContext, inId, inOptCallback, inOptCallbackData) : 0;
+}
+
 static __attribute__((noinline)) int __cdecl Internal_UPC_Init(unsigned int inVersion, int inProductId) {
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcInit(GetInitializedOrigModule(), inVersion, inProductId);
+    }
+    ScopedReentryGuard reentryGuard;
     FnUpcInit ext = nullptr;
     HMODULE hOrig = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
         WriteLog("UPC_Init called -> Version=" + std::to_string(inVersion) + " | ProductId=" + std::to_string(inProductId));
-        ext = g_extUpcInit;
+        ext = g_extUpcInit.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
     if (ext) return ext(inVersion, inProductId);
-    if (hOrig) {
-        auto fn = reinterpret_cast<FnUpcInit>(GetProcAddress(hOrig, "UPC_Init"));
-        if (fn) return fn(inVersion, inProductId);
-    }
-    return 0;
+    return CallOrig_UpcInit(hOrig, inVersion, inProductId);
 }
 
 static __attribute__((noinline)) int __cdecl Internal_UPC_Uninit() {
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcUninit(GetInitializedOrigModule());
+    }
+    ScopedReentryGuard reentryGuard;
     FnUpcUninit ext = nullptr;
     HMODULE hOrig = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
         WriteLog("UPC_Uninit called.");
-        ext = g_extUpcUninit;
+        ext = g_extUpcUninit.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
     if (ext) return ext();
-    if (hOrig) {
-        auto fn = reinterpret_cast<FnUpcUninit>(GetProcAddress(hOrig, "UPC_Uninit"));
-        if (fn) return fn();
-    }
-    return 0;
+    return CallOrig_UpcUninit(hOrig);
 }
 
 static __attribute__((noinline)) int __cdecl Internal_UPC_AchievementUnlock(
@@ -554,21 +713,21 @@ static __attribute__((noinline)) int __cdecl Internal_UPC_AchievementUnlock(
     void* inOptCallback,
     void* inOptCallbackData
 ) {
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcAchUnlock(GetInitializedOrigModule(), inContext, inId, inOptCallback, inOptCallbackData);
+    }
+    ScopedReentryGuard reentryGuard;
     FnUpcAchievementUnlock ext = nullptr;
     HMODULE hOrig = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
         RecordAchievementLocked(inId, "UPC_AchievementUnlock");
-        ext = g_extUpcAchUnlock;
+        ext = g_extUpcAchUnlock.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
     if (ext) return ext(inContext, inId, inOptCallback, inOptCallbackData);
-    if (hOrig) {
-        auto fn = reinterpret_cast<FnUpcAchievementUnlock>(GetProcAddress(hOrig, "UPC_AchievementUnlock"));
-        if (fn) return fn(inContext, inId, inOptCallback, inOptCallbackData);
-    }
-    return 0;
+    return CallOrig_UpcAchUnlock(hOrig, inContext, inId, inOptCallback, inOptCallbackData);
 }
 
 extern "C" {
@@ -577,84 +736,117 @@ __declspec(dllexport) int __cdecl UPLAY_PROXY_IsUniversalBridge() {
     return 1;
 }
 
-__declspec(dllexport) __attribute__((noinline)) int __cdecl UPC_Init(unsigned int inVersion, int inProductId) {
-    int anchor = g_landingPadAnchor;
-    if (anchor != 0) {
-        g_landingPadAnchor = anchor + 1;
-        return 0;
+__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPC_Init(unsigned int inVersion, int inProductId) {
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcInit(GetInitializedOrigModule(), inVersion, inProductId);
     }
     int res = Internal_UPC_Init(inVersion, inProductId);
-    g_landingPadAnchor = anchor;
+    __asm__ __volatile__("" : "+r"(res) : : "memory");
     return res;
 }
 
-__declspec(dllexport) __attribute__((noinline)) int __cdecl UPC_Uninit() {
-    int anchor = g_landingPadAnchor;
-    if (anchor != 0) {
-        g_landingPadAnchor = anchor + 1;
-        return 0;
+__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPC_Uninit() {
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcUninit(GetInitializedOrigModule());
     }
     int res = Internal_UPC_Uninit();
-    g_landingPadAnchor = anchor;
+    __asm__ __volatile__("" : "+r"(res) : : "memory");
     return res;
 }
 
-__declspec(dllexport) __attribute__((noinline)) int __cdecl UPC_AchievementUnlock(
+__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPC_AchievementUnlock(
     void* inContext,
     unsigned int inId,
     void* inOptCallback,
     void* inOptCallbackData
 ) {
-    int anchor = g_landingPadAnchor;
-    if (anchor != 0) {
-        g_landingPadAnchor = anchor + 1;
-        return 0;
+    if (g_tlsReentryDepth > 0) {
+        return CallOrig_UpcAchUnlock(GetInitializedOrigModule(), inContext, inId, inOptCallback, inOptCallbackData);
     }
     int res = Internal_UPC_AchievementUnlock(inContext, inId, inOptCallback, inOptCallbackData);
-    g_landingPadAnchor = anchor;
+    __asm__ __volatile__("" : "+r"(res) : : "memory");
     return res;
 }
 
 } // extern "C"
 
 template <typename FnPtr>
-static int TryReclaimSingleExport(const char* name, void* exportFn, const void* internalFn, FnPtr& outExt) {
+static int TryReclaimSingleExportLocked(
+    const char* passTag,
+    const char* name,
+    void* exportFn,
+    const void* internalFn,
+    std::atomic<FnPtr>& outExt
+) {
     uintptr_t target = DetectExternalDetourTarget(exportFn);
     if (!target) return 0;
-    outExt = reinterpret_cast<FnPtr>(target);
-    if (PatchExportToInternal(exportFn, internalFn)) {
-        std::string note = std::string("Reclaimed external in-memory detour on ") + name + " -> " + FormatHexPtr(target);
-        if (g_initialized) {
-            WriteLog(note);
-        } else {
-            g_reclaimedNotes.push_back(note);
-        }
+    outExt.store(reinterpret_cast<FnPtr>(target), std::memory_order_release);
+    std::string warn;
+    bool ok = PatchExportToInternal(exportFn, internalFn, &warn);
+    if (!warn.empty()) {
+        RecordDiagnosticNoteLocked("WARNING [" + std::string(passTag) + "] " + name + ": " + warn);
+    }
+    if (ok) {
+        RecordDiagnosticNoteLocked(
+            "Reclaimed external in-memory detour [" + std::string(passTag) + "] on " +
+            name + " -> " + FormatHexPtr(target)
+        );
         return 1;
     }
     return 0;
 }
 
-static int ReclaimDetouredExportsLocked() {
+static int ReclaimDetouredExportsLocked(const char* passTag) {
     int count = 0;
-    count += TryReclaimSingleExport(
+    count += TryReclaimSingleExportLocked(
+        passTag,
         "UPC_AchievementUnlock",
         reinterpret_cast<void*>(&UPC_AchievementUnlock),
         reinterpret_cast<const void*>(&Internal_UPC_AchievementUnlock),
         g_extUpcAchUnlock
     );
-    count += TryReclaimSingleExport(
+    count += TryReclaimSingleExportLocked(
+        passTag,
         "UPC_Init",
         reinterpret_cast<void*>(&UPC_Init),
         reinterpret_cast<const void*>(&Internal_UPC_Init),
         g_extUpcInit
     );
-    count += TryReclaimSingleExport(
+    count += TryReclaimSingleExportLocked(
+        passTag,
         "UPC_Uninit",
         reinterpret_cast<void*>(&UPC_Uninit),
         reinterpret_cast<const void*>(&Internal_UPC_Uninit),
         g_extUpcUninit
     );
+    g_totalReclaimedCount += count;
+    RecordDiagnosticNoteLocked(
+        "Reclaim pass [" + std::string(passTag) + "] completed: reclaimed=" +
+        std::to_string(count) + " (total=" + std::to_string(g_totalReclaimedCount) + ")"
+    );
     return count;
+}
+
+// N2 + N3 + Item 4: Post-loader early initialization + deferred 150ms reclaim pass (matching R1)
+static DWORD WINAPI PostLoaderReclaimThread(LPVOID lpParam) {
+    HMODULE hPinned = reinterpret_cast<HMODULE>(lpParam);
+    int totalSoFar = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        InitProxyLocked();
+        ReclaimDetouredExportsLocked("1/PostLoader");
+        totalSoFar = g_totalReclaimedCount;
+    }
+    if (totalSoFar == 0 && g_stopReclaimEvent != nullptr) {
+        if (WaitForSingleObject(g_stopReclaimEvent, 150) == WAIT_TIMEOUT) {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            ReclaimDetouredExportsLocked("2/Deferred150ms");
+        }
+    }
+    if (hPinned) {
+        FreeLibraryAndExitThread(hPinned, 0);
+    }
+    return 0;
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
@@ -662,11 +854,36 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_hSelf = hModule;
         InitSelfBounds(hModule);
         DisableThreadLibraryCalls(hModule);
-        ReclaimDetouredExportsLocked();
-    } else if (ul_reason_for_call == DLL_PROCESS_DETACH && lpReserved == nullptr) {
-        if (g_hOrig) {
-            FreeLibrary(g_hOrig);
-            g_hOrig = nullptr;
+        ReclaimDetouredExportsLocked("0/DllMain");
+
+        if (!g_stopReclaimEvent) {
+            g_stopReclaimEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        }
+        HMODULE hPin = nullptr;
+        if (GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&PostLoaderReclaimThread),
+                &hPin)) {
+            HANDLE hThread = CreateThread(nullptr, 0, &PostLoaderReclaimThread, hPin, 0, nullptr);
+            if (hThread) {
+                CloseHandle(hThread);
+            } else {
+                FreeLibrary(hPin);
+            }
+        }
+    } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        if (g_stopReclaimEvent) {
+            SetEvent(g_stopReclaimEvent);
+        }
+        if (lpReserved == nullptr) {
+            if (g_stopReclaimEvent) {
+                CloseHandle(g_stopReclaimEvent);
+                g_stopReclaimEvent = nullptr;
+            }
+            if (g_hOrig) {
+                FreeLibrary(g_hOrig);
+                g_hOrig = nullptr;
+            }
         }
     }
     return TRUE;

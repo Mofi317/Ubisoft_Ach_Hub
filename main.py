@@ -1665,6 +1665,8 @@ class UbisoftAchHubGUI:
             cta_hover = THEME["emerald_hover"]
         elif profile == PROFILE_UPC_R2:
             status_line = "Auto Plan: Will install Light R2 Proxy (writes directly to GSE Saves)"
+        elif insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES:
+            status_line = "Auto Plan: Will install LumaPlay (required for strict signed-DLL check)"
         elif profile == PROFILE_R1_2011_ORBIT:
             status_line = "Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)"
         elif insp.side_loaded_detours:
@@ -1672,8 +1674,6 @@ class UbisoftAchHubGUI:
                 f"Auto Plan: Will install Light R1 Proxy "
                 f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
             )
-        elif insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES:
-            status_line = "Auto Plan: Will install LumaPlay (required for strict signed-DLL check)"
         else:
             status_line = "Auto Plan: Click 'Setup & Play Now (Auto)' to configure & launch"
 
@@ -2369,7 +2369,8 @@ class UbisoftAchHubGUI:
         insp = inspect_game_folder(game_dir, main_exe=self._resolve_main_exe_for_game(game_dir))
         if not insp.main_exe or not insp.exe_report or not insp.exe_report.is_valid_pe:
             return False, None, "No valid game executable found."
-        if insp.side_loaded_detours:
+        strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
+        if insp.side_loaded_detours and not strict_sig:
             return (
                 False,
                 None,
@@ -2444,10 +2445,11 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("1-Click LumaPlay Setup", "Please select a valid game folder first.")
             return None
 
-        # Guard: Orbit+R1 hybrid games and side-loaded detour games (e.g. binkw64.dll -> codex.dll) require Light Proxy.
+        # Guard: Orbit+R1 hybrid games and side-loaded detour games (except strict signed-DLL EXEs like watch_dogs.exe) require Light Proxy.
         gdir = Path(raw_dir)
         pre_insp = inspect_game_folder(gdir, main_exe=self._resolve_main_exe_for_game(gdir))
-        if pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours:
+        strict_sig = bool(pre_insp.main_exe and pre_insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES)
+        if not strict_sig and (pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours):
             reason_note = (
                 f"side-loaded Uplay detour ({', '.join(pre_insp.side_loaded_detours)})"
                 if pre_insp.side_loaded_detours
@@ -2525,7 +2527,10 @@ class UbisoftAchHubGUI:
                 any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
                 and (exe_dir / "uplay_ach_map.ini").is_file()
             )
-            if pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours or proxy_installed:
+            strict_sig = pre_insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
+            if not strict_sig and (
+                pre_insp.profile == PROFILE_R1_2011_ORBIT or pre_insp.side_loaded_detours or proxy_installed
+            ):
                 if not proxy_installed:
                     reason_note = (
                         f"side-loaded Uplay detour ({', '.join(pre_insp.side_loaded_detours)})"
