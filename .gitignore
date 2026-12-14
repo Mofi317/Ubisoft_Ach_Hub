@@ -25,6 +25,7 @@ custom_games.json
 runtime/**/*.dll
 runtime/**/*.exe
 runtime/**/*.wav
+runtime/codex_fallback/
 
 # Research scratch notes (optional local downloads)
 research/

@@ -17,7 +17,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.atomic_io import atomic_write_text as _core_atomic_write_text
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
@@ -28,6 +28,7 @@ from core.pe_detector import (
     GameFolderInspection,
     inspect_game_folder,
     is_ali213_emulator_dll,
+    is_ali213_emulator_pe,
     parse_pe,
 )
 from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
@@ -36,6 +37,7 @@ LogCallback = Callable[[str], None]
 
 PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
 DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
+DEFAULT_CODEX_FALLBACK_DIR = resolve_runtime_root() / "runtime" / "codex_fallback"
 DEFAULT_PROXY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "r1_proxy"
 
 
@@ -264,11 +266,50 @@ def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
     return any(_path_key(entry.original_path) == target_key for entry in deployer.list_backups())
 
 
+def find_compatible_codex_fallback(
+    arch: Optional[str],
+    required_exports: Sequence[str] = (),
+    fallback_root: Optional[Path | str] = None,
+) -> Optional[Tuple[Path, Optional[Path]]]:
+    """Locate a local Full_AIO CODEX R1 fallback DLL (+ optional codex.ini) matching arch & exports."""
+    if arch not in ("x86", "x64"):
+        return None
+    root = Path(fallback_root) if fallback_root is not None else DEFAULT_CODEX_FALLBACK_DIR
+    arch_dir = root / arch
+    if not arch_dir.is_dir():
+        return None
+
+    candidates = (
+        ("uplay_r1_loader64.dll", "codex64.dll", "uplay_r164.dll")
+        if arch == "x64"
+        else ("uplay_r1_loader.dll", "codex.dll", "uplay_r1.dll")
+    )
+    req_set = {fn for fn in required_exports if fn}
+    ini_cand = arch_dir / "codex.ini"
+    ini_path = ini_cand if ini_cand.is_file() else None
+
+    for name in candidates:
+        cand = arch_dir / name
+        if not cand.is_file():
+            continue
+        pe = parse_pe(cand)
+        if not pe.is_pe or not pe.is_dll or pe.arch != arch:
+            continue
+        if is_ali213_emulator_pe(pe)[0]:
+            continue
+        if req_set and not req_set.issubset(set(pe.export_names)):
+            continue
+        return cand, ini_path
+    return None
+
+
 def deploy_r1_proxy(
     game: Dict[str, Any],
     game_dir: Path | str,
     *,
     proxy_runtime_dir: Optional[Path | str] = None,
+    codex_fallback_dir: Optional[Path | str] = None,
+    allow_codex_fallback: bool = True,
     backup_root: Optional[Path | str] = None,
     main_exe: Optional[Path | str] = None,
     write_gse: bool = True,
@@ -381,20 +422,28 @@ def deploy_r1_proxy(
 
     # Guard: ALI213 loaders refuse module renaming (uplay_r1_orig32/64.dll) and exit with a blank Error dialog.
     already_proxy = is_universal_proxy_dll(target_loader)
+    codex_fallback_pair: Optional[Tuple[Path, Optional[Path]]] = None
     if target_loader.is_file() and not already_proxy:
         is_ali, ali_hits = is_ali213_emulator_dll(target_loader)
         if is_ali:
-            details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
-            msg = (
-                f"ALI213 loader detected ('{target_loader.name}': {details}). "
-                f"ALI213 refuses renaming to '{orig_name}' and terminates with a blank Error dialog "
-                "before the Light Proxy can load. Use LumaPlay mode (if your game's imports are "
-                "compatible) or replace the loader with a proxy-compatible one (e.g., CODEX) in Full_AIO."
-            )
-            report.errors.append(msg)
-            if on_log:
-                on_log(f"[Proxy Guard] {msg}")
-            return report
+            if allow_codex_fallback and not is_r2:
+                codex_fallback_pair = find_compatible_codex_fallback(
+                    arch,
+                    inspection.exe_report.imported_uplay_functions or (),
+                    fallback_root=codex_fallback_dir,
+                )
+            if codex_fallback_pair is None:
+                details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+                msg = (
+                    f"ALI213 loader detected ('{target_loader.name}': {details}). "
+                    f"ALI213 refuses renaming to '{orig_name}' and terminates with a blank Error dialog "
+                    "before the Light Proxy can load. Use LumaPlay mode (if your game's imports are "
+                    "compatible) or replace the loader with a proxy-compatible one (e.g., CODEX) in Full_AIO."
+                )
+                report.errors.append(msg)
+                if on_log:
+                    on_log(f"[Proxy Guard] {msg}")
+                return report
     elif already_proxy and orig_loader.is_file():
         is_ali, ali_hits = is_ali213_emulator_dll(orig_loader)
         if is_ali:
@@ -453,7 +502,31 @@ def deploy_r1_proxy(
         return res
 
     # Preserve existing non-proxy loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
-    if target_loader.is_file() and not already_proxy:
+    used_codex_fallback = False
+    if codex_fallback_pair is not None:
+        codex_dll, codex_ini = codex_fallback_pair
+        if not dry_run:
+            ali_bkp = deployer.backup_file(
+                target_loader,
+                operation="pre_codex_fallback",
+                note=f"Backup original ALI213 {target_loader.name} before CODEX fallback",
+            )
+            if ali_bkp is not None:
+                report.backups.append(ali_bkp)
+        if _deploy(codex_dll, orig_loader, create_backup=True) is None:
+            return report
+        if codex_ini is not None and not (exe_dir / "codex.ini").exists():
+            if _deploy(codex_ini, exe_dir / "codex.ini", create_backup=False) is None:
+                return report
+        used_codex_fallback = True
+        fb_msg = (
+            f"ALI213 detected on '{target_loader.name}'; backed up original ALI213 and deployed "
+            f"compatible CODEX fallback '{codex_dll.name}' -> '{orig_loader.name}' behind Light Proxy."
+        )
+        report.warnings.append(fb_msg)
+        if on_log:
+            on_log(f"[Proxy Fallback] {fb_msg}")
+    elif target_loader.is_file() and not already_proxy:
         if not orig_loader.is_file():
             if _deploy(target_loader, orig_loader) is None:
                 return report
@@ -502,7 +575,7 @@ def deploy_r1_proxy(
                     report.created_files.append(orig_loader)
     else:
         # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
-        if _deploy(proxy_src, target_loader, create_backup=True) is None:
+        if _deploy(proxy_src, target_loader, create_backup=not used_codex_fallback) is None:
             return report
 
     # Write uplay_ach_map.ini atomically (with backup only if overwriting a pre-proxy user file)

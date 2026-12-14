@@ -13,7 +13,12 @@ from core.pe_detector import (
     inspect_loader_dll,
     is_ali213_emulator_dll,
 )
-from core.proxy_deployer import PROXY_MARKER_EXPORT, deploy_r1_proxy
+from core.proxy_deployer import (
+    PROXY_MARKER_EXPORT,
+    deploy_r1_proxy,
+    find_compatible_codex_fallback,
+    rollback_r1_proxy,
+)
 from main import detect_ali213_in_game_dir, monitor_proxy_launch_process
 from tests.test_pe_detector import _build_synthetic_pe
 
@@ -263,3 +268,86 @@ def test_monitor_proxy_launch_silent_when_log_exists_or_running(tmp_path: Path) 
     )
     assert code2 is None
     assert logs2 == []
+
+
+def test_codex_fallback_deploys_behind_proxy_and_rollback_restores_ali213(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ACRogue_CodexFB"
+    game_dir.mkdir()
+    (game_dir / "ACC.exe").write_bytes(_make_game_exe("x64"))
+    ali_bytes = _make_ali213_dll_by_section("x64")
+    target_loader = game_dir / "uplay_r1_loader64.dll"
+    target_loader.write_bytes(ali_bytes)
+
+    proxy_dir = tmp_path / "proxy_runtime"
+    proxy_dir.mkdir()
+    proxy_bytes = _make_proxy_dll("x64")
+    (proxy_dir / "uplay_r1_proxy64.dll").write_bytes(proxy_bytes)
+
+    fb_dir = tmp_path / "codex_fallback"
+    (fb_dir / "x64").mkdir(parents=True)
+    codex_bytes = _make_clean_loader_dll("x64")
+    (fb_dir / "x64" / "uplay_r1_loader64.dll").write_bytes(codex_bytes)
+    (fb_dir / "x64" / "codex.ini").write_text("[global]\nprefix=AssassinsCreedRogue\n", encoding="utf-8")
+
+    # Verify helper finds compatible CODEX fallback
+    found = find_compatible_codex_fallback(
+        "x64",
+        ["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+        fallback_root=fb_dir,
+    )
+    assert found is not None
+    assert found[0].name == "uplay_r1_loader64.dll"
+    assert found[1] is not None and found[1].name == "codex.ini"
+
+    game = {"name": "Assassin's Creed Rogue", "slug": "ac_rogue", "steam_appid": "311560", "achievements": {"1": {}}}
+    logs: List[str] = []
+    report = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        codex_fallback_dir=fb_dir,
+        backup_root=tmp_path / "backups",
+        on_log=logs.append,
+    )
+
+    assert report.ok is True
+    assert target_loader.read_bytes() == proxy_bytes
+    assert (game_dir / "uplay_r1_orig64.dll").read_bytes() == codex_bytes
+    assert (game_dir / "codex.ini").is_file()
+    assert any("CODEX fallback" in w for w in report.warnings)
+
+    # Rollback must restore the original ALI213 DLL and remove proxy-created files
+    rb_errors = rollback_r1_proxy(report, on_log=logs.append)
+    assert rb_errors == []
+    assert target_loader.read_bytes() == ali_bytes
+    assert not (game_dir / "uplay_r1_orig64.dll").exists()
+    assert not (game_dir / "codex.ini").exists()
+    assert not (game_dir / "uplay_ach_map.ini").exists()
+
+
+def test_codex_fallback_absent_keeps_ali213_blocked_in_public_mode(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ACRogue_Public"
+    game_dir.mkdir()
+    (game_dir / "ACC.exe").write_bytes(_make_game_exe("x64"))
+    ali_bytes = _make_ali213_dll_by_section("x64")
+    (game_dir / "uplay_r1_loader64.dll").write_bytes(ali_bytes)
+
+    proxy_dir = tmp_path / "proxy_runtime"
+    proxy_dir.mkdir()
+    (proxy_dir / "uplay_r1_proxy64.dll").write_bytes(_make_proxy_dll("x64"))
+
+    empty_fb = tmp_path / "empty_codex_fallback"
+    empty_fb.mkdir()
+
+    game = {"name": "Assassin's Creed Rogue", "slug": "ac_rogue", "steam_appid": "311560", "achievements": {"1": {}}}
+    report = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        codex_fallback_dir=empty_fb,
+        backup_root=tmp_path / "backups",
+    )
+
+    assert report.ok is False
+    assert any("ALI213" in err for err in report.errors)
+    assert (game_dir / "uplay_r1_loader64.dll").read_bytes() == ali_bytes

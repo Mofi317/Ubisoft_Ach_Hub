@@ -131,6 +131,7 @@ from core.pe_detector import (  # noqa: E402
 from core.proxy_deployer import (  # noqa: E402
     ProxyDeploymentReport,
     deploy_r1_proxy,
+    find_compatible_codex_fallback,
     is_universal_proxy_dll,
     parse_proxy_log,
     rollback_r1_proxy,
@@ -1909,6 +1910,30 @@ class UbisoftAchHubGUI:
 
         if ali213_hit is not None:
             ali_name, ali_hits = ali213_hit
+            codex_fb = find_compatible_codex_fallback(
+                insp.arch,
+                insp.exe_report.imported_uplay_functions or (),
+            )
+            if codex_fb is not None:
+                self._log_threadsafe(
+                    f"[Quick Play] Detected ALI213 loader '{ali_name}'; using local CODEX fallback "
+                    f"'{codex_fb[0].name}' behind Light Proxy..."
+                )
+                rep = self._one_click_setup_r1_proxy(silent_success=True)
+                if rep is None or rep.dry_run:
+                    self._refresh_quick_play_status()
+                    return
+                try:
+                    proc = self._launch_executable(insp.main_exe, exe_dir)
+                    self._log_threadsafe(
+                        f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy (CODEX fallback) -> GSE Saves"
+                    )
+                    self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                except OSError as exc:
+                    messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
+                self._refresh_quick_play_status()
+                return
+
             lumaplay_compatible = (
                 not has_upc_r1
                 and not has_sideload_detour
