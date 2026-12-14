@@ -45,6 +45,7 @@ static bool g_writeGSE = true;
 static bool g_writeGoldberg = false;
 static bool g_writeCodex = false;
 static bool g_enableLog = true;
+static bool g_earlyLogReady = false;
 static bool g_initialized = false;
 static std::map<long long, std::string> g_achMap;
 static std::map<std::string, std::string> g_actionMap;
@@ -182,7 +183,7 @@ static void WriteLog(const std::string& msg) {
 }
 
 static void RecordDiagnosticNoteLocked(const std::string& note) {
-    if (g_initialized) {
+    if (g_earlyLogReady || g_initialized) {
         WriteLog(note);
     } else {
         g_earlyNotes.push_back(note);
@@ -408,9 +409,10 @@ static std::string DetectMappedCompanionModulesSummary() {
     return found.empty() ? "none" : found;
 }
 
-static void InitProxyLocked() {
-    if (g_initialized) return;
-    g_initialized = true;
+// Lightweight early Win32 logger initialization (never calls LoadLibraryW or touches orig DLL!)
+static void InitEarlyLoggerLocked() {
+    if (g_earlyLogReady) return;
+    g_earlyLogReady = true;
 
     std::vector<wchar_t> pathBuf(4096, L'\0');
     DWORD n = GetModuleFileNameW(g_hSelf, &pathBuf[0], static_cast<DWORD>(pathBuf.size() - 1));
@@ -425,6 +427,28 @@ static void InitProxyLocked() {
 
     LoadConfig();
 
+    WriteLog("DLL loaded: Self=" + g_dllNameUtf8 +
+             " | Base=" + FormatHexPtr(g_selfBase) +
+             " | Orig=" + std::string(kDefaultOrigDll) + " (LAZY)" +
+             " | SteamAppId=" + (g_steamAppId.empty() ? "(not set)" : g_steamAppId) +
+             " | WriteGSE=" + (g_writeGSE ? "1" : "0") +
+             " | WriteGoldberg=" + (g_writeGoldberg ? "1" : "0") +
+             " | MapEntries=" + std::to_string(g_achMap.size()) +
+             " | IdOffset=" + std::to_string(g_idOffset) +
+             " | CompanionModules=" + DetectMappedCompanionModulesSummary());
+
+    for (const auto& note : g_earlyNotes) {
+        WriteLog(note);
+    }
+    g_earlyNotes.clear();
+}
+
+// Lazy original-loader initialization (called ONLY on the game's thread upon UPLAY_* API invocation)
+static void InitProxyLocked() {
+    if (g_initialized) return;
+    InitEarlyLoggerLocked();
+    g_initialized = true;
+
     std::wstring origPath = g_dllDirW + L"\\" + kDefaultOrigDllW;
     g_hOrig = GetModuleHandleW(origPath.c_str());
     if (!g_hOrig) {
@@ -434,10 +458,6 @@ static void InitProxyLocked() {
         g_hOrig = LoadLibraryW(origPath.c_str());
     }
 
-    WriteLog("DLL loaded: Self=" + g_dllNameUtf8 +
-             " | Base=" + FormatHexPtr(g_selfBase) +
-             " | CompanionModules=" + DetectMappedCompanionModulesSummary());
-
     WriteLog("Universal Proxy initialized. Self=" + g_dllNameUtf8 +
              " | Orig=" + std::string(kDefaultOrigDll) +
              " (" + (g_hOrig ? "LOADED" : "MISSING") + ")" +
@@ -446,11 +466,6 @@ static void InitProxyLocked() {
              " | WriteGoldberg=" + (g_writeGoldberg ? "1" : "0") +
              " | MapEntries=" + std::to_string(g_achMap.size()) +
              " | IdOffset=" + std::to_string(g_idOffset));
-
-    for (const auto& note : g_earlyNotes) {
-        WriteLog(note);
-    }
-    g_earlyNotes.clear();
 }
 
 static std::wstring GetAppDataPathW() {
@@ -539,18 +554,27 @@ static bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring
     return false;
 }
 
-static void AtomicReplaceWithRetryW(const std::wstring& tmpPath, const std::wstring& filePath) {
+enum class SaveJsonStatus {
+    Wrote,
+    AlreadyEarned,
+    Failed,
+};
+
+static bool AtomicReplaceWithRetryW(const std::wstring& tmpPath, const std::wstring& filePath) {
     if (AtomicMoveWithRetryW(tmpPath, filePath)) {
-        return;
+        return true;
     }
     if (CopyFileW(tmpPath.c_str(), filePath.c_str(), FALSE)) {
         DeleteFileW(tmpPath.c_str());
+        return true;
     }
+    DeleteFileW(tmpPath.c_str());
+    return false;
 }
 
-// Item 2: Quarantine corrupt achievements.json via MoveFileExW to .corrupt-<ts> and continue with empty map
-static void SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& achApiName) {
-    if (dir.empty()) return;
+// Item 2: Quarantine corrupt achievements.json via MoveFileExW to .corrupt-<ts>, continue with empty map, and return explicit status
+static SaveJsonStatus SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& achApiName) {
+    if (dir.empty()) return SaveJsonStatus::Failed;
     EnsureDirectoriesW(dir);
     std::wstring filePath = dir + L"\\achievements.json";
     std::wstring tmpPath = dir + L"\\achievements.json.tmp";
@@ -566,20 +590,20 @@ static void SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& a
             WriteLog("ERROR: Corrupt achievements.json could not be moved to quarantine (" +
                      WideToUtf8(quarantinePath) + ", err=" + std::to_string(GetLastError()) +
                      "); aborted overwrite.");
-            return;
+            return SaveJsonStatus::Failed;
         }
         WriteLog("WARNING: Quarantined corrupt achievements.json to " +
                  WideToUtf8(quarantinePath) + "; continuing with fresh map.");
         earned.clear();
     }
     if (earned.find(achApiName) != earned.end()) {
-        return; // Already unlocked
+        return SaveJsonStatus::AlreadyEarned;
     }
     earned[achApiName] = static_cast<long long>(std::time(nullptr));
 
     {
         std::ofstream out(tmpPath.c_str(), std::ios::trunc | std::ios::binary);
-        if (!out.is_open()) return;
+        if (!out.is_open()) return SaveJsonStatus::Failed;
         out << "{\n";
         size_t idx = 0;
         for (const auto& kv : earned) {
@@ -590,9 +614,20 @@ static void SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& a
         }
         out << "}\n";
         out.flush();
+        if (!out.good()) {
+            out.close();
+            DeleteFileW(tmpPath.c_str());
+            return SaveJsonStatus::Failed;
+        }
     }
 
-    AtomicReplaceWithRetryW(tmpPath, filePath);
+    if (!AtomicReplaceWithRetryW(tmpPath, filePath)) {
+        return SaveJsonStatus::Failed;
+    }
+    if (GetFileAttributesW(filePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return SaveJsonStatus::Failed;
+    }
+    return SaveJsonStatus::Wrote;
 }
 
 static void SaveCodexIni(const std::string& achApiName) {
@@ -621,6 +656,17 @@ static void SaveCodexIni(const std::string& achApiName) {
     out << "UnlockTime=" << ts << "\n\n";
 }
 
+static void LogSaveJsonOutcome(const char* targetLabel, const std::wstring& dir, const std::string& apiName, SaveJsonStatus st) {
+    std::string targetFile = WideToUtf8(dir) + "\\achievements.json (" + apiName + ")";
+    if (st == SaveJsonStatus::Wrote) {
+        WriteLog(std::string("Wrote ") + targetLabel + " -> " + targetFile);
+    } else if (st == SaveJsonStatus::AlreadyEarned) {
+        WriteLog(std::string(targetLabel) + " already unlocked -> " + targetFile);
+    } else {
+        WriteLog(std::string("ERROR: Failed to write ") + targetLabel + " -> " + targetFile);
+    }
+}
+
 static void WriteAchievementTargetsLocked(const std::string& apiName) {
     if (g_steamAppId.empty()) {
         WriteLog("WARNING: SteamAppId is empty in uplay_ach_map.ini! Cannot write achievement: " + apiName);
@@ -631,16 +677,17 @@ static void WriteAchievementTargetsLocked(const std::string& apiName) {
     std::wstring appDataW = GetAppDataPathW();
     if (g_writeGSE && !appDataW.empty()) {
         std::wstring gseDir = appDataW + L"\\GSE Saves\\" + appIdW;
-        SaveGoldbergJsonToDirW(gseDir, apiName);
-        WriteLog("Wrote GSE Saves -> " + WideToUtf8(gseDir) + "\\achievements.json (" + apiName + ")");
+        SaveJsonStatus st = SaveGoldbergJsonToDirW(gseDir, apiName);
+        LogSaveJsonOutcome("GSE Saves", gseDir, apiName, st);
     }
     if (g_writeGoldberg && !appDataW.empty()) {
         std::wstring gbDir = appDataW + L"\\Goldberg SteamEmu Saves\\" + appIdW;
-        SaveGoldbergJsonToDirW(gbDir, apiName);
-        WriteLog("Wrote Goldberg Saves -> " + WideToUtf8(gbDir) + "\\achievements.json (" + apiName + ")");
+        SaveJsonStatus st = SaveGoldbergJsonToDirW(gbDir, apiName);
+        LogSaveJsonOutcome("Goldberg Saves", gbDir, apiName, st);
     }
     if (!g_customJsonDirW.empty()) {
-        SaveGoldbergJsonToDirW(g_customJsonDirW, apiName);
+        SaveJsonStatus st = SaveGoldbergJsonToDirW(g_customJsonDirW, apiName);
+        LogSaveJsonOutcome("Custom JSON", g_customJsonDirW, apiName, st);
     }
     if (g_writeCodex) {
         SaveCodexIni(apiName);
@@ -948,13 +995,13 @@ static int ReclaimDetouredExportsLocked(const char* passTag) {
     return count;
 }
 
-// Item 3 & 4: Unconditional post-loader initialization + early log flush + deferred reclaim pass (outside Loader Lock)
+// Item 3 & 4: Post-loader early Win32 logging + deferred reclaim pass (outside Loader Lock, NEVER touching orig DLL!)
 static DWORD WINAPI PostLoaderReclaimThread(LPVOID lpParam) {
     HMODULE hPinned = reinterpret_cast<HMODULE>(lpParam);
     int totalSoFar = 0;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitProxyLocked();
+        InitEarlyLoggerLocked();
         ReclaimDetouredExportsLocked("1/PostLoader");
         totalSoFar = g_totalReclaimedCount;
     }

@@ -474,25 +474,30 @@ class TestBetaHardening(unittest.TestCase):
             )
 
             # 1. Early load log WITHOUT calling any UPLAY_* function
+            log_file = tdir / "uplay_ach_debug.log"
             subprocess.check_call(
                 [
                     sys.executable,
                     "-c",
-                    "import ctypes, sys, time; ctypes.WinDLL(sys.argv[1]); time.sleep(0.08)",
+                    "import ctypes, os, sys, time; dll = ctypes.WinDLL(sys.argv[1]); "
+                    "[time.sleep(0.025) for _ in range(40) if not os.path.isfile(sys.argv[2])]",
                     str(tdir / "uplay_r1_loader64.dll"),
+                    str(log_file),
                 ]
             )
-            log_file = tdir / "uplay_ach_debug.log"
             self.assertTrue(log_file.is_file(), "Early load log should exist before any UPLAY_* call")
             log_txt = log_file.read_text(encoding="utf-8")
             self.assertIn("DLL loaded: Self=uplay_r1_loader64.dll", log_txt)
+            self.assertIn("Orig=uplay_r1_orig64.dll (LAZY)", log_txt)
+            self.assertNotIn("Universal Proxy initialized.", log_txt)
             self.assertIn("Reclaim pass [0/DllMain] completed:", log_txt)
             self.assertIn("Reclaim pass [1/PostLoader] completed:", log_txt)
             parsed = parse_proxy_log(log_file)
             self.assertEqual(parsed.self_dll, "uplay_r1_loader64.dll")
             self.assertEqual(parsed.steam_appid, "311560")
+            self.assertTrue(parsed.healthy, parsed.issues)
 
-            # 2. UTF-8 BOM achievements.json preserved (NOT falsely flagged corrupt!)
+            # 2. UTF-8 BOM achievements.json preserved (NOT falsely flagged corrupt!) + Wrote vs AlreadyEarned status
             ach_json = out_gse / "achievements.json"
             ach_json.write_bytes(
                 b'\xef\xbb\xbf{\n  "ACRogue_Ach_1": {\n    "earned": true,\n    "earned_time": 111\n  }\n}\n'
@@ -503,7 +508,7 @@ class TestBetaHardening(unittest.TestCase):
                     "-c",
                     "import ctypes, sys; d = ctypes.CDLL(sys.argv[1]); "
                     "d.UPLAY_ACH_EarnAchievement.argtypes = [ctypes.c_uint, ctypes.c_void_p]; "
-                    "d.UPLAY_ACH_EarnAchievement(2, None)",
+                    "d.UPLAY_ACH_EarnAchievement(2, None); d.UPLAY_ACH_EarnAchievement(2, None)",
                     str(tdir / "uplay_r1_loader64.dll"),
                 ]
             )
@@ -512,6 +517,10 @@ class TestBetaHardening(unittest.TestCase):
             self.assertEqual(data_after_bom["ACRogue_Ach_1"]["earned_time"], 111)
             self.assertIn("ACRogue_Ach_2", data_after_bom)
             self.assertEqual(list(out_gse.glob("achievements.json.corrupt-*")), [])
+            log_after_dup = log_file.read_text(encoding="utf-8")
+            self.assertIn("Universal Proxy initialized.", log_after_dup)
+            self.assertEqual(log_after_dup.count("Wrote Custom JSON ->"), 1)
+            self.assertEqual(log_after_dup.count("Custom JSON already unlocked ->"), 1)
 
             # 3. Corrupt achievements.json moved via MoveFileExW to .corrupt-<ts> and fresh map continues!
             ach_json.write_bytes(b'{"truncated_corrupt": ')
@@ -541,7 +550,7 @@ class TestBetaHardening(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
-                    "import ctypes, sys, time; ctypes.WinDLL(sys.argv[1]); time.sleep(0.22)",
+                    "import ctypes, sys, time; dll = ctypes.WinDLL(sys.argv[1]); time.sleep(0.35)",
                     str(r2_dir / "upc_r2_loader64.dll"),
                 ]
             )

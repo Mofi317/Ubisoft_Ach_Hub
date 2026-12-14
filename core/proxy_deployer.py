@@ -66,6 +66,13 @@ _PROXY_INIT_RE = re.compile(
     r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
     r"MapEntries=(?P<entries>\d+)\s*\|\s*IdOffset=(?P<offset>-?\d+)"
 )
+_PROXY_EARLY_LOAD_RE = re.compile(
+    r"\[(?P<tag>R2-x64|R2-x86|x64|x86)\]\s+DLL loaded:\s+"
+    r"Self=(?P<self>[^\s|]+)\s*\|\s*Base=0x[0-9a-fA-F]+\s*\|\s*"
+    r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LAZY|LOADED|MISSING)\)\s*\|\s*"
+    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
+    r"MapEntries=(?P<entries>\d+)\s*\|\s*IdOffset=(?P<offset>-?\d+)"
+)
 _PROXY_UNLOCK_RE = re.compile(
     r"(?:UPLAY_ACH_EarnAchievement|UPLAY_ACH_Write|UPC_AchievementUnlock)\s*->\s*"
     r"RawID=(?P<raw>\d+)\s*\|\s*MappedID=(?P<mapped>-?\d+)\s*->\s*Key=(?P<key>\S+)"
@@ -105,6 +112,22 @@ def parse_proxy_log(log_path: Path | str) -> ProxyLogReport:
             report.write_gse = m_init.group("gse") == "1"
             report.map_entries = int(m_init.group("entries"))
             report.id_offset = int(m_init.group("offset"))
+            continue
+
+        m_early = _PROXY_EARLY_LOAD_RE.search(line)
+        if m_early:
+            tag = m_early.group("tag")
+            report.generation = "R2" if tag.startswith("R2-") else "R1"
+            report.arch = "x64" if "x64" in tag else "x86"
+            report.self_dll = m_early.group("self")
+            report.orig_dll = m_early.group("orig")
+            if m_early.group("orig_state") != "LAZY":
+                report.orig_loaded = m_early.group("orig_state") == "LOADED"
+            appid = m_early.group("appid")
+            report.steam_appid = None if appid == "(not set)" else appid
+            report.write_gse = m_early.group("gse") == "1"
+            report.map_entries = int(m_early.group("entries"))
+            report.id_offset = int(m_early.group("offset"))
             continue
 
         m_pid = _PROXY_UPC_INIT_RE.search(line)
