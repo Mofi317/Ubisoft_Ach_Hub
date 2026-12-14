@@ -31,7 +31,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 def _show_fatal_startup_dialog(title: str, message: str) -> None:
@@ -119,9 +119,13 @@ from core.mapper import (  # noqa: E402
     map_achievement_id,
 )
 from core.pe_detector import (  # noqa: E402
+    PROFILE_NONE,
+    PROFILE_ORBIT_ONLY,
     PROFILE_R1_2011_ORBIT,
     PROFILE_UPC_R2,
+    GameFolderInspection,
     inspect_game_folder,
+    is_ali213_emulator_dll,
     validate_ubiapi_dll,
 )
 from core.proxy_deployer import (  # noqa: E402
@@ -161,6 +165,68 @@ except ImportError:
 
 
 APP_TITLE = "Universal Ubisoft Achievements Hub"
+
+
+def detect_ali213_in_game_dir(
+    insp: GameFolderInspection,
+    exe_dir: Path,
+) -> Optional[Tuple[str, List[str]]]:
+    """Return (filename, reasons) if an ALI213 loader DLL is present in the game folder."""
+    for fl in insp.folder_loaders:
+        if fl.is_ali213_emulator:
+            return fl.filename, [r for r in fl.reasons if "ALI213" in r] or ["ALI213 signature"]
+    for orig_name in (
+        "uplay_r1_orig64.dll",
+        "uplay_r1_orig32.dll",
+        "uplay_r2_orig64.dll",
+        "uplay_r2_orig32.dll",
+    ):
+        cand = exe_dir / orig_name
+        if cand.is_file():
+            is_ali, hits = is_ali213_emulator_dll(cand)
+            if is_ali:
+                return orig_name, hits
+    return None
+
+
+def monitor_proxy_launch_process(
+    proc: Any,
+    exe_path: Path,
+    exe_dir: Path,
+    on_log: Callable[[str], None],
+    *,
+    timeout_seconds: float = 8.0,
+    poll_interval: float = 0.25,
+) -> Optional[int]:
+    """Watch a newly launched game process for early exit before Light Proxy loads.
+
+    If the process exits within `timeout_seconds` and `uplay_ach_debug.log` has not
+    been created in `exe_dir`, logs the exit code and a clear diagnostic warning.
+    Returns the exit code if the process exited early, or None if still running.
+    """
+    if proc is None:
+        return None
+    start = time.monotonic()
+    deadline = start + max(0.0, float(timeout_seconds))
+    sleep_step = max(0.02, float(poll_interval))
+    log_file = exe_dir / "uplay_ach_debug.log"
+
+    while True:
+        exit_code = proc.poll()
+        if exit_code is not None:
+            elapsed = time.monotonic() - start
+            if not log_file.is_file():
+                on_log(
+                    f"[Proxy Watch] WARNING: '{exe_path.name}' exited early after {elapsed:.1f}s "
+                    f"(exit code {exit_code}) before '{log_file.name}' was created — the process "
+                    "closed before Light Proxy finished loading (possible incompatible/anti-rename "
+                    "loader such as ALI213, missing DLL dependency, or antivirus block)."
+                )
+            return int(exit_code)
+        now = time.monotonic()
+        if now >= deadline:
+            return None
+        time.sleep(min(sleep_step, deadline - now))
 
 # Modern cohesive dark-slate theme palette
 THEME = {
@@ -1640,6 +1706,8 @@ class UbisoftAchHubGUI:
         )
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
 
+        ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
+
         badge_text = "  NEEDS SETUP  "
         badge_bg = THEME["sky"]
         badge_fg = "#FFFFFF"
@@ -1647,7 +1715,19 @@ class UbisoftAchHubGUI:
         cta_bg = THEME["accent"]
         cta_hover = THEME["accent_hover"]
 
-        if proxy_ready:
+        if proxy_ready and ali213_hit is not None:
+            ali_name, _ali_hits = ali213_hit
+            status_line = (
+                f"WARNING: '{ali_name}' is an ALI213 loader (refuses proxy renaming) — "
+                "click 'Rollback Last Setup' then use LumaPlay or a compatible loader (e.g. CODEX)."
+            )
+            badge_text = "  WARNING • ALI213 PROXY  "
+            badge_bg = THEME["amber_soft"]
+            badge_fg = "#FCD34D"
+            cta_text = "▶   Play Now (ALI213 Warning)"
+            cta_bg = THEME["amber"]
+            cta_hover = THEME["amber"]
+        elif proxy_ready:
             status_line = "Mode: Light Proxy installed -> writes directly to GSE Saves"
             badge_text = "  READY • LIGHT PROXY  "
             badge_bg = THEME["emerald_soft"]
@@ -1673,6 +1753,11 @@ class UbisoftAchHubGUI:
             status_line = (
                 f"Auto Plan: Will install Light R1 Proxy "
                 f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
+            )
+        elif ali213_hit is not None:
+            status_line = (
+                "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
+                "-> will install LumaPlay"
             )
         else:
             status_line = "Auto Plan: Click 'Setup & Play Now (Auto)' to configure & launch"
@@ -1716,10 +1801,10 @@ class UbisoftAchHubGUI:
             )
         )
 
-    def _launch_executable(self, exe_path: Path, cwd: Path) -> None:
+    def _launch_executable(self, exe_path: Path, cwd: Path) -> Optional[subprocess.Popen]:
         """Launch a Windows executable, falling back to ShellExecuteW('runas') on WinError 740."""
         try:
-            subprocess.Popen([str(exe_path)], cwd=str(cwd))
+            return subprocess.Popen([str(exe_path)], cwd=str(cwd))
         except OSError as exc:
             if os.name == "nt" and getattr(exc, "winerror", None) == 740:
                 ret = ctypes.windll.shell32.ShellExecuteW(
@@ -1727,8 +1812,30 @@ class UbisoftAchHubGUI:
                 )
                 if ret <= 32:
                     raise OSError(f"Elevated launch (ShellExecuteW) failed with code {ret}") from exc
+                return None
             else:
                 raise
+
+    def _start_proxy_launch_monitor(
+        self,
+        proc: Optional[subprocess.Popen],
+        exe_path: Path,
+        exe_dir: Path,
+        *,
+        timeout_seconds: float = 8.0,
+    ) -> Optional[threading.Thread]:
+        """Monitor a proxy-launched game process for 8s to catch early exit before proxy load."""
+        if proc is None:
+            return None
+        thread = threading.Thread(
+            target=monitor_proxy_launch_process,
+            args=(proc, exe_path, exe_dir, self._log_threadsafe),
+            kwargs={"timeout_seconds": timeout_seconds},
+            name="ProxyLaunchMonitor",
+            daemon=True,
+        )
+        thread.start()
+        return thread
 
     def _quick_setup_and_play(self) -> None:
         raw_dir = self.game_dir_var.get().strip()
@@ -1753,6 +1860,8 @@ class UbisoftAchHubGUI:
         )
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
 
+        ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
+
         if insp.profile == PROFILE_UPC_R2:
             if not proxy_ready:
                 rep = self._one_click_setup_r1_proxy(silent_success=True)
@@ -1760,12 +1869,29 @@ class UbisoftAchHubGUI:
                     self._refresh_quick_play_status()
                     return
             try:
-                self._launch_executable(insp.main_exe, exe_dir)
+                proc = self._launch_executable(insp.main_exe, exe_dir)
                 self._log_threadsafe(
                     f"[Quick Play] Launched {insp.main_exe.name} via Light R2 Proxy -> GSE Saves"
                 )
+                self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
             except OSError as exc:
                 messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
+            self._refresh_quick_play_status()
+            return
+
+        if proxy_ready and ali213_hit is not None:
+            ali_name, ali_hits = ali213_hit
+            msg = (
+                f"Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}) behind Light Proxy.\n\n"
+                "ALI213 refuses module renaming (uplay_r1_orig64.dll / uplay_r1_orig32.dll) and "
+                "exits with a blank Error dialog before the proxy loads.\n\n"
+                "Recommended fix:\n"
+                "1. Click 'Rollback Last Setup' to restore the original files.\n"
+                "2. Use LumaPlay mode (if your game imports standard Uplay R1 APIs), OR switch to a "
+                "proxy-compatible loader (such as CODEX) in Full_AIO."
+            )
+            self._log_threadsafe(f"[Quick Play] Blocked proxy launch: {ali_name} is ALI213.")
+            messagebox.showwarning("ALI213 Loader Incompatible with Light Proxy", msg)
             self._refresh_quick_play_status()
             return
 
@@ -1774,11 +1900,39 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        # Choose automatically: strict-signature games -> LumaPlay; Orbit / upc_r1 / cracked / side-detour R1 -> Light Proxy
+        # Choose automatically: strict-signature games -> LumaPlay; ALI213 -> LumaPlay (cannot rename);
+        # Orbit / upc_r1 / other cracked / side-detour R1 -> Light Proxy
         strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
         has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
         has_cracked_loader = any(not fl.is_clean_original for fl in insp.folder_loaders)
         has_sideload_detour = bool(insp.side_loaded_detours)
+
+        if ali213_hit is not None:
+            ali_name, ali_hits = ali213_hit
+            lumaplay_compatible = (
+                not has_upc_r1
+                and not has_sideload_detour
+                and insp.profile not in (PROFILE_UPC_R2, PROFILE_R1_2011_ORBIT, PROFILE_ORBIT_ONLY, PROFILE_NONE)
+            )
+            if lumaplay_compatible:
+                self._log_threadsafe(
+                    f"[Quick Play] Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}). "
+                    "ALI213 refuses Light Proxy renaming — switching to LumaPlay mode automatically."
+                )
+                self._setup_and_play_lumaplay()
+                self._refresh_quick_play_status()
+                return
+            msg = (
+                f"Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}).\n\n"
+                "ALI213 does not support Light Proxy renaming (uplay_r1_orig32/64.dll), and this "
+                f"game profile ({insp.profile}) is not eligible for automatic LumaPlay fallback.\n\n"
+                "Switch to a proxy-compatible loader (such as CODEX) in Full_AIO to track achievements."
+            )
+            self._log_threadsafe(f"[Quick Play] Blocked: {msg}")
+            messagebox.showwarning("ALI213 Loader Not Supported by Light Proxy", msg)
+            self._refresh_quick_play_status()
+            return
+
         if not strict_sig and (
             insp.profile == PROFILE_R1_2011_ORBIT or has_upc_r1 or has_cracked_loader or has_sideload_detour
         ):
@@ -1787,10 +1941,11 @@ class UbisoftAchHubGUI:
                 self._refresh_quick_play_status()
                 return
             try:
-                self._launch_executable(insp.main_exe, exe_dir)
+                proc = self._launch_executable(insp.main_exe, exe_dir)
                 self._log_threadsafe(
                     f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy -> GSE Saves"
                 )
+                self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
             except OSError as exc:
                 messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
             self._refresh_quick_play_status()
@@ -2544,11 +2699,12 @@ class UbisoftAchHubGUI:
                     if rep is None or rep.dry_run:
                         return
                 try:
-                    self._launch_executable(pre_insp.main_exe, exe_dir)
+                    proc = self._launch_executable(pre_insp.main_exe, exe_dir)
                     self._log_threadsafe(
                         f"[Play via Light Proxy] Launched {pre_insp.main_exe.name} "
                         f"(Achievements -> GSE Saves/{self._current_game().get('steam_appid')})"
                     )
+                    self._start_proxy_launch_monitor(proc, pre_insp.main_exe, exe_dir)
                 except OSError as exc:
                     self._log_threadsafe(f"[Play via Light Proxy] Launch failed: {exc}")
                     messagebox.showerror("Launch Failed", f"Could not launch {pre_insp.main_exe}:\n{exc}")

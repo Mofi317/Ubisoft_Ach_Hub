@@ -27,6 +27,7 @@ from core.pe_detector import (
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
     inspect_game_folder,
+    is_ali213_emulator_dll,
     parse_pe,
 )
 from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
@@ -378,6 +379,36 @@ def deploy_r1_proxy(
     report.orig_loader_path = orig_loader
     report.ini_path = ini_target
 
+    # Guard: ALI213 loaders refuse module renaming (uplay_r1_orig32/64.dll) and exit with a blank Error dialog.
+    already_proxy = is_universal_proxy_dll(target_loader)
+    if target_loader.is_file() and not already_proxy:
+        is_ali, ali_hits = is_ali213_emulator_dll(target_loader)
+        if is_ali:
+            details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+            msg = (
+                f"ALI213 loader detected ('{target_loader.name}': {details}). "
+                f"ALI213 refuses renaming to '{orig_name}' and terminates with a blank Error dialog "
+                "before the Light Proxy can load. Use LumaPlay mode (if your game's imports are "
+                "compatible) or replace the loader with a proxy-compatible one (e.g., CODEX) in Full_AIO."
+            )
+            report.errors.append(msg)
+            if on_log:
+                on_log(f"[Proxy Guard] {msg}")
+            return report
+    elif already_proxy and orig_loader.is_file():
+        is_ali, ali_hits = is_ali213_emulator_dll(orig_loader)
+        if is_ali:
+            details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+            msg = (
+                f"Existing '{orig_name}' is an ALI213 loader ({details}), which cannot run under "
+                "a renamed filename. Click 'Rollback Last Setup' to restore the original files, "
+                "then use LumaPlay mode or switch to a proxy-compatible loader (e.g., CODEX) in Full_AIO."
+            )
+            report.errors.append(msg)
+            if on_log:
+                on_log(f"[Proxy Guard] {msg}")
+            return report
+
     if not proxy_src.is_file():
         report.errors.append(f"Compiled proxy DLL not found: {proxy_src}")
         return report
@@ -422,7 +453,6 @@ def deploy_r1_proxy(
         return res
 
     # Preserve existing non-proxy loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
-    already_proxy = is_universal_proxy_dll(target_loader)
     if target_loader.is_file() and not already_proxy:
         if not orig_loader.is_file():
             if _deploy(target_loader, orig_loader) is None:

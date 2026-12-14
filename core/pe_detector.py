@@ -178,7 +178,12 @@ _SUSPICIOUS_CRACK_SECTION_PREFIXES = (
     ".enigma",
     ".aspack",
     ".newit",
+    ".ali213",
 )
+
+# ALI213 emulator fingerprints (VMProtect-packed loader that refuses module renaming)
+_ALI213_SECTION_PREFIXES = (".ali213",)
+_ALI213_SIGNATURE_EXPORTS = frozenset({"THEGFW"})
 
 # Companion side-loaded Uplay detour / emulator DLL names (e.g. binkw64.dll -> codex.dll)
 _SIDE_LOADED_DETOUR_DLLS = frozenset(
@@ -281,6 +286,7 @@ class LoaderDLLInspection:
     internal_name: Optional[str] = None
     reasons: List[str] = field(default_factory=list)
     imported_by_exe: Optional[bool] = None
+    is_ali213_emulator: bool = False
 
 
 @dataclass(frozen=True)
@@ -870,6 +876,46 @@ def inspect_exe_imports(exe_path: Path | str) -> ExeImportReport:
     )
 
 
+def is_ali213_emulator_pe(pe: ParsedPE) -> Tuple[bool, List[str]]:
+    """Return (True, reasons) if a parsed PE matches the ALI213 emulator fingerprint.
+
+    ALI213 Uplay loaders are packed with custom `.ALI2130`/`.ALI2131` sections
+    and/or export the `THEGFW` symbol. They perform an anti-rename module-name
+    check inside DllMain and terminate with a blank Error dialog if renamed to
+    `uplay_r1_orig32.dll` / `uplay_r1_orig64.dll`.
+    """
+    if not pe.is_pe:
+        return False, []
+
+    hits: List[str] = []
+    ali_sections = [
+        sec.name
+        for sec in pe.sections
+        if (
+            sec.name.strip().lower().startswith(_ALI213_SECTION_PREFIXES)
+            or ("." + sec.name.strip().lower()).startswith(_ALI213_SECTION_PREFIXES)
+        )
+    ]
+    if ali_sections:
+        hits.append(f"section(s): {', '.join(ali_sections)}")
+
+    ali_exports = [
+        exp for exp in pe.export_names if exp.strip().upper() in _ALI213_SIGNATURE_EXPORTS
+    ]
+    if ali_exports:
+        hits.append(f"export(s): {', '.join(ali_exports)}")
+
+    return (len(hits) > 0), hits
+
+
+def is_ali213_emulator_dll(dll_path: Path | str) -> Tuple[bool, List[str]]:
+    """Inspect a DLL file on disk and report whether it matches the ALI213 fingerprint."""
+    target = Path(dll_path)
+    if not target.is_file():
+        return False, []
+    return is_ali213_emulator_pe(parse_pe(target))
+
+
 def inspect_loader_dll(
     dll_path: Path | str,
     imported_by_exe: Optional[bool] = None,
@@ -924,6 +970,12 @@ def inspect_loader_dll(
             f"Contains suspicious packer/crack PE section(s): {', '.join(suspicious_sections)}."
         )
 
+    ali213_detected, ali213_hits = is_ali213_emulator_pe(pe)
+    if ali213_detected:
+        reasons.append(
+            f"ALI213 emulator DLL detected ({'; '.join(ali213_hits)}); incompatible with Light Proxy renaming."
+        )
+
     is_clean = len(reasons) == 0
     return LoaderDLLInspection(
         path=target,
@@ -941,6 +993,7 @@ def inspect_loader_dll(
         internal_name=pe.internal_name,
         reasons=reasons,
         imported_by_exe=imported_by_exe,
+        is_ali213_emulator=ali213_detected,
     )
 
 
