@@ -26,6 +26,7 @@ from core.pe_detector import (
     PROFILE_UPC_R2,
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
+    can_sideload_version_iat_hook,
     inspect_game_folder,
     is_ali213_emulator_dll,
     is_ali213_emulator_pe,
@@ -36,6 +37,7 @@ from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime
 LogCallback = Callable[[str], None]
 
 PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
+SIDELOAD_MARKER_EXPORT = "UPLAY_SIDELOAD_IsUniversalBridge"
 DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
 DEFAULT_CODEX_FALLBACK_DIR = resolve_runtime_root() / "runtime" / "codex_fallback"
 DEFAULT_PROXY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "r1_proxy"
@@ -179,14 +181,23 @@ class ProxyDeploymentReport:
     created_files: List[Path] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    deployment_mode: str = "proxy"
 
 
 def is_universal_proxy_dll(dll_path: Path) -> bool:
-    """Return True if dll_path is already our compiled Universal Uplay R1 Proxy."""
+    """Return True if dll_path is already our compiled Universal Uplay R1/R2 Proxy."""
     if not dll_path.is_file():
         return False
     pe = parse_pe(dll_path)
     return bool(pe.is_pe and PROXY_MARKER_EXPORT in set(pe.export_names))
+
+
+def is_universal_sideload_dll(dll_path: Path) -> bool:
+    """Return True if dll_path is our compiled Universal version.dll Side-load IAT Hook."""
+    if not dll_path.is_file():
+        return False
+    pe = parse_pe(dll_path)
+    return bool(pe.is_pe and SIDELOAD_MARKER_EXPORT in set(pe.export_names))
 
 
 def generate_proxy_map_ini(
@@ -256,7 +267,11 @@ def _find_latest_non_proxy_backup(deployer: FileDeployer, target_loader: Path) -
         if _path_key(entry.original_path) != target_key:
             continue
         bak_path = Path(entry.backup_path)
-        if bak_path.is_file() and not is_universal_proxy_dll(bak_path):
+        if (
+            bak_path.is_file()
+            and not is_universal_proxy_dll(bak_path)
+            and not is_universal_sideload_dll(bak_path)
+        ):
             return entry
     return None
 
@@ -420,19 +435,26 @@ def deploy_r1_proxy(
     report.orig_loader_path = orig_loader
     report.ini_path = ini_target
 
-    # Guard: ALI213 loaders refuse module renaming (uplay_r1_orig32/64.dll) and exit with a blank Error dialog.
+    # Guard & Side-load IAT Hook: ALI213 loaders refuse module renaming (uplay_r1_orig32/64.dll).
     already_proxy = is_universal_proxy_dll(target_loader)
+    use_version_sideload = False
+    sideload_src = proxy_dir / ("uplay_r1_sideload64.dll" if arch == "x64" else "uplay_r1_sideload32.dll")
+    version_target = exe_dir / "version.dll"
     codex_fallback_pair: Optional[Tuple[Path, Optional[Path]]] = None
     if target_loader.is_file() and not already_proxy:
         is_ali, ali_hits = is_ali213_emulator_dll(target_loader)
         if is_ali:
-            if allow_codex_fallback and not is_r2:
+            if not is_r2:
+                sideload_ok, _sideload_info = can_sideload_version_iat_hook(inspection.main_exe)
+                if sideload_ok and sideload_src.is_file():
+                    use_version_sideload = True
+            if not use_version_sideload and allow_codex_fallback and not is_r2:
                 codex_fallback_pair = find_compatible_codex_fallback(
                     arch,
                     inspection.exe_report.imported_uplay_functions or (),
                     fallback_root=codex_fallback_dir,
                 )
-            if codex_fallback_pair is None:
+            if not use_version_sideload and codex_fallback_pair is None:
                 details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
                 msg = (
                     f"ALI213 loader detected ('{target_loader.name}': {details}). "
@@ -451,14 +473,19 @@ def deploy_r1_proxy(
             msg = (
                 f"Existing '{orig_name}' is an ALI213 loader ({details}), which cannot run under "
                 "a renamed filename. Click 'Rollback Last Setup' to restore the original files, "
-                "then use LumaPlay mode or switch to a proxy-compatible loader (e.g., CODEX) in Full_AIO."
+                "then run Setup again to deploy Side-load IAT Hook (version.dll) or LumaPlay."
             )
             report.errors.append(msg)
             if on_log:
                 on_log(f"[Proxy Guard] {msg}")
             return report
 
-    if not proxy_src.is_file():
+    if use_version_sideload:
+        report.deployment_mode = "sideload_version_iat"
+        report.proxy_source = sideload_src
+        report.target_loader_path = version_target
+        report.orig_loader_path = target_loader
+    elif not proxy_src.is_file():
         report.errors.append(f"Compiled proxy DLL not found: {proxy_src}")
         return report
 
@@ -500,6 +527,73 @@ def deploy_r1_proxy(
             report.errors.append(f"Failed to deploy '{dst.name}': {res.message}")
             return None
         return res
+
+    if use_version_sideload:
+        already_sideload = is_universal_sideload_dll(version_target)
+        if already_sideload:
+            sl_sha = compute_sha256(sideload_src)
+            cur_sha = compute_sha256(version_target)
+            if cur_sha == sl_sha:
+                report.deployments.append(
+                    DeploymentResult(
+                        action="update",
+                        status="skipped",
+                        source_path=sideload_src,
+                        dest_path=version_target,
+                        source_sha256=sl_sha,
+                        dest_sha256=cur_sha,
+                        dry_run=dry_run,
+                        message="Side-load version.dll already installed with matching SHA-256.",
+                    )
+                )
+                report.warnings.append("Side-load version.dll already up to date (SHA-256 match); skipped overwrite.")
+            else:
+                if _deploy(sideload_src, version_target, create_backup=False) is None:
+                    return report
+            if not dry_run:
+                prior_ver_bkp = _find_latest_non_proxy_backup(deployer, version_target)
+                if prior_ver_bkp is not None and all(b.backup_id != prior_ver_bkp.backup_id for b in report.backups):
+                    report.backups.append(prior_ver_bkp)
+                elif not _has_backup_for_path(deployer, version_target):
+                    if version_target not in report.created_files:
+                        report.created_files.append(version_target)
+        else:
+            # Keep ALI213 uplay_r1_loader*.dll / .ubi / ALI213.ini 100% untouched; deploy version.dll
+            had_foreign_version = version_target.is_file()
+            if _deploy(sideload_src, version_target, create_backup=had_foreign_version) is None:
+                return report
+
+        if not dry_run:
+            ini_existed = ini_target.exists()
+            ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
+            same_ini = False
+            if ini_existed:
+                try:
+                    same_ini = ini_target.read_text(encoding="utf-8", errors="replace") == ini_text
+                except OSError:
+                    same_ini = False
+            if not same_ini:
+                if ini_existed and not already_sideload:
+                    bkp = deployer.backup_file(
+                        ini_target,
+                        operation="r1_sideload_ini",
+                        note=f"Pre-overwrite backup for {game.get('slug', 'game')}",
+                    )
+                    if bkp is not None:
+                        report.backups.append(bkp)
+                _atomic_write_text(ini_target, ini_text)
+            if not ini_existed or (already_sideload and not ini_had_prior_backup):
+                if ini_target not in report.created_files:
+                    report.created_files.append(ini_target)
+
+        if on_log:
+            on_log(
+                f"[R1 Side-load] Installed {sideload_src.name} -> version.dll "
+                f"(IAT Hook on {inspection.main_exe.name}; kept {target_loader.name} untouched, "
+                f"SteamAppId={game.get('steam_appid')}, WriteGSE={int(write_gse)}, WriteGoldberg={int(write_goldberg)})."
+            )
+        report.ok = True
+        return report
 
     # Preserve existing non-proxy loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
     used_codex_fallback = False
@@ -633,7 +727,8 @@ def rollback_r1_proxy(
     target_key = _path_key(report.target_loader_path) if report.target_loader_path else ""
     for entry in reversed(report.backups):
         if target_key and _path_key(entry.original_path) == target_key:
-            if is_universal_proxy_dll(Path(entry.backup_path)):
+            bak_p = Path(entry.backup_path)
+            if is_universal_proxy_dll(bak_p) or is_universal_sideload_dll(bak_p):
                 continue
         try:
             res = deployer.restore_backup(entry.backup_id, confirmed=True)

@@ -916,6 +916,41 @@ def is_ali213_emulator_dll(dll_path: Path | str) -> Tuple[bool, List[str]]:
     return is_ali213_emulator_pe(parse_pe(target))
 
 
+_SIDELOAD_IAT_ACH_FUNCTIONS = frozenset(
+    {
+        "UPLAY_ACH_EarnAchievement",
+        "UPLAY_ACH_Write",
+        "UPLAY_WIN_SetActionsCompleted",
+    }
+)
+
+
+def can_sideload_version_iat_hook(exe_path: Path | str) -> Tuple[bool, List[str]]:
+    """Return (True, matched_ach_imports) if main EXE statically imports VERSION.dll + UPLAY_ACH_* in its IAT."""
+    target = Path(exe_path)
+    pe = parse_pe(target)
+    if not pe.is_pe or pe.is_dll or pe.arch not in ("x86", "x64"):
+        return False, ["Target is not a valid x86/x64 game executable."]
+
+    imports_version_dll = any(dll.lower() == "version.dll" for dll in pe.static_imports)
+    r1_loader_names = UPLAY_R1_LOADER_NAMES | UPC_R1_LOADER_NAMES
+    matched_ach: Set[str] = set()
+    for dll_name, funcs in pe.static_imports.items():
+        if dll_name.lower() in r1_loader_names:
+            for fn in funcs:
+                if fn in _SIDELOAD_IAT_ACH_FUNCTIONS:
+                    matched_ach.add(fn)
+
+    reasons: List[str] = []
+    if not imports_version_dll:
+        reasons.append(f"'{target.name}' does not statically import VERSION.dll.")
+    if not matched_ach:
+        reasons.append(f"'{target.name}' does not expose UPLAY_ACH_* in its own static IAT.")
+    if reasons:
+        return False, reasons
+    return True, sorted(matched_ach)
+
+
 def inspect_loader_dll(
     dll_path: Path | str,
     imported_by_exe: Optional[bool] = None,

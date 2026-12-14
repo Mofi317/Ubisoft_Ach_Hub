@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds all 4 Universal Ubisoft Achievement Light Proxy DLLs (Uplay R1 & R2, x86 & x64).
+    Builds all 6 Universal Ubisoft Achievement Proxy & Side-load DLLs (Uplay R1, R2 & version.dll Side-load, x86 & x64).
 
 .DESCRIPTION
     Reproducible MinGW-w64 build script documenting the exact compiler toolchains and flags:
@@ -62,9 +62,9 @@ $SysLibs = @("-lshell32")
 
 $OldPath = $env:PATH
 try {
-    # 1. Build 32-bit (x86) R1 & R2 proxies
+    # 1. Build 32-bit (x86) R1, R2 & Side-load proxies
     $env:PATH = "$(Split-Path -Parent $Gpp32);$OldPath"
-    Write-Host "[1/4] Building uplay_r1_proxy32.dll (x86)..." -ForegroundColor Cyan
+    Write-Host "[1/6] Building uplay_r1_proxy32.dll (x86)..." -ForegroundColor Cyan
     & $Gpp32 @CommonFlags @X86LinkerFlags `
         (Join-Path $ScriptDir "uplay_r1_proxy.cpp") `
         (Join-Path $ScriptDir "uplay_r1_proxy32.def") `
@@ -72,7 +72,7 @@ try {
         @SysLibs
     if ($LASTEXITCODE -ne 0) { throw "uplay_r1_proxy32.dll build failed." }
 
-    Write-Host "[2/4] Building uplay_r2_proxy32.dll (x86)..." -ForegroundColor Cyan
+    Write-Host "[2/6] Building uplay_r2_proxy32.dll (x86)..." -ForegroundColor Cyan
     & $Gpp32 @CommonFlags @X86LinkerFlags `
         (Join-Path $ScriptDir "uplay_r2_proxy.cpp") `
         (Join-Path $ScriptDir "uplay_r2_proxy32.def") `
@@ -80,9 +80,17 @@ try {
         @SysLibs
     if ($LASTEXITCODE -ne 0) { throw "uplay_r2_proxy32.dll build failed." }
 
-    # 2. Build 64-bit (x64) R1 & R2 proxies
+    Write-Host "[3/6] Building uplay_r1_sideload32.dll (x86 version.dll IAT Hook)..." -ForegroundColor Cyan
+    & $Gpp32 @CommonFlags @X86LinkerFlags `
+        (Join-Path $ScriptDir "uplay_r1_sideload.cpp") `
+        (Join-Path $ScriptDir "uplay_r1_sideload32.def") `
+        -o (Join-Path $OutDir "uplay_r1_sideload32.dll") `
+        @SysLibs
+    if ($LASTEXITCODE -ne 0) { throw "uplay_r1_sideload32.dll build failed." }
+
+    # 2. Build 64-bit (x64) R1, R2 & Side-load proxies
     $env:PATH = "$(Split-Path -Parent $Gpp64);$OldPath"
-    Write-Host "[3/4] Building uplay_r1_proxy64.dll (x64)..." -ForegroundColor Cyan
+    Write-Host "[4/6] Building uplay_r1_proxy64.dll (x64)..." -ForegroundColor Cyan
     & $Gpp64 @CommonFlags `
         (Join-Path $ScriptDir "uplay_r1_proxy.cpp") `
         (Join-Path $ScriptDir "uplay_r1_proxy64.def") `
@@ -90,7 +98,7 @@ try {
         @SysLibs
     if ($LASTEXITCODE -ne 0) { throw "uplay_r1_proxy64.dll build failed." }
 
-    Write-Host "[4/4] Building uplay_r2_proxy64.dll (x64)..." -ForegroundColor Cyan
+    Write-Host "[5/6] Building uplay_r2_proxy64.dll (x64)..." -ForegroundColor Cyan
     & $Gpp64 @CommonFlags `
         (Join-Path $ScriptDir "uplay_r2_proxy.cpp") `
         (Join-Path $ScriptDir "uplay_r2_proxy64.def") `
@@ -98,8 +106,16 @@ try {
         @SysLibs
     if ($LASTEXITCODE -ne 0) { throw "uplay_r2_proxy64.dll build failed." }
 
-    Write-Host "`nAll 4 proxy DLLs built successfully in: $OutDir" -ForegroundColor Green
-    Get-ChildItem -Path $OutDir -Filter "uplay_r*_proxy*.dll" | ForEach-Object {
+    Write-Host "[6/6] Building uplay_r1_sideload64.dll (x64 version.dll IAT Hook)..." -ForegroundColor Cyan
+    & $Gpp64 @CommonFlags `
+        (Join-Path $ScriptDir "uplay_r1_sideload.cpp") `
+        (Join-Path $ScriptDir "uplay_r1_sideload64.def") `
+        -o (Join-Path $OutDir "uplay_r1_sideload64.dll") `
+        @SysLibs
+    if ($LASTEXITCODE -ne 0) { throw "uplay_r1_sideload64.dll build failed." }
+
+    Write-Host "`nAll 6 proxy & side-load DLLs built successfully in: $OutDir" -ForegroundColor Green
+    Get-ChildItem -Path $OutDir -Filter "uplay_r*.dll" | Sort-Object Name | ForEach-Object {
         $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         Write-Host ("  {0,-24} {1,8} B   SHA256={2}" -f $_.Name, $_.Length, $hash)
     }

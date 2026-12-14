@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 from typing import List, Optional
+
+import pytest
 
 from core.file_deployer import FileDeployer
 from core.pe_detector import (
     DLL_STATUS_CLEAN_ORIGINAL,
     DLL_STATUS_CRACK_MODIFIED,
+    can_sideload_version_iat_hook,
     inspect_game_folder,
     inspect_loader_dll,
     is_ali213_emulator_dll,
 )
 from core.proxy_deployer import (
     PROXY_MARKER_EXPORT,
+    SIDELOAD_MARKER_EXPORT,
     deploy_r1_proxy,
     find_compatible_codex_fallback,
+    is_universal_sideload_dll,
+    parse_proxy_log,
     rollback_r1_proxy,
 )
 from main import detect_ali213_in_game_dir, monitor_proxy_launch_process
@@ -61,6 +71,29 @@ def _make_proxy_dll(arch: str = "x64") -> bytes:
         static_imports={"KERNEL32.dll": ["LoadLibraryW"]},
         exports=[PROXY_MARKER_EXPORT, "UPLAY_ACH_EarnAchievement", "UPLAY_Init", "UPLAY_Quit"],
         section_name=".rdata",
+    )
+
+
+def _make_sideload_dll(arch: str = "x64") -> bytes:
+    return _build_synthetic_pe(
+        arch=arch,
+        is_dll=True,
+        static_imports={"KERNEL32.dll": ["LoadLibraryW"]},
+        exports=[SIDELOAD_MARKER_EXPORT, "GetFileVersionInfoA", "GetFileVersionInfoSizeA", "VerQueryValueA"],
+        section_name=".rdata",
+    )
+
+
+def _make_game_exe_with_version_dll(arch: str = "x64") -> bytes:
+    loader = "uplay_r1_loader64.dll" if arch == "x64" else "uplay_r1_loader.dll"
+    return _build_synthetic_pe(
+        arch=arch,
+        is_dll=False,
+        static_imports={
+            "KERNEL32.dll": ["ExitProcess"],
+            "VERSION.dll": ["GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA"],
+            loader: ["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+        },
     )
 
 
@@ -351,3 +384,282 @@ def test_codex_fallback_absent_keeps_ali213_blocked_in_public_mode(tmp_path: Pat
     assert report.ok is False
     assert any("ALI213" in err for err in report.errors)
     assert (game_dir / "uplay_r1_loader64.dll").read_bytes() == ali_bytes
+
+
+def test_can_sideload_version_iat_hook_checks_version_dll_and_ach_imports(tmp_path: Path) -> None:
+    ok_exe = tmp_path / "ACC_ok.exe"
+    ok_exe.write_bytes(_make_game_exe_with_version_dll("x64"))
+    ok, matched = can_sideload_version_iat_hook(ok_exe)
+    assert ok is True
+    assert matched == ["UPLAY_ACH_EarnAchievement"]
+
+    no_ver_exe = tmp_path / "ACC_nover.exe"
+    no_ver_exe.write_bytes(_make_game_exe("x64"))
+    ok2, reasons2 = can_sideload_version_iat_hook(no_ver_exe)
+    assert ok2 is False
+    assert any("VERSION.dll" in r for r in reasons2)
+
+    no_ach_exe = tmp_path / "ACC_noach.exe"
+    no_ach_exe.write_bytes(
+        _build_synthetic_pe(
+            arch="x64",
+            is_dll=False,
+            static_imports={
+                "VERSION.dll": ["GetFileVersionInfoSizeA"],
+                "uplay_r1_loader64.dll": ["UPLAY_Startup", "UPLAY_Quit"],
+            },
+        )
+    )
+    ok3, reasons3 = can_sideload_version_iat_hook(no_ach_exe)
+    assert ok3 is False
+    assert any("UPLAY_ACH_" in r for r in reasons3)
+
+
+def test_ali213_deploys_version_dll_sideload_leaving_ali213_untouched_and_rollback(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ACRogue_ALI213_Sideload"
+    game_dir.mkdir()
+    (game_dir / "ACC.exe").write_bytes(_make_game_exe_with_version_dll("x64"))
+    ali_bytes = _make_ali213_dll_by_section("x64")
+    ubi_bytes = _make_clean_loader_dll("x64")
+    ali_ini_text = "[Settings]\nPlayerName=FitGirl\n"
+
+    loader_p = game_dir / "uplay_r1_loader64.dll"
+    ubi_p = game_dir / "uplay_r1_loader64.ubi"
+    ali_ini_p = game_dir / "ALI213.ini"
+    loader_p.write_bytes(ali_bytes)
+    ubi_p.write_bytes(ubi_bytes)
+    ali_ini_p.write_text(ali_ini_text, encoding="utf-8")
+
+    proxy_dir = tmp_path / "proxy_runtime"
+    proxy_dir.mkdir()
+    (proxy_dir / "uplay_r1_proxy64.dll").write_bytes(_make_proxy_dll("x64"))
+    sideload_bytes = _make_sideload_dll("x64")
+    (proxy_dir / "uplay_r1_sideload64.dll").write_bytes(sideload_bytes)
+
+    game = {"name": "Assassin's Creed Rogue", "slug": "ac_rogue", "steam_appid": "311560", "achievements": {"9": {}}}
+    logs: List[str] = []
+    report = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        backup_root=tmp_path / "backups",
+        on_log=logs.append,
+    )
+
+    assert report.ok is True
+    assert report.deployment_mode == "sideload_version_iat"
+    assert (game_dir / "version.dll").read_bytes() == sideload_bytes
+    assert is_universal_sideload_dll(game_dir / "version.dll") is True
+    assert (game_dir / "uplay_ach_map.ini").is_file()
+    # Critical invariant: ALI213 files were NOT renamed or touched!
+    assert not (game_dir / "uplay_r1_orig64.dll").exists()
+    assert loader_p.read_bytes() == ali_bytes
+    assert ubi_p.read_bytes() == ubi_bytes
+    assert ali_ini_p.read_text(encoding="utf-8") == ali_ini_text
+
+    # Re-running Setup skips identical SHA-256 overwrite and preserves clean rollback
+    report2 = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        backup_root=tmp_path / "backups",
+        on_log=logs.append,
+    )
+    assert report2.ok is True
+    assert any("already up to date" in w for w in report2.warnings)
+
+    rb_errors = rollback_r1_proxy(report2, on_log=logs.append)
+    assert rb_errors == []
+    assert not (game_dir / "version.dll").exists()
+    assert not (game_dir / "uplay_ach_map.ini").exists()
+    assert loader_p.read_bytes() == ali_bytes
+    assert ubi_p.read_bytes() == ubi_bytes
+    assert ali_ini_p.read_text(encoding="utf-8") == ali_ini_text
+
+
+def test_ali213_sideload_backs_up_and_restores_foreign_version_dll(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ACRogue_ForeignVersion"
+    game_dir.mkdir()
+    (game_dir / "ACC.exe").write_bytes(_make_game_exe_with_version_dll("x64"))
+    (game_dir / "uplay_r1_loader64.dll").write_bytes(_make_ali213_dll_by_export("x64"))
+    foreign_ver = b"FOREIGN_ASI_LOADER_VERSION_DLL"
+    (game_dir / "version.dll").write_bytes(foreign_ver)
+
+    proxy_dir = tmp_path / "proxy_runtime"
+    proxy_dir.mkdir()
+    (proxy_dir / "uplay_r1_proxy64.dll").write_bytes(_make_proxy_dll("x64"))
+    sideload_bytes = _make_sideload_dll("x64")
+    (proxy_dir / "uplay_r1_sideload64.dll").write_bytes(sideload_bytes)
+
+    game = {"name": "Assassin's Creed Rogue", "slug": "ac_rogue", "steam_appid": "311560", "achievements": {"1": {}}}
+    report = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        backup_root=tmp_path / "backups",
+    )
+    assert report.ok is True
+    assert (game_dir / "version.dll").read_bytes() == sideload_bytes
+
+    rb_errors = rollback_r1_proxy(report)
+    assert rb_errors == []
+    assert (game_dir / "version.dll").read_bytes() == foreign_ver
+
+
+def test_native_sideload64_iat_hook_intercepts_achievement_and_forwards_version_api(tmp_path: Path) -> None:
+    gpp64 = Path(r"C:\msys64\ucrt64\bin\g++.exe")
+    repo_root = Path(__file__).resolve().parents[1]
+    sideload64 = repo_root / "runtime" / "proxy" / "uplay_r1_sideload64.dll"
+    if os.name != "nt" or not gpp64.is_file() or not sideload64.is_file():
+        pytest.skip("Windows MSYS2 UCRT64 + compiled uplay_r1_sideload64.dll required for native IAT hook test.")
+
+    work = tmp_path / "native_iat"
+    work.mkdir()
+    gse_custom = tmp_path / "custom_gse"
+    gse_custom.mkdir()
+
+    # 1. Mock ALI213-like uplay_r1_loader64.dll that REFUSES to run unless its own filename is uplay_r1_loader64.dll!
+    mock_loader_cpp = work / "mock_loader.cpp"
+    mock_loader_cpp.write_text(
+        """
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstring>
+
+static int g_earnedCount = 0;
+
+extern "C" {
+__declspec(dllexport) int __cdecl UPLAY_Startup(unsigned int id, unsigned int ver, const char* lang) {
+    (void)ver; (void)lang;
+    return (id == 895) ? 0 : 3;
+}
+__declspec(dllexport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int achId, void* ov) {
+    (void)ov;
+    if (achId == 9) ++g_earnedCount;
+    return 1;
+}
+__declspec(dllexport) int __cdecl UPLAY_Quit() {
+    return g_earnedCount;
+}
+}
+
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        char path[MAX_PATH] = {0};
+        GetModuleFileNameA(hMod, path, MAX_PATH);
+        const char* slash = strrchr(path, '\\\\');
+        const char* base = slash ? (slash + 1) : path;
+        if (_stricmp(base, "uplay_r1_loader64.dll") != 0) {
+            ExitProcess(99);
+        }
+    }
+    return TRUE;
+}
+""",
+        encoding="utf-8",
+    )
+
+    host_cpp = work / "host_game.cpp"
+    host_cpp.write_text(
+        """
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+extern "C" {
+DWORD WINAPI GetFileVersionInfoSizeW(LPCWSTR lptstrFilename, LPDWORD lpdwHandle);
+__declspec(dllimport) int __cdecl UPLAY_Startup(unsigned int id, unsigned int ver, const char* lang);
+__declspec(dllimport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int achId, void* ov);
+__declspec(dllimport) int __cdecl UPLAY_Quit();
+}
+
+int main() {
+    // Verify forwarded system version.dll export works (also triggers synchronous Pass 0 IAT hook!)
+    DWORD dummy = 0;
+    DWORD verSz = GetFileVersionInfoSizeW(L"C:\\\\Windows\\\\System32\\\\kernel32.dll", &dummy);
+    if (verSz == 0) return 10;
+
+    // Also wait boundedly up to 2s for debug log under Windows Defender cold-scan jitter
+    for (int i = 0; i < 80; ++i) {
+        if (GetFileAttributesW(L"uplay_ach_debug.log") != INVALID_FILE_ATTRIBUTES) break;
+        Sleep(25);
+    }
+
+    if (UPLAY_Startup(895, 1, "en-US") != 0) return 11;
+    if (UPLAY_ACH_EarnAchievement(9, nullptr) != 1) return 12;
+    int forwardedCount = UPLAY_Quit();
+    if (forwardedCount != 1) return 13;
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["PATH"] = f"{gpp64.parent};{env.get('PATH', '')}"
+
+    loader_dll = work / "uplay_r1_loader64.dll"
+    implib = work / "libuplay_r1_loader64.a"
+    subprocess.run(
+        [
+            str(gpp64),
+            "-shared",
+            "-O2",
+            "-static",
+            "-static-libgcc",
+            "-static-libstdc++",
+            str(mock_loader_cpp),
+            "-o",
+            str(loader_dll),
+            f"-Wl,--out-implib,{implib}",
+        ],
+        env=env,
+        check=True,
+    )
+
+    host_exe = work / "ACC.exe"
+    subprocess.run(
+        [
+            str(gpp64),
+            "-O2",
+            "-static",
+            "-static-libgcc",
+            "-static-libstdc++",
+            str(host_cpp),
+            str(implib),
+            "-lversion",
+            "-o",
+            str(host_exe),
+        ],
+        env=env,
+        check=True,
+    )
+
+    shutil.copy2(sideload64, work / "version.dll")
+    (work / "uplay_ach_map.ini").write_text(
+        f"[Settings]\nSteamAppId = 311560\nKeyPrefix = ACRogue_Ach_\nWriteGSE = 0\nWriteGoldberg = 0\n"
+        f"CustomJsonDir = {gse_custom}\nDebugLog = 1\n\n[Map]\n9 = ACRogue_Ach_9\n",
+        encoding="utf-8",
+    )
+
+    loader_before = loader_dll.read_bytes()
+    proc = subprocess.run([str(host_exe)], cwd=str(work), timeout=10)
+    assert proc.returncode == 0
+    assert loader_dll.read_bytes() == loader_before
+
+    ach_json = gse_custom / "achievements.json"
+    assert ach_json.is_file()
+    payload = json.loads(ach_json.read_text(encoding="utf-8"))
+    assert payload["ACRogue_Ach_9"]["earned"] is True
+
+    dbg_log = work / "uplay_ach_debug.log"
+    assert dbg_log.is_file()
+    log_text = dbg_log.read_text(encoding="utf-8")
+    assert "Mode=SIDELOAD_IAT(ACC.exe)" in log_text
+    assert "IAT Hook pass [" in log_text and "on ACC.exe" in log_text
+    assert "UPLAY_ACH_EarnAchievement -> RawID=9 | MappedID=9 -> Key=ACRogue_Ach_9" in log_text
+
+    parsed = parse_proxy_log(dbg_log)
+    assert parsed.healthy is True
+    assert parsed.self_dll is not None and parsed.self_dll.lower() == "version.dll"
+    assert parsed.orig_dll == "uplay_r1_loader64.dll"
+    assert "ACRogue_Ach_9 (RawID=9)" in parsed.unlocked_keys

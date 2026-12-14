@@ -124,6 +124,7 @@ from core.pe_detector import (  # noqa: E402
     PROFILE_R1_2011_ORBIT,
     PROFILE_UPC_R2,
     GameFolderInspection,
+    can_sideload_version_iat_hook,
     inspect_game_folder,
     is_ali213_emulator_dll,
     validate_ubiapi_dll,
@@ -133,6 +134,7 @@ from core.proxy_deployer import (  # noqa: E402
     deploy_r1_proxy,
     find_compatible_codex_fallback,
     is_universal_proxy_dll,
+    is_universal_sideload_dll,
     parse_proxy_log,
     rollback_r1_proxy,
 )
@@ -1705,6 +1707,10 @@ class UbisoftAchHubGUI:
             any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
             and (exe_dir / "uplay_ach_map.ini").is_file()
         )
+        sideload_ready = (
+            is_universal_sideload_dll(exe_dir / "version.dll")
+            and (exe_dir / "uplay_ach_map.ini").is_file()
+        )
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
 
         ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
@@ -1720,7 +1726,7 @@ class UbisoftAchHubGUI:
             ali_name, _ali_hits = ali213_hit
             status_line = (
                 f"WARNING: '{ali_name}' is an ALI213 loader (refuses proxy renaming) — "
-                "click 'Rollback Last Setup' then use LumaPlay or a compatible loader (e.g. CODEX)."
+                "click 'Rollback Last Setup' then click Setup to deploy Side-load (version.dll)."
             )
             badge_text = "  WARNING • ALI213 PROXY  "
             badge_bg = THEME["amber_soft"]
@@ -1728,6 +1734,16 @@ class UbisoftAchHubGUI:
             cta_text = "▶   Play Now (ALI213 Warning)"
             cta_bg = THEME["amber"]
             cta_hover = THEME["amber"]
+        elif sideload_ready:
+            status_line = (
+                "Mode: Side-load IAT Hook (version.dll) installed -> writes directly to GSE Saves (ALI213 untouched)"
+            )
+            badge_text = "  READY • SIDE-LOAD HOOK  "
+            badge_bg = THEME["emerald_soft"]
+            badge_fg = "#6EE7B7"
+            cta_text = "▶   Play Now (Side-load Ready)"
+            cta_bg = THEME["emerald"]
+            cta_hover = THEME["emerald_hover"]
         elif proxy_ready:
             status_line = "Mode: Light Proxy installed -> writes directly to GSE Saves"
             badge_text = "  READY • LIGHT PROXY  "
@@ -1756,10 +1772,16 @@ class UbisoftAchHubGUI:
                 f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
             )
         elif ali213_hit is not None:
-            status_line = (
-                "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
-                "-> will install LumaPlay"
-            )
+            if insp.main_exe and can_sideload_version_iat_hook(insp.main_exe)[0]:
+                status_line = (
+                    "Auto Plan: ALI213 loader detected -> will install Side-load IAT Hook "
+                    "(version.dll, keeps ALI213 untouched)"
+                )
+            else:
+                status_line = (
+                    "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
+                    "-> will install LumaPlay"
+                )
         else:
             status_line = "Auto Plan: Click 'Setup & Play Now (Auto)' to configure & launch"
 
@@ -1859,6 +1881,10 @@ class UbisoftAchHubGUI:
             any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
             and (exe_dir / "uplay_ach_map.ini").is_file()
         )
+        sideload_ready = (
+            is_universal_sideload_dll(exe_dir / "version.dll")
+            and (exe_dir / "uplay_ach_map.ini").is_file()
+        )
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
 
         ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
@@ -1896,12 +1922,12 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        if proxy_ready or luma_ready:
+        if proxy_ready or sideload_ready or luma_ready:
             self._setup_and_play_lumaplay()
             self._refresh_quick_play_status()
             return
 
-        # Choose automatically: strict-signature games -> LumaPlay; ALI213 -> LumaPlay (cannot rename);
+        # Choose automatically: strict-signature games -> LumaPlay; ALI213 -> Side-load IAT Hook (version.dll);
         # Orbit / upc_r1 / other cracked / side-detour R1 -> Light Proxy
         strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
         has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
@@ -1910,6 +1936,27 @@ class UbisoftAchHubGUI:
 
         if ali213_hit is not None:
             ali_name, ali_hits = ali213_hit
+            sideload_ok, _sl_info = can_sideload_version_iat_hook(insp.main_exe)
+            if sideload_ok and not strict_sig:
+                self._log_threadsafe(
+                    f"[Quick Play] Detected ALI213 loader '{ali_name}'; deploying Side-load IAT Hook "
+                    "(version.dll) while keeping ALI213 untouched..."
+                )
+                rep = self._one_click_setup_r1_proxy(silent_success=True)
+                if rep is None or rep.dry_run:
+                    self._refresh_quick_play_status()
+                    return
+                try:
+                    proc = self._launch_executable(insp.main_exe, exe_dir)
+                    self._log_threadsafe(
+                        f"[Quick Play] Launched {insp.main_exe.name} via Side-load IAT Hook (version.dll) -> GSE Saves"
+                    )
+                    self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                except OSError as exc:
+                    messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
+                self._refresh_quick_play_status()
+                return
+
             codex_fb = find_compatible_codex_fallback(
                 insp.arch,
                 insp.exe_report.imported_uplay_functions or (),
@@ -2604,15 +2651,18 @@ class UbisoftAchHubGUI:
         for warn in report.warnings:
             self._log_threadsafe(f"[R1 Proxy Setup] Note: {warn}")
 
+        is_sideload = report.deployment_mode == "sideload_version_iat"
+        orig_label = "Original Untouched" if is_sideload else "Original Preserved"
+        dll_label = "Side-load DLL" if is_sideload else "Proxy DLL"
         summary = (
             f"Game: {game['name']}\n"
             f"Arch / Profile: {report.arch} / {report.inspection.profile}\n"
-            f"Proxy DLL: {report.target_loader_path}\n"
-            f"Original Preserved: {report.orig_loader_path}\n"
+            f"{dll_label}: {report.target_loader_path}\n"
+            f"{orig_label}: {report.orig_loader_path}\n"
             f"Map INI: {report.ini_path} (SteamAppId={game.get('steam_appid')})\n"
             f"Output: GSE Saves{' + Goldberg SteamEmu Saves' if write_goldberg else ''}\n"
             f"Backups created: {len(report.backups)}\n"
-            f"Mode: {'DRY RUN (no files changed)' if dry else 'APPLIED'}"
+            f"Mode: {'DRY RUN (no files changed)' if dry else ('APPLIED (Side-load IAT Hook)' if is_sideload else 'APPLIED')}"
         )
         self._log_threadsafe(f"[R1 Proxy Setup] Ready -> launch {report.game_exe}")
         if not silent_success:
@@ -2704,7 +2754,10 @@ class UbisoftAchHubGUI:
                 else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
             )
             proxy_installed = (
-                any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
+                (
+                    any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
+                    or is_universal_sideload_dll(exe_dir / "version.dll")
+                )
                 and (exe_dir / "uplay_ach_map.ini").is_file()
             )
             strict_sig = pre_insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
@@ -2816,7 +2869,10 @@ class UbisoftAchHubGUI:
             if insp.arch == "x64"
             else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
         )
-        proxy_installed = any(is_universal_proxy_dll(base_dir / nm) for nm in loader_candidates)
+        proxy_installed = (
+            any(is_universal_proxy_dll(base_dir / nm) for nm in loader_candidates)
+            or is_universal_sideload_dll(base_dir / "version.dll")
+        )
 
         lp_dir = base_dir / "LumaPlayFiles"
         lp_candidates = [

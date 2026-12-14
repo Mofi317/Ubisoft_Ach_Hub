@@ -749,7 +749,13 @@ extern "C" __declspec(dllimport) void __cdecl TouchDetour();
 extern "C" __declspec(dllimport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int, void*);
 int main() {
     TouchDetour();
-    Sleep(50);
+    for (int i = 0; i < 80; ++i) {
+        if (GetFileAttributesW(L"uplay_ach_debug.log") != INVALID_FILE_ATTRIBUTES) {
+            Sleep(25);
+            break;
+        }
+        Sleep(25);
+    }
     int rc = UPLAY_ACH_EarnAchievement(1, nullptr);
     std::printf("rc=%d\n", rc);
     return (rc == 1077) ? 0 : 3;
