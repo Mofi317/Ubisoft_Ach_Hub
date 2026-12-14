@@ -247,6 +247,37 @@ class TestBetaHardening(unittest.TestCase):
                 ev4 = guard.evaluate("fc3", ["1", "2", "3"])
                 self.assertEqual(ev4.newly_unlocked, ())
 
+    def test_unlock_event_guard_cleared_scope_tombstone_prevents_stale_cache_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "baseline.json"
+            cache = BaselineCache(cache_file)
+            guard = UnlockEventGuard(
+                baseline_cache=cache,
+                reset_confirm_ms=0,
+            )
+            # 1. Successfully seed and persist baseline to disk
+            guard.seed_baseline("ac_rogue", ["1", "2"])
+            self.assertEqual(cache.get_baseline("ac_rogue"), {"1", "2"})
+
+            # 2. Simulate disk failure during report_missing clear
+            with mock.patch(
+                "core.watch_runtime.replace_with_retry",
+                side_effect=PermissionError("Disk locked during clear"),
+            ):
+                with self.assertLogs("core.watch_runtime", level=logging.WARNING) as cm_clr:
+                    cleared = guard.report_missing("ac_rogue")
+                self.assertTrue(cleared)
+                self.assertTrue(any("BaselineCache clear failed" in ln for ln in cm_clr.output))
+                # Disk cache still holds stale {"1", "2"}, but guard MUST return None via _cleared_scopes tombstone!
+                self.assertEqual(cache.get_baseline("ac_rogue"), {"1", "2"})
+                self.assertIsNone(guard._get_baseline_locked("ac_rogue"))
+
+                # 3. evaluate() with the same IDs treats them as first sighting (not suppressed by stale cache!)
+                with self.assertLogs("core.watch_runtime", level=logging.WARNING):
+                    ev = guard.evaluate("ac_rogue", ["1", "2"])
+                self.assertEqual(ev.newly_unlocked, ("1", "2"))
+                self.assertNotIn("ac_rogue", guard._cleared_scopes)
+
     # --- Item 4: Proxy C1, C2, P2 (Watch Dogs + detour), and P1 (host DLL ?CODEX@@YAXXZ) ---
 
     def test_proxy_setup_twice_skips_same_sha_and_rollback_restores_original_loader(self) -> None:

@@ -197,12 +197,15 @@ class UnlockEventGuard:
 
         self._lock = threading.RLock()
         self._memory_baselines: Dict[str, Set[str]] = {}
+        self._cleared_scopes: Set[str] = set()
         self._missing_since: Dict[str, float] = {}
         self._recent_emits: Dict[Tuple[str, str], float] = {}
 
     def _get_baseline_locked(self, scope_key: str) -> Optional[Set[str]]:
         if scope_key in self._memory_baselines:
             return set(self._memory_baselines[scope_key])
+        if scope_key in self._cleared_scopes:
+            return None
         if self.baseline_cache is not None:
             loaded = self.baseline_cache.get_baseline(scope_key)
             if loaded is not None:
@@ -212,6 +215,7 @@ class UnlockEventGuard:
 
     def _save_baseline_locked(self, scope_key: str, ids: Set[str]) -> bool:
         self._memory_baselines[scope_key] = set(ids)
+        self._cleared_scopes.discard(scope_key)
         if self.baseline_cache is not None:
             try:
                 self.baseline_cache.set_baseline(scope_key, ids)
@@ -224,6 +228,7 @@ class UnlockEventGuard:
 
     def _clear_baseline_locked(self, scope_key: str) -> bool:
         self._memory_baselines.pop(scope_key, None)
+        self._cleared_scopes.add(scope_key)
         if self.baseline_cache is not None:
             try:
                 self.baseline_cache.clear_baseline(scope_key)
