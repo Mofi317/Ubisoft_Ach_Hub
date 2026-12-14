@@ -206,8 +206,46 @@ class TestBetaHardening(unittest.TestCase):
                     ev = guard.evaluate("ac_rogue", ["001", "002", "003"])
                 self.assertEqual(ev.newly_unlocked, ("003",))
                 self.assertTrue(any("BaselineCache persistence failed" in ln for ln in cm.output))
-                # Memory baseline inside guard was NOT advanced either while persistence failed
+                # Disk-backed BaselineCache itself was NOT advanced while persistence failed
                 self.assertNotIn("003", cache.get_baseline("ac_rogue") or set())
+
+    def test_unlock_event_guard_updates_in_memory_baseline_preventing_reemit_after_dup_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "baseline.json"
+            cache = BaselineCache(cache_file)
+            fake_now = {"t": 100.0}
+            guard = UnlockEventGuard(
+                baseline_cache=cache,
+                duplicate_window_ms=15000,
+                clock=lambda: fake_now["t"],
+            )
+
+            with mock.patch(
+                "core.watch_runtime.replace_with_retry",
+                side_effect=PermissionError("Persistent disk write lock"),
+            ):
+                # Initial sighting while disk save fails: emits ("1", "2") once, logs warning, updates in-memory baseline
+                with self.assertLogs("core.watch_runtime", level=logging.WARNING) as cm1:
+                    ev1 = guard.evaluate("fc3", ["1", "2"])
+                self.assertEqual(ev1.newly_unlocked, ("1", "2"))
+                self.assertTrue(any("BaselineCache persistence failed" in ln for ln in cm1.output))
+                self.assertIsNone(cache.get_baseline("fc3"))
+
+                # Advance clock well past the 15s duplicate suppression window (+30s)
+                fake_now["t"] += 30.0
+                ev2 = guard.evaluate("fc3", ["1", "2"])
+                self.assertEqual(ev2.newly_unlocked, (), "Must not re-emit old unlocks after dup window expires!")
+
+                # New achievement "3" unlocks while disk save STILL fails: emits ONLY ("3",)
+                with self.assertLogs("core.watch_runtime", level=logging.WARNING) as cm3:
+                    ev3 = guard.evaluate("fc3", ["1", "2", "3"])
+                self.assertEqual(ev3.newly_unlocked, ("3",))
+                self.assertTrue(any("BaselineCache persistence failed" in ln for ln in cm3.output))
+
+                # Advance clock another +30s past duplicate window: "1", "2", and "3" stay suppressed in memory!
+                fake_now["t"] += 30.0
+                ev4 = guard.evaluate("fc3", ["1", "2", "3"])
+                self.assertEqual(ev4.newly_unlocked, ())
 
     # --- Item 4: Proxy C1, C2, P2 (Watch Dogs + detour), and P1 (host DLL ?CODEX@@YAXXZ) ---
 

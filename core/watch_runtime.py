@@ -211,6 +211,7 @@ class UnlockEventGuard:
         return None
 
     def _save_baseline_locked(self, scope_key: str, ids: Set[str]) -> bool:
+        self._memory_baselines[scope_key] = set(ids)
         if self.baseline_cache is not None:
             try:
                 self.baseline_cache.set_baseline(scope_key, ids)
@@ -219,10 +220,10 @@ class UnlockEventGuard:
                 _logger.warning(msg)
                 log_warning(msg)
                 return False
-        self._memory_baselines[scope_key] = set(ids)
         return True
 
     def _clear_baseline_locked(self, scope_key: str) -> bool:
+        self._memory_baselines.pop(scope_key, None)
         if self.baseline_cache is not None:
             try:
                 self.baseline_cache.clear_baseline(scope_key)
@@ -231,7 +232,6 @@ class UnlockEventGuard:
                 _logger.warning(msg)
                 log_warning(msg)
                 return False
-        self._memory_baselines.pop(scope_key, None)
         return True
 
     def _prune_duplicates_locked(self, now: float) -> None:
@@ -342,18 +342,16 @@ class UnlockEventGuard:
             if first_missing is None:
                 self._missing_since[key] = now
                 if self.reset_confirm_ms == 0:
-                    if self._clear_baseline_locked(key):
-                        self._missing_since.pop(key, None)
-                        return True
-                    return False
+                    self._missing_since.pop(key, None)
+                    self._clear_baseline_locked(key)
+                    return True
                 return False
 
             elapsed_ms = (now - first_missing) * 1000.0
             if elapsed_ms >= self.reset_confirm_ms:
-                if self._clear_baseline_locked(key):
-                    self._missing_since.pop(key, None)
-                    return True
-                return False
+                self._missing_since.pop(key, None)
+                self._clear_baseline_locked(key)
+                return True
             return False
 
 
