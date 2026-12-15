@@ -2,10 +2,11 @@ name: CI
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main", "beta", "feat/**"]
     tags: ["v*"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 jobs:
   test:
