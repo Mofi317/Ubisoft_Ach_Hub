@@ -159,3 +159,109 @@ def test_export_diagnostic_bundle_detects_r2_product_id_mismatch_and_foreign_ver
         assert "8888" in summary
         assert "FOREIGN_VERSION_DLL" in summary
         assert "rollback_manifest.json" not in set(zf.namelist())
+    assert list(gse_dir.glob(".diag_probe_*")) == []
+
+
+def test_diagnostics_steamid64_computername_manifest_filtering_last_session_and_line_truncation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    monkeypatch.setenv("USERNAME", "mahamd")
+    monkeypatch.setenv("COMPUTERNAME", "MAHAMD-RIG01")
+
+    # 1. scrub_pii covers SteamID64 and COMPUTERNAME (without turning MAHAMD-RIG01 into <REDACTED>-RIG01)
+    sample = "Host=MAHAMD-RIG01 | SteamUser=76561198012345678 | User=mahamd\n"
+    scrubbed = scrub_pii(sample)
+    assert "<STEAMID64>" in scrubbed
+    assert "76561198012345678" not in scrubbed
+    assert "<COMPUTERNAME>" in scrubbed
+    assert "mahamd-rig01" not in scrubbed.lower()
+    assert "mahamd" not in scrubbed.lower()
+
+    # 2. Selected-game manifest filtering, last-session DB_MISMATCH, and partial leading line drop
+    game_a = tmp_path / "GameA"
+    game_b = tmp_path / "PrivateOtherGameB"
+    game_a.mkdir()
+    game_b.mkdir()
+    (game_a / "ACC.exe").write_bytes(_make_game_exe("x64"))
+
+    manifest_path = tmp_path / "deployment_manifest.json"
+    record_deployment_in_manifest(
+        game_dir=game_a,
+        exe_dir=game_a,
+        game_id="311560",
+        mode="light_proxy",
+        deployed_files=[game_a / "uplay_r1_map.ini"],
+        renamed_originals=[],
+        backups=[],
+        created_files=[],
+        backup_root=tmp_path / "bkp",
+        manifest_path=manifest_path,
+    )
+    record_deployment_in_manifest(
+        game_dir=game_b,
+        exe_dir=game_b,
+        game_id="999999",
+        mode="light_proxy",
+        deployed_files=[game_b / "secret_other_game.dll"],
+        renamed_originals=[],
+        backups=[],
+        created_files=[],
+        backup_root=tmp_path / "bkp",
+        manifest_path=manifest_path,
+    )
+
+    # Craft uplay_ach_debug.log with an OLD stale session (UplayId=7777) followed by a NEW valid session (UplayId=895)
+    (game_a / "uplay_ach_debug.log").write_text(
+        "[2026-12-14 01:00:00][x64] DLL loaded: Self=uplay_r1_loader64.dll | Base=0x1000\n"
+        "[2026-12-14 01:00:01][x64] UPLAY_Startup called -> UplayId=7777 | GameVersion=1\n"
+        "[2026-12-15 02:00:00][x64] DLL loaded: Self=uplay_r1_loader64.dll | Base=0x2000\n"
+        "[2026-12-15 02:00:01][x64] UPLAY_Startup called -> UplayId=895 | GameVersion=1\n",
+        encoding="utf-8",
+    )
+
+    # Craft app_log > 4096 bytes where the exact 4096-byte tail slice lands mid-line inside PARTIAL_FRAGMENT_TOKEN
+    tail_body = ("2026-12-15 [INFO] clean complete log line ok\n") * 88  # 88 * 45 = 3960 bytes
+    partial_victim = "PREFIX_BEFORE_CUT_" + ("X" * 110) + "_PARTIAL_TAIL_SURVIVOR_LEAK\n"
+    full_app_log = ("HEADER_PAD\n" * 30) + partial_victim + tail_body
+    cut_offset = len(full_app_log.encode("utf-8")) - 4096
+    assert cut_offset > len(("HEADER_PAD\n" * 30).encode("utf-8"))
+    app_log = tmp_path / "ubisoft_ach_hub.log"
+    app_log.write_text(full_app_log, encoding="utf-8", newline="\n")
+
+    gse_dir = tmp_path / "gse"
+    gb_dir = tmp_path / "gb"
+    gse_dir.mkdir()
+    gb_dir.mkdir()
+
+    out_zip = tmp_path / "filtered_diag.zip"
+    export_diagnostic_bundle(
+        out_zip,
+        game_entry={"slug": "ac_rogue", "name": "AC Rogue", "steam_appid": "311560", "uplay_ids": ["895", "934"]},
+        game_dir=game_a,
+        app_log_path=app_log,
+        manifest_path=manifest_path,
+        max_log_bytes=4096,
+        gse_saves_root=gse_dir,
+        goldberg_saves_root=gb_dir,
+    )
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        # Manifest filtered strictly to GameA (PrivateOtherGameB not exported!)
+        man_obj = json.loads(zf.read("rollback_manifest.json").decode("utf-8"))
+        assert len(man_obj["games"]) == 1
+        assert "privateothergameb" not in json.dumps(man_obj).lower()
+
+        # Partial leading line after byte cut was dropped cleanly
+        truncated_app = zf.read("ubisoft_ach_hub.log").decode("utf-8")
+        first_two_lines = truncated_app.splitlines()[:2]
+        assert first_two_lines == [
+            "[TRUNCATED TO LAST 4 KB]",
+            "2026-12-15 [INFO] clean complete log line ok",
+        ]
+        assert "PARTIAL_TAIL_SURVIVOR_LEAK" not in truncated_app
+
+        # DB_MISMATCH scanned only the last session (UplayId=895), ignoring stale UplayId=7777
+        summary = zf.read("summary.txt").decode("utf-8")
+        assert "DB_MISMATCH" not in summary

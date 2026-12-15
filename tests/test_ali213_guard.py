@@ -506,12 +506,39 @@ def test_ali213_sideload_backs_up_and_restores_foreign_version_dll(tmp_path: Pat
     assert (game_dir / "version.dll").read_bytes() == foreign_ver
 
 
+def _find_mingw64_gpp() -> Path | None:
+    import shutil
+
+    msys_root = os.environ.get("MSYS2_ROOT", "").strip()
+    candidates: list[Path] = []
+    if msys_root:
+        candidates.extend(
+            [
+                Path(msys_root) / "ucrt64" / "bin" / "g++.exe",
+                Path(msys_root) / "mingw64" / "bin" / "g++.exe",
+            ]
+        )
+    candidates.extend([Path(r"C:\msys64\ucrt64\bin\g++.exe"), Path(r"C:\msys64\mingw64\bin\g++.exe")])
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    which_x64 = shutil.which("x86_64-w64-mingw32-g++")
+    if which_x64 and Path(which_x64).is_file():
+        return Path(which_x64)
+    return None
+
+
 def test_native_sideload64_iat_hook_intercepts_achievement_and_forwards_version_api(tmp_path: Path) -> None:
-    gpp64 = Path(r"C:\msys64\ucrt64\bin\g++.exe")
+    gpp64 = _find_mingw64_gpp()
     repo_root = Path(__file__).resolve().parents[1]
     sideload64 = repo_root / "runtime" / "proxy" / "uplay_r1_sideload64.dll"
-    if os.name != "nt" or not gpp64.is_file() or not sideload64.is_file():
-        pytest.skip("Windows MSYS2 UCRT64 + compiled uplay_r1_sideload64.dll required for native IAT hook test.")
+    require_native = os.environ.get("REQUIRE_NATIVE_TESTS", "").strip().lower() in ("1", "true", "yes")
+    if os.name != "nt" or gpp64 is None or not sideload64.is_file():
+        msg = "Windows MSYS2 UCRT64 + compiled uplay_r1_sideload64.dll required for native IAT hook test."
+        if require_native:
+            pytest.fail(f"REQUIRE_NATIVE_TESTS=1: {msg}")
+        pytest.skip(msg)
+    assert gpp64 is not None
 
     work = tmp_path / "native_iat"
     work.mkdir()

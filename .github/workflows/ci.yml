@@ -35,7 +35,7 @@ jobs:
       - name: Lint (ruff syntax, undefined names & unused imports)
         run: |
           ruff check --select E9,F63,F7,F82 --exclude build,dist,.git .
-          ruff check --select F401 core/atomic_io.py core/diagnostics.py core/version.py core/save_vault.py core/ini_manager.py core/file_deployer.py core/pe_detector.py core/registry_manager.py core/dll_manager.py core/proxy_deployer.py adapters/lumaplay.py main.py tests/test_v101_hardening.py tests/test_v110_reliability.py
+          ruff check --select F401 core/atomic_io.py core/diagnostics.py core/version.py core/save_vault.py core/ini_manager.py core/file_deployer.py core/pe_detector.py core/registry_manager.py core/dll_manager.py core/proxy_deployer.py adapters/lumaplay.py main.py tests/test_v101_hardening.py tests/test_v110_reliability.py tests/test_beta_hardening.py tests/test_ali213_guard.py tests/test_diagnostics.py tests/test_persistent_rollback.py
 
       - name: Run unit & integration tests
         run: python -m pytest -v --timeout=120
@@ -75,16 +75,49 @@ jobs:
         shell: pwsh
         run: .\native_proxy\build_proxies.ps1 -MsysRoot "${{ steps.msys2.outputs.msys2-location }}"
 
+      - name: Run native x86 & x64 proxy and side-load IAT hook integration tests
+        shell: pwsh
+        env:
+          REQUIRE_NATIVE_TESTS: "1"
+          MSYS2_ROOT: "${{ steps.msys2.outputs.msys2-location }}"
+        run: |
+          $env:PATH = "$env:MSYS2_ROOT\mingw32\bin;$env:MSYS2_ROOT\ucrt64\bin;$env:PATH"
+          python -m pytest -q tests/test_beta_hardening.py tests/test_ali213_guard.py
+
       - name: Build clean Public --onedir ZIP
         shell: pwsh
-        run: .\build_exe.ps1 -Mode public
+        env:
+          REQUIRE_NATIVE_TESTS: "1"
+          MSYS2_ROOT: "${{ steps.msys2.outputs.msys2-location }}"
+        run: |
+          $env:PATH = "$env:MSYS2_ROOT\mingw32\bin;$env:MSYS2_ROOT\ucrt64\bin;$env:PATH"
+          .\build_exe.ps1 -Mode public
 
-      - name: Verify Public ZIP structure and SHA256SUMS.txt
+      - name: Verify Public ZIP structure and generate sha256_checksums.txt
         shell: pwsh
         run: |
           $ver = (python -c "from core.version import __version__; print(__version__)").Trim()
           $zipPath = "dist\Ubisoft_Ach_Hub_v${ver}_Public.zip"
           if (-not (Test-Path $zipPath)) { throw "Missing expected Public ZIP: $zipPath" }
           if (-not (Test-Path "dist\SHA256SUMS.txt")) { throw "Missing dist\SHA256SUMS.txt" }
-          Get-Content "dist\SHA256SUMS.txt"
-          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); required = ['uplay_r1_proxy32.dll', 'uplay_r1_proxy64.dll', 'uplay_r2_proxy32.dll', 'uplay_r2_proxy64.dll', 'uplay_r1_sideload32.dll', 'uplay_r1_sideload64.dll']; assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); missing = [d for d in required if not any(n.endswith('/runtime/proxy/' + d) for n in names)]; assert not missing, f'Missing proxy/sideload DLLs in Public ZIP: {missing}'; codex_hits = [n for n in names if 'codex' in n.lower()]; assert not codex_hits, f'Unexpected codex entries in Public ZIP: {codex_hits}'; assert not any('LumaPlay' in n or 'UbiAPI' in n for n in names); print('PUBLIC_ZIP_SMOKE_OK', len(names))"
+          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); required = ['uplay_r1_proxy32.dll', 'uplay_r1_proxy64.dll', 'uplay_r2_proxy32.dll', 'uplay_r2_proxy64.dll', 'uplay_r1_sideload32.dll', 'uplay_r1_sideload64.dll']; assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); missing = [d for d in required if not any(n.endswith('/runtime/proxy/' + d) for n in names)]; assert not missing, f'Missing proxy/sideload DLLs in Public ZIP: {missing}'; codex_hits = [n for n in names if 'codex' in n.lower()]; assert not codex_hits, f'Unexpected codex entries in Public ZIP: {codex_hits}'; luma_files = [n for n in names if 'lumaplay' in n.lower() and not n.endswith('/')]; assert not luma_files, f'Unexpected LumaPlay files in Public ZIP: {luma_files}'; assert not any('lumaplay' in n.lower() or 'ubiapi' in n.lower() for n in names), f'Unexpected LumaPlay/UbiAPI entries in Public ZIP'; print('PUBLIC_ZIP_SMOKE_OK', len(names))"
+          $checksumLines = @()
+          foreach ($item in (Get-ChildItem "runtime\proxy\*.dll" | Sort-Object Name)) {
+            $h = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $checksumLines += "$h  runtime/proxy/$($item.Name)"
+          }
+          $zipItem = Get-Item $zipPath
+          $zipHash = (Get-FileHash -Path $zipItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumLines += "$zipHash  dist/$($zipItem.Name)"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\sha256_checksums.txt"), (($checksumLines -join "`n") + "`n"), $utf8NoBom)
+          Get-Content "dist\sha256_checksums.txt"
+
+      - name: Upload Public Release ZIP and SHA-256 Checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ubisoft_Ach_Hub_Public_Smoke
+          if-no-files-found: error
+          path: |
+            dist/Ubisoft_Ach_Hub_v*_Public.zip
+            dist/sha256_checksums.txt

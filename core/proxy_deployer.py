@@ -960,11 +960,17 @@ def get_deployment_manifest_entry(
 
 
 def remove_deployment_manifest_entry(
-    game_dir: Path | str,
+    game_dir: Optional[Path | str] = None,
     manifest_path: Optional[Path | str] = None,
+    *,
+    canonical_key: Optional[str] = None,
 ) -> bool:
     """Remove a rolled-back game's entry from deployment_manifest.json atomically."""
-    key = canonical_game_dir_key(game_dir)
+    key = str(canonical_key or "").strip()
+    if not key and game_dir is not None:
+        key = canonical_game_dir_key(game_dir)
+    if not key:
+        return False
     manifest = load_deployment_manifest(manifest_path)
     games: Dict[str, Any] = manifest.get("games", {})
     removed = games.pop(key, None) is not None
@@ -975,20 +981,115 @@ def remove_deployment_manifest_entry(
     return removed
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if `path` itself is a symlink or Win32 reparse point (junction)."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return bool(file_attrs & reparse_flag)
+    except OSError:
+        return False
+
+
+def _resolve_contained_game_path(
+    raw_path: Path | str,
+    *,
+    game_dir: Path,
+    exe_dir: Path,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve `raw_path` and verify strict containment inside `exe_dir` or `game_dir`."""
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        return None, "empty path"
+    cand = Path(raw_str)
+    if not cand.is_absolute():
+        cand = exe_dir / cand
+
+    game_norm = os.path.normcase(str(game_dir))
+    cur = cand
+    while cur != cur.parent and os.path.normcase(str(cur)) != game_norm:
+        if _is_reparse_or_symlink(cur):
+            try:
+                link_target = cur.resolve()
+            except OSError as exc:
+                return None, f"unresolvable symlink/junction '{cur}': {exc}"
+            if cur == cand or not link_target.is_relative_to(game_dir):
+                return None, f"symlink/junction '{cur}' is not allowed or escapes '{game_dir}'"
+        cur = cur.parent
+
+    try:
+        resolved = cand.resolve()
+    except OSError as exc:
+        return None, f"cannot resolve '{cand}': {exc}"
+
+    if resolved == game_dir or resolved == exe_dir:
+        return None, f"target '{resolved}' points to directory root instead of a file"
+    if not (resolved.is_relative_to(exe_dir) or resolved.is_relative_to(game_dir)):
+        return None, f"target '{resolved}' escapes game directory '{game_dir}'"
+    return resolved, None
+
+
 def rollback_from_manifest_entry(
     entry: Dict[str, Any],
     *,
     on_log: Optional[LogCallback] = None,
     manifest_path: Optional[Path | str] = None,
+    allowed_backup_root: Optional[Path | str] = None,
 ) -> List[str]:
-    """Execute rollback from a persisted deployment_manifest.json entry."""
+    """Execute rollback from a persisted deployment_manifest.json entry with strict path containment."""
     errors: List[str] = []
+
+    def _warn_reject(msg: str) -> None:
+        _LOGGER.warning("[Manifest Rollback Security] %s", msg)
+        if on_log:
+            on_log(f"[Rollback Security] WARNING: {msg}")
+        errors.append(msg)
+
+    raw_game_dir = str(entry.get("game_dir") or "").strip()
+    if not raw_game_dir:
+        _warn_reject("Rejected manifest rollback: missing 'game_dir' in manifest entry.")
+        return errors
+
+    try:
+        game_dir = Path(raw_game_dir).resolve()
+        raw_exe_dir = str(entry.get("exe_dir") or raw_game_dir).strip()
+        exe_dir = Path(raw_exe_dir).resolve()
+    except OSError as exc:
+        _warn_reject(f"Rejected manifest rollback: invalid game_dir/exe_dir ({exc}).")
+        return errors
+
+    if not exe_dir.is_relative_to(game_dir):
+        _warn_reject(
+            f"Rejected manifest rollback: exe_dir '{exe_dir}' is outside game_dir '{game_dir}'."
+        )
+        return errors
+
     mode = str(entry.get("mode") or "")
     default_bkp = (
         get_writable_data_dir() / "deploy_backups" / ("lumaplay" if mode == "lumaplay" else "r1_proxy")
     )
     bkp_root_raw = str(entry.get("backup_root") or "").strip()
-    bkp_root = Path(bkp_root_raw) if bkp_root_raw else default_bkp
+    try:
+        bkp_root = (Path(bkp_root_raw) if bkp_root_raw else default_bkp).resolve()
+        if allowed_backup_root is not None:
+            allowed_bkp = Path(allowed_backup_root).resolve()
+            bkp_ok = bkp_root.is_relative_to(allowed_bkp)
+        else:
+            allowed_bkp = get_writable_data_dir().resolve()
+            bkp_ok = (bkp_root != allowed_bkp) and bkp_root.is_relative_to(allowed_bkp)
+    except OSError as exc:
+        _warn_reject(f"Rejected manifest rollback: invalid backup_root ({exc}).")
+        return errors
+
+    if not bkp_ok:
+        _warn_reject(
+            f"Rejected manifest rollback: backup_root '{bkp_root}' violates containment under '{allowed_bkp}'."
+        )
+        return errors
+
     deployer = FileDeployer(
         backup_root=bkp_root,
         enforce_restrictions=False,
@@ -999,31 +1100,101 @@ def rollback_from_manifest_entry(
     for b_dict in reversed(raw_backups):
         if not isinstance(b_dict, dict):
             continue
-        bid = str(b_dict.get("backup_id") or "")
-        orig_p = str(b_dict.get("original_path") or "")
-        bak_p = Path(str(b_dict.get("backup_path") or ""))
-        if mode != "lumaplay" and bak_p.is_file() and (
-            is_universal_proxy_dll(bak_p) or is_universal_sideload_dll(bak_p)
+        bid = str(b_dict.get("backup_id") or "").strip()
+        orig_p_raw = str(b_dict.get("original_path") or "").strip()
+        bak_p_raw = str(b_dict.get("backup_path") or "").strip()
+
+        safe_orig_p, orig_err = _resolve_contained_game_path(
+            orig_p_raw, game_dir=game_dir, exe_dir=exe_dir
+        )
+        if safe_orig_p is None:
+            _warn_reject(f"Blocked out-of-bounds backup restore target '{orig_p_raw}': {orig_err}")
+            continue
+
+        if bak_p_raw:
+            try:
+                bak_resolved = Path(bak_p_raw).resolve()
+            except OSError as exc:
+                _warn_reject(f"Blocked invalid backup_path '{bak_p_raw}': {exc}")
+                continue
+            if bak_resolved == bkp_root or not bak_resolved.is_relative_to(bkp_root):
+                _warn_reject(
+                    f"Blocked out-of-root backup_path '{bak_p_raw}' (outside '{bkp_root}')."
+                )
+                continue
+        else:
+            bak_resolved = Path()
+
+        stored_entry = deployer.get_backup(bid) if bid else None
+        if stored_entry is not None:
+            stored_orig, st_err = _resolve_contained_game_path(
+                stored_entry.original_path, game_dir=game_dir, exe_dir=exe_dir
+            )
+            if stored_orig is None:
+                _warn_reject(
+                    f"Blocked tampered backup manifest original_path '{stored_entry.original_path}': {st_err}"
+                )
+                continue
+            try:
+                stored_bak = Path(stored_entry.backup_path).resolve()
+            except OSError as exc:
+                _warn_reject(f"Blocked unreadable stored backup_path for '{bid}': {exc}")
+                continue
+            if stored_bak == bkp_root or not stored_bak.is_relative_to(bkp_root):
+                _warn_reject(
+                    f"Blocked stored backup_path '{stored_bak}' escaping backup_root '{bkp_root}'."
+                )
+                continue
+            bak_check_path = stored_bak
+        else:
+            bak_check_path = bak_resolved
+
+        if mode != "lumaplay" and bak_check_path.is_file() and (
+            is_universal_proxy_dll(bak_check_path) or is_universal_sideload_dll(bak_check_path)
         ):
             continue
         try:
-            res = deployer.restore_backup(bid, confirmed=True)
+            res = deployer.restore_backup(bid, dest_override=safe_orig_p, confirmed=True)
             if res.status != "completed":
-                errors.append(f"Restore failed for {orig_p}: {res.message}")
+                errors.append(f"Restore failed for {safe_orig_p}: {res.message}")
         except Exception as exc:
-            errors.append(f"Restore error for {orig_p} ({bid}): {exc}")
+            errors.append(f"Restore error for {safe_orig_p} ({bid}): {exc}")
 
     # Defensive restore from renamed_originals if proxy loader is still present on disk
-    exe_dir = Path(str(entry.get("exe_dir") or entry.get("game_dir") or ""))
     for pair in entry.get("renamed_originals") or []:
         if not isinstance(pair, dict):
             continue
-        orig_name = str(pair.get("orig_name") or "")
-        renamed_name = str(pair.get("renamed_name") or "")
+        orig_name = str(pair.get("orig_name") or "").strip()
+        renamed_name = str(pair.get("renamed_name") or "").strip()
         if not orig_name or not renamed_name:
             continue
-        orig_p = exe_dir / orig_name
-        renamed_p = exe_dir / renamed_name
+        if (
+            Path(orig_name).name != orig_name
+            or orig_name in (".", "..")
+            or "/" in orig_name
+            or "\\" in orig_name
+            or ":" in orig_name
+            or Path(renamed_name).name != renamed_name
+            or renamed_name in (".", "..")
+            or "/" in renamed_name
+            or "\\" in renamed_name
+            or ":" in renamed_name
+        ):
+            _warn_reject(
+                f"Blocked traversal in renamed_originals ({orig_name!r} <-> {renamed_name!r})."
+            )
+            continue
+        orig_p, orig_err = _resolve_contained_game_path(
+            exe_dir / orig_name, game_dir=game_dir, exe_dir=exe_dir
+        )
+        renamed_p, ren_err = _resolve_contained_game_path(
+            exe_dir / renamed_name, game_dir=game_dir, exe_dir=exe_dir
+        )
+        if orig_p is None or renamed_p is None:
+            _warn_reject(
+                f"Blocked out-of-bounds renamed_originals ({orig_err or ren_err})."
+            )
+            continue
         if is_universal_proxy_dll(orig_p) and renamed_p.is_file() and not is_universal_proxy_dll(renamed_p):
             res = deployer.deploy_file(
                 renamed_p,
@@ -1037,19 +1208,30 @@ def rollback_from_manifest_entry(
                 errors.append(f"Fallback restore failed for {orig_p}: {res.message}")
 
     for created_raw in reversed(entry.get("created_files") or []):
-        cp = Path(str(created_raw))
-        if cp.exists():
+        safe_cp, cp_err = _resolve_contained_game_path(
+            str(created_raw), game_dir=game_dir, exe_dir=exe_dir
+        )
+        if safe_cp is None:
+            _warn_reject(f"Blocked out-of-bounds created_files deletion '{created_raw}': {cp_err}")
+            continue
+        if safe_cp.exists():
             # Safety invariant: never unlink version.dll unless it is ours
-            if cp.name.lower() == "version.dll" and not is_universal_sideload_dll(cp):
+            if safe_cp.name.lower() == "version.dll" and not is_universal_sideload_dll(safe_cp):
                 continue
             try:
-                os.chmod(cp, stat.S_IWRITE | stat.S_IREAD)
-                cp.unlink()
+                os.chmod(safe_cp, stat.S_IWRITE | stat.S_IREAD)
+                safe_cp.unlink()
             except OSError as exc:
-                errors.append(f"Failed to remove {cp}: {exc}")
+                errors.append(f"Failed to remove {safe_cp}: {exc}")
 
-    if not errors and entry.get("game_dir"):
-        remove_deployment_manifest_entry(entry["game_dir"], manifest_path=manifest_path)
+    if not errors:
+        pref_key = str(entry.get("canonical_key") or "").strip()
+        if pref_key or entry.get("game_dir"):
+            remove_deployment_manifest_entry(
+                entry.get("game_dir"),
+                manifest_path=manifest_path,
+                canonical_key=pref_key or None,
+            )
     return errors
 
 
@@ -1062,6 +1244,7 @@ class OnDiskRollbackPlan:
     restore_pairs: List[Tuple[Path, Path]] = field(default_factory=list)  # (renamed_orig, target_loader)
     delete_files: List[Path] = field(default_factory=list)
     descriptions: List[str] = field(default_factory=list)
+    has_sideload_version: bool = False
 
 
 def plan_ondisk_smart_rollback(
@@ -1079,6 +1262,7 @@ def plan_ondisk_smart_rollback(
     restore_pairs: List[Tuple[Path, Path]] = []
     delete_files: List[Path] = []
     descriptions: List[str] = []
+    has_sideload_version = False
 
     seen_targets: set[str] = set()
     for loader_name, orig_name in _PROXY_RENAME_PAIRS:
@@ -1095,8 +1279,13 @@ def plan_ondisk_smart_rollback(
 
     version_p = exe_dir / "version.dll"
     if version_p.is_file() and is_universal_sideload_dll(version_p):
+        has_sideload_version = True
         delete_files.append(version_p)
-        descriptions.append("Remove our Side-load IAT Hook version.dll")
+        descriptions.append(
+            "Remove our Side-load IAT Hook version.dll "
+            "(Note: without a manifest record, any previously backed-up foreign version.dll "
+            "such as ASI Loader / ReShade will NOT be restored automatically; check deploy_backups/r1_proxy if you had one)"
+        )
 
     if not restore_pairs and not delete_files:
         return None
@@ -1112,6 +1301,7 @@ def plan_ondisk_smart_rollback(
         restore_pairs=restore_pairs,
         delete_files=delete_files,
         descriptions=descriptions,
+        has_sideload_version=has_sideload_version,
     )
 
 
@@ -1158,6 +1348,77 @@ def execute_ondisk_smart_rollback(
                     errors.append(f"Failed to remove {del_p}: {exc}")
 
     return errors
+
+
+@dataclass
+class RollbackResolution:
+    """Deterministic 4-step rollback resolution across Session, Exact Manifest, On-Disk, and Last-Game."""
+
+    tier: str  # "session_proxy" | "session_lumaplay" | "manifest_exact" | "ondisk_smart" | "manifest_last_fallback" | "none"
+    session_report: Any = None
+    manifest_entry: Optional[Dict[str, Any]] = None
+    ondisk_plan: Optional[OnDiskRollbackPlan] = None
+
+
+def resolve_rollback_target(
+    selected_dir: Optional[Path | str],
+    *,
+    last_proxy_deploy: Any = None,
+    last_lumaplay_deploy: Any = None,
+    main_exe: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+) -> RollbackResolution:
+    """Resolve rollback target in strict priority order:
+    1) Tier 1: In-memory session record matching `selected_dir` (or last session if `selected_dir` is None)
+    2) Tier 2: Exact persistent manifest match for `selected_dir` (`allow_last_fallback=False`)
+    3) Tier 3: On-disk smart fallback on `selected_dir` (`plan_ondisk_smart_rollback`)
+    4) Fallback: Last-game persistent manifest entry (`allow_last_fallback=True`) ONLY when `selected_dir`
+       is None or after Tier 3 found nothing on `selected_dir`.
+    """
+    sel_path: Optional[Path] = None
+    if selected_dir is not None and str(selected_dir).strip():
+        cand = Path(selected_dir)
+        if cand.is_dir():
+            sel_path = cand
+    selected_key = canonical_game_dir_key(sel_path) if sel_path is not None else ""
+
+    # 1. Tier 1 (Session)
+    if last_proxy_deploy is not None:
+        sess_key = canonical_game_dir_key(last_proxy_deploy.game_dir)
+        if not selected_key or selected_key == sess_key:
+            return RollbackResolution(tier="session_proxy", session_report=last_proxy_deploy)
+
+    if last_lumaplay_deploy is not None:
+        sess_key = canonical_game_dir_key(last_lumaplay_deploy.game_dir)
+        if not selected_key or selected_key == sess_key:
+            return RollbackResolution(tier="session_lumaplay", session_report=last_lumaplay_deploy)
+
+    # 2. Tier 2 (Exact Manifest Match)
+    if sel_path is not None:
+        exact_entry, _ = get_deployment_manifest_entry(
+            sel_path,
+            allow_last_fallback=False,
+            manifest_path=manifest_path,
+        )
+        if exact_entry is not None:
+            return RollbackResolution(tier="manifest_exact", manifest_entry=exact_entry)
+
+    # 3. Tier 3 (On-Disk Smart Fallback on selected_dir)
+    if sel_path is not None:
+        plan = plan_ondisk_smart_rollback(sel_path, main_exe=main_exe)
+        if plan is not None:
+            return RollbackResolution(tier="ondisk_smart", ondisk_plan=plan)
+
+    # 4. Last-Game Manifest Fallback (only when selected_dir is None or Tier 3 found nothing)
+    last_entry, _ = get_deployment_manifest_entry(
+        None,
+        allow_last_fallback=True,
+        manifest_path=manifest_path,
+    )
+    if last_entry is not None:
+        return RollbackResolution(tier="manifest_last_fallback", manifest_entry=last_entry)
+
+    return RollbackResolution(tier="none")
 
 
 # --- Unified Quick Play Decision Helper (Single Source of Truth for UI & Diagnostics) ---
@@ -1303,33 +1564,11 @@ def resolve_quick_play_plan(
             ali213_hit=ali213_hit,
         )
 
-    if profile == PROFILE_R1_2011_ORBIT:
-        return QuickPlayPlan(
-            action="setup_r1_proxy_orbit",
-            status_line="Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)",
-            badge_text="  NEEDS SETUP  ",
-            badge_tone="sky",
-            cta_text="▶   Setup & Play Now (Auto)",
-            ali213_hit=ali213_hit,
-        )
-
-    if insp.side_loaded_detours:
-        return QuickPlayPlan(
-            action="setup_r1_proxy_detour",
-            status_line=(
-                f"Auto Plan: Will install Light R1 Proxy "
-                f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
-            ),
-            badge_text="  NEEDS SETUP  ",
-            badge_tone="sky",
-            cta_text="▶   Setup & Play Now (Auto)",
-            ali213_hit=ali213_hit,
-        )
-
     has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
     has_cracked_loader = any(not fl.is_clean_original for fl in insp.folder_loaders)
     req_fns = (insp.exe_report.imported_uplay_functions or ()) if insp.exe_report else ()
 
+    # Evaluate ALI213 before Orbit / side-loaded detour branches to match deploy_r1_proxy() precedence
     if ali213_hit is not None:
         ali_name, _ali_hits = ali213_hit
         p_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
@@ -1393,6 +1632,29 @@ def resolve_quick_play_plan(
             badge_text="  WARNING • ALI213 BLOCKED  ",
             badge_tone="amber",
             cta_text="▶   ALI213 Not Supported",
+            ali213_hit=ali213_hit,
+        )
+
+    if profile == PROFILE_R1_2011_ORBIT:
+        return QuickPlayPlan(
+            action="setup_r1_proxy_orbit",
+            status_line="Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)",
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+            ali213_hit=ali213_hit,
+        )
+
+    if insp.side_loaded_detours:
+        return QuickPlayPlan(
+            action="setup_r1_proxy_detour",
+            status_line=(
+                f"Auto Plan: Will install Light R1 Proxy "
+                f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
+            ),
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
             ali213_hit=ali213_hit,
         )
 

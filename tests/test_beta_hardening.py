@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import tempfile
 import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
+from typing import Optional, Tuple
 from unittest import mock
 
 import main as app_main
@@ -40,6 +43,51 @@ class _ObservableRunningSet(set):
             self._hook_fired = True
             hook = self.after_first_discard
             hook()
+
+
+def _require_native_tests() -> bool:
+    return os.environ.get("REQUIRE_NATIVE_TESTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _find_mingw32_gpp() -> Optional[Path]:
+    """Discover 32-bit MinGW g++ portably across GitHub Actions (setup-msys2) and local MSYS2."""
+    which_i686 = shutil.which("i686-w64-mingw32-g++")
+    if which_i686:
+        p = Path(which_i686)
+        if p.is_file():
+            return p
+    candidates = []
+    msys_root = os.environ.get("MSYS2_ROOT", "").strip()
+    if msys_root:
+        candidates.append(Path(msys_root) / "mingw32" / "bin" / "g++.exe")
+        candidates.append(Path(msys_root) / "mingw32" / "bin" / "i686-w64-mingw32-g++.exe")
+    candidates.append(Path(r"C:\msys64\mingw32\bin\g++.exe"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_mingw64_tools() -> Optional[Tuple[Path, Path]]:
+    """Discover 64-bit MinGW g++ and dlltool portably across GitHub Actions (setup-msys2) and local MSYS2."""
+    roots = []
+    msys_root = os.environ.get("MSYS2_ROOT", "").strip()
+    if msys_root:
+        roots.extend([Path(msys_root) / "ucrt64" / "bin", Path(msys_root) / "mingw64" / "bin"])
+    roots.extend([Path(r"C:\msys64\ucrt64\bin"), Path(r"C:\msys64\mingw64\bin")])
+    for rdir in roots:
+        gpp = rdir / "g++.exe"
+        dlltool = rdir / "dlltool.exe"
+        if gpp.is_file() and dlltool.is_file():
+            return gpp, dlltool
+    which_x64 = shutil.which("x86_64-w64-mingw32-g++")
+    if which_x64:
+        gpp = Path(which_x64)
+        cand_dt = gpp.parent / "dlltool.exe"
+        which_dt = str(cand_dt) if cand_dt.is_file() else (shutil.which("x86_64-w64-mingw32-dlltool") or shutil.which("dlltool"))
+        if gpp.is_file() and which_dt and Path(which_dt).is_file():
+            return gpp, Path(which_dt)
+    return None
 
 
 class TestBetaHardening(unittest.TestCase):
@@ -512,14 +560,13 @@ class TestBetaHardening(unittest.TestCase):
 
     # --- Native C++ Proxy Tests (N1 Re-entrancy, BOM/Quarantine, Atomic Reclaim, Early Log) ---
 
-    @unittest.skipUnless(
-        (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r1_proxy64.dll").is_file()
-        and (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r2_proxy64.dll").is_file(),
-        "Compiled x64 native proxy DLLs not present (gitignored on cloud CI)",
-    )
+    def _skip_or_fail_native(self, reason: str) -> None:
+        if _require_native_tests():
+            self.fail(f"REQUIRE_NATIVE_TESTS=1: {reason}")
+        self.skipTest(reason)
+
     def test_native_proxies_early_log_bom_and_corrupt_json_quarantine(self) -> None:
         import json
-        import shutil
         import subprocess
         import sys
         from core.proxy_deployer import parse_proxy_log
@@ -527,6 +574,8 @@ class TestBetaHardening(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         r1_proxy = repo_root / "runtime" / "proxy" / "uplay_r1_proxy64.dll"
         r2_proxy = repo_root / "runtime" / "proxy" / "uplay_r2_proxy64.dll"
+        if not (r1_proxy.is_file() and r2_proxy.is_file()):
+            self._skip_or_fail_native("Compiled x64 native proxy DLLs not present")
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "ألعاب_اختبار"
@@ -628,23 +677,21 @@ class TestBetaHardening(unittest.TestCase):
             self.assertIn("Reclaim pass [1/PostLoader] completed:", r2_log)
             self.assertIn("Reclaim pass [2/Deferred150ms] completed:", r2_log)
 
-    @unittest.skipUnless(
-        (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r1_proxy64.dll").is_file()
-        and Path(r"C:\msys64\ucrt64\bin\g++.exe").is_file(),
-        "Requires compiled uplay_r1_proxy64.dll and local MSYS2 UCRT64 g++",
-    )
     def test_native_proxy_reentrancy_guard_routes_to_orig_without_stack_overflow(self) -> None:
         import json
-        import os
-        import shutil
         import subprocess
 
         repo_root = Path(__file__).resolve().parent.parent
         r1_proxy = repo_root / "runtime" / "proxy" / "uplay_r1_proxy64.dll"
-        gpp = r"C:\msys64\ucrt64\bin\g++.exe"
-        dlltool = r"C:\msys64\ucrt64\bin\dlltool.exe"
+        tools64 = _find_mingw64_tools()
+        if not r1_proxy.is_file() or tools64 is None:
+            self._skip_or_fail_native("Requires compiled uplay_r1_proxy64.dll and MSYS2 UCRT64/MinGW64 g++ + dlltool")
+        assert tools64 is not None
+        gpp_path, dlltool_path = tools64
+        gpp = str(gpp_path)
+        dlltool = str(dlltool_path)
         env = os.environ.copy()
-        env["PATH"] = r"C:\msys64\ucrt64\bin;" + env["PATH"]
+        env["PATH"] = f"{gpp_path.parent};{env.get('PATH', '')}"
 
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
@@ -797,17 +844,14 @@ int main() {
 
     def test_sideload32_pe32_exports_deploy_rollback_and_live_x86_iat_hook(self) -> None:
         import json
-        import os
-        import shutil
         import subprocess
         from core.pe_detector import PE_MACHINE_X86, parse_pe
-        from core.proxy_deployer import deploy_r1_proxy, rollback_r1_proxy
         from tests.test_pe_detector import _build_synthetic_pe
 
         repo_root = Path(__file__).resolve().parent.parent
         sideload32 = repo_root / "runtime" / "proxy" / "uplay_r1_sideload32.dll"
         if not sideload32.is_file():
-            self.skipTest("Requires compiled runtime/proxy/uplay_r1_sideload32.dll")
+            self._skip_or_fail_native("Requires compiled runtime/proxy/uplay_r1_sideload32.dll")
 
         pe = parse_pe(sideload32)
         self.assertTrue(pe.is_pe)
@@ -870,9 +914,14 @@ int main() {
             self.assertFalse((gdir / "version.dll").exists())
             self.assertEqual((gdir / "uplay_r1_loader.dll").read_bytes(), ali32)
 
-            # Live x86 IAT hook integration harness with MinGW32 g++
-            gpp32 = Path(r"C:\msys64\mingw32\bin\g++.exe")
-            if os.name == "nt" and gpp32.is_file():
+            # Live x86 IAT hook integration harness with MinGW32 g++ (portable across local & CI setup-msys2)
+            gpp32 = _find_mingw32_gpp()
+            if os.name != "nt" or gpp32 is None:
+                self._skip_or_fail_native(
+                    "Requires Windows + MinGW32 g++ (i686-w64-mingw32-g++) for live x86 IAT hook harness"
+                )
+            assert gpp32 is not None
+            if True:
                 work = troot / "x86_live"
                 work.mkdir()
                 out_gse = troot / "gse32"
@@ -967,6 +1016,16 @@ int main() {
                 self.assertEqual(res32.returncode, 0)
                 ach32 = json.loads((out_gse / "achievements.json").read_text(encoding="utf-8"))
                 self.assertTrue(ach32["Test32_Ach_5"]["earned"])
+
+    def test_require_native_tests_env_fails_instead_of_skipping(self) -> None:
+        with mock.patch.dict(os.environ, {"REQUIRE_NATIVE_TESTS": "1"}):
+            self.assertTrue(_require_native_tests())
+            with self.assertRaises(AssertionError):
+                self._skip_or_fail_native("missing binary test")
+        with mock.patch.dict(os.environ, {"REQUIRE_NATIVE_TESTS": "0"}):
+            self.assertFalse(_require_native_tests())
+            with self.assertRaises(unittest.SkipTest):
+                self._skip_or_fail_native("optional skip test")
 
 
 if __name__ == "__main__":

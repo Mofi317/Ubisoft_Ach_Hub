@@ -1,7 +1,7 @@
 # Build `--onedir` standalone release package(s) via PyInstaller and zip into dist/
 # Usage:
-#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO.zip)
-#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Public.zip)
+#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Full_AIO.zip)
+#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Public.zip)
 #   .\build_exe.ps1 -Mode both     -> builds both Full AIO and Public ZIPs + dist\SHA256SUMS.txt
 param(
     [ValidateSet("full", "public", "both")]
@@ -105,6 +105,7 @@ For troubleshooting, click "Export Bug Report" or "App Log" in the app header, o
 System & Side-load Notes:
 - UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
 - Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
+- Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     } else {
         # Clean Public Release: ONLY open-source metadata, R1/R2 proxies, and our dynamic x86 loader
@@ -131,7 +132,7 @@ System & Side-load Notes:
         if (Test-Path $dynLoader) {
             Copy-Item -Path $dynLoader -Destination (Join-Path $dstR1x86 "uplay_r1_loader_dynamic_all.dll") -Force
         }
-        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64", "lumaplay\x86", "lumaplay\x64")) {
+        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64")) {
             New-Item -ItemType Directory -Path (Join-Path $dstRuntime $emptySub) -Force | Out-Null
         }
 
@@ -153,6 +154,7 @@ For troubleshooting, click "Export Bug Report" or "App Log" in the app header, o
 System & Side-load Notes:
 - UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
 - Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
+- Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     }
 

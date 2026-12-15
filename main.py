@@ -120,25 +120,25 @@ from core.mapper import (  # noqa: E402
 )
 from core.pe_detector import (  # noqa: E402
     PROFILE_R1_2011_ORBIT,
+    PROFILE_UPC_R2,
     GameFolderInspection,
     can_sideload_version_iat_hook,
     inspect_game_folder,
     validate_ubiapi_dll,
 )
 from core.proxy_deployer import (  # noqa: E402
+    DEFAULT_PROXY_RUNTIME_DIR,
     ProxyDeploymentReport,
-    canonical_game_dir_key,
     deploy_r1_proxy,
     detect_ali213_in_inspection,
     execute_ondisk_smart_rollback,
-    get_deployment_manifest_entry,
     is_universal_proxy_dll,
     is_universal_sideload_dll,
     parse_proxy_log,
-    plan_ondisk_smart_rollback,
     record_deployment_in_manifest,
     remove_deployment_manifest_entry,
     resolve_quick_play_plan,
+    resolve_rollback_target,
     rollback_from_manifest_entry,
     rollback_r1_proxy,
 )
@@ -2531,8 +2531,14 @@ class UbisoftAchHubGUI:
         pre_exe_dir = pre_insp.main_exe.parent if pre_insp.main_exe else gdir
         if not dry and pre_insp.main_exe and detect_ali213_in_inspection(pre_insp, pre_exe_dir) is not None:
             ver_p = pre_exe_dir / "version.dll"
+            sideload_bin = DEFAULT_PROXY_RUNTIME_DIR / (
+                "uplay_r1_sideload64.dll" if pre_insp.arch == "x64" else "uplay_r1_sideload32.dll"
+            )
             if (
-                ver_p.is_file()
+                pre_insp.profile != PROFILE_UPC_R2
+                and pre_insp.arch in ("x86", "x64")
+                and sideload_bin.is_file()
+                and ver_p.is_file()
                 and not is_universal_sideload_dll(ver_p)
                 and can_sideload_version_iat_hook(pre_insp.main_exe)[0]
             ):
@@ -2543,7 +2549,8 @@ class UbisoftAchHubGUI:
                     "Installing Side-load IAT Hook will back up your existing 'version.dll' and "
                     "temporarily disable that tool while Side-load mode is active (our version.dll "
                     "forwards only to System32\\version.dll).\n\n"
-                    "Clicking 'Rollback Last Setup' later will restore your original 'version.dll'.\n\n"
+                    "Clicking 'Rollback Last Setup' later will restore your original 'version.dll' "
+                    "from the persistent manifest/backup.\n\n"
                     "Continue with Side-load installation?",
                 )
                 if not proceed:
@@ -2761,66 +2768,61 @@ class UbisoftAchHubGUI:
     def _rollback_lumaplay_setup(self) -> None:
         raw_dir = self.game_dir_var.get().strip()
         selected_dir = Path(raw_dir) if raw_dir and Path(raw_dir).is_dir() else None
-        selected_key = canonical_game_dir_key(selected_dir) if selected_dir else ""
+        resolved_exe = self._resolve_main_exe_for_game(selected_dir) if selected_dir is not None else None
 
-        # Tier 1: In-memory session record matching currently selected game_dir (or last session if none selected)
-        if self._last_proxy_deploy is not None:
-            sess_key = canonical_game_dir_key(self._last_proxy_deploy.game_dir)
-            if not selected_key or selected_key == sess_key:
-                if not messagebox.askyesno(
-                    "Rollback Light Proxy / Side-load Setup",
-                    f"Restore original loader and remove Hub setup files in:\n{self._last_proxy_deploy.game_dir}?",
-                ):
-                    return
-                errors = rollback_r1_proxy(self._last_proxy_deploy, on_log=self._log_threadsafe)
-                if errors:
-                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
-                else:
-                    self._log_threadsafe("[Rollback] Restored original files cleanly (Session Tier 1).")
-                    self._last_proxy_deploy = None
-                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
-                self._refresh_quick_play_status()
-                return
-
-        if self._last_lumaplay_deploy is not None:
-            sess_key = canonical_game_dir_key(self._last_lumaplay_deploy.game_dir)
-            if not selected_key or selected_key == sess_key:
-                if not messagebox.askyesno(
-                    "Rollback LumaPlay Setup",
-                    f"Restore backed-up files and remove newly created LumaPlay files in:\n{self._last_lumaplay_deploy.game_dir}?",
-                ):
-                    return
-                errors = rollback_lumaplay_deployment(self._last_lumaplay_deploy, on_log=self._log_threadsafe)
-                if errors:
-                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
-                else:
-                    remove_deployment_manifest_entry(self._last_lumaplay_deploy.game_dir)
-                    self._log_threadsafe("[LumaPlay Rollback] Restored original files cleanly (Session Tier 1).")
-                    self._last_lumaplay_deploy = None
-                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
-                self._refresh_quick_play_status()
-                return
-
-        # Tier 2: Persistent Atomic Manifest (deployment_manifest.json)
-        manifest_entry, used_last_fallback = get_deployment_manifest_entry(
+        resolution = resolve_rollback_target(
             selected_dir,
-            allow_last_fallback=True,
+            last_proxy_deploy=self._last_proxy_deploy,
+            last_lumaplay_deploy=self._last_lumaplay_deploy,
+            main_exe=resolved_exe,
         )
-        if manifest_entry is not None:
+
+        # 1. Tier 1 (Session)
+        if resolution.tier == "session_proxy" and resolution.session_report is not None:
+            rep = resolution.session_report
+            if not messagebox.askyesno(
+                "Rollback Light Proxy / Side-load Setup",
+                f"Restore original loader and remove Hub setup files in:\n{rep.game_dir}?",
+            ):
+                return
+            errors = rollback_r1_proxy(rep, on_log=self._log_threadsafe)
+            if errors:
+                messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+            else:
+                self._log_threadsafe("[Rollback] Restored original files cleanly (Session Tier 1).")
+                self._last_proxy_deploy = None
+                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            self._refresh_quick_play_status()
+            return
+
+        if resolution.tier == "session_lumaplay" and resolution.session_report is not None:
+            rep = resolution.session_report
+            if not messagebox.askyesno(
+                "Rollback LumaPlay Setup",
+                f"Restore backed-up files and remove newly created LumaPlay files in:\n{rep.game_dir}?",
+            ):
+                return
+            errors = rollback_lumaplay_deployment(rep, on_log=self._log_threadsafe)
+            if errors:
+                messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+            else:
+                remove_deployment_manifest_entry(rep.game_dir)
+                self._log_threadsafe("[LumaPlay Rollback] Restored original files cleanly (Session Tier 1).")
+                self._last_lumaplay_deploy = None
+                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            self._refresh_quick_play_status()
+            return
+
+        # 2. Tier 2 (Exact Persistent Manifest Match)
+        if resolution.tier == "manifest_exact" and resolution.manifest_entry is not None:
+            manifest_entry = resolution.manifest_entry
             target_dir_str = str(manifest_entry.get("game_dir") or "")
             mode_label = str(manifest_entry.get("mode") or "setup")
-            if used_last_fallback:
-                prompt = (
-                    "No setup record matched the currently selected folder, but a previous setup "
-                    f"({mode_label}) was found in persistent history for:\n{target_dir_str}\n\n"
-                    "Roll back that game folder now?"
-                )
-            else:
-                prompt = (
-                    f"Found persistent {mode_label} setup record from {manifest_entry.get('timestamp', '?')} for:\n"
-                    f"{target_dir_str}\n\n"
-                    "Restore original files and remove Hub setup files?"
-                )
+            prompt = (
+                f"Found persistent {mode_label} setup record from {manifest_entry.get('timestamp', '?')} for:\n"
+                f"{target_dir_str}\n\n"
+                "Restore original files and remove Hub setup files?"
+            )
             if not messagebox.askyesno("Rollback Setup (Persistent Manifest)", prompt):
                 return
             errors = rollback_from_manifest_entry(manifest_entry, on_log=self._log_threadsafe)
@@ -2832,29 +2834,56 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        # Tier 3: Safe On-Disk Smart Fallback
-        if selected_dir is not None:
-            plan = plan_ondisk_smart_rollback(
-                selected_dir,
-                main_exe=self._resolve_main_exe_for_game(selected_dir),
-            )
-            if plan is not None:
-                actions_bullet = "\n".join(f"- {d}" for d in plan.descriptions)
-                if not messagebox.askyesno(
-                    "Smart On-Disk Rollback (No Manifest Found)",
-                    f"Detected Hub setup files on disk in:\n{plan.exe_dir}\n\n"
-                    f"The following restore actions will be performed:\n{actions_bullet}\n\n"
-                    "Continue?",
-                ):
-                    return
-                errors = execute_ondisk_smart_rollback(plan, on_log=self._log_threadsafe)
-                if errors:
-                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
-                else:
-                    self._log_threadsafe(f"[Rollback] On-disk smart rollback completed for {plan.exe_dir} (Tier 3).")
-                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
-                self._refresh_quick_play_status()
+        # 3. Tier 3 (Safe On-Disk Smart Fallback on selected_dir)
+        if resolution.tier == "ondisk_smart" and resolution.ondisk_plan is not None:
+            plan = resolution.ondisk_plan
+            actions_bullet = "\n".join(f"- {d}" for d in plan.descriptions)
+            foreign_note = ""
+            if plan.has_sideload_version:
+                foreign_note = (
+                    "\n\nImportant: Removing our Side-load version.dll without a manifest will NOT "
+                    "automatically restore a previously backed-up foreign version.dll (e.g., ASI Loader / ReShade). "
+                    "If you had one, check 'deploy_backups/r1_proxy' to restore it manually."
+                )
+            if not messagebox.askyesno(
+                "Smart On-Disk Rollback (No Manifest Found)",
+                f"Detected Hub setup files on disk in:\n{plan.exe_dir}\n\n"
+                f"The following restore actions will be performed:\n{actions_bullet}"
+                f"{foreign_note}\n\n"
+                "Continue?",
+            ):
                 return
+            errors = execute_ondisk_smart_rollback(plan, on_log=self._log_threadsafe)
+            if errors:
+                messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+            else:
+                self._log_threadsafe(f"[Rollback] On-disk smart rollback completed for {plan.exe_dir} (Tier 3).")
+                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            self._refresh_quick_play_status()
+            return
+
+        # 4. Last-Game Persistent Manifest Fallback (only when selected_dir is None or Tier 3 found nothing)
+        if resolution.tier == "manifest_last_fallback" and resolution.manifest_entry is not None:
+            manifest_entry = resolution.manifest_entry
+            target_dir_str = str(manifest_entry.get("game_dir") or "")
+            mode_label = str(manifest_entry.get("mode") or "setup")
+            prompt = (
+                "No setup record or on-disk proxy was found in the currently selected folder, "
+                f"but a previous setup ({mode_label}) was found in persistent history for:\n{target_dir_str}\n\n"
+                "Roll back that game folder now?"
+            )
+            if not messagebox.askyesno("Rollback Last Recorded Game (Persistent Manifest)", prompt):
+                return
+            errors = rollback_from_manifest_entry(manifest_entry, on_log=self._log_threadsafe)
+            if errors:
+                messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+            else:
+                self._log_threadsafe(
+                    f"[Rollback] Restored original files cleanly for {target_dir_str} (Manifest Last-Game Fallback)."
+                )
+                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            self._refresh_quick_play_status()
+            return
 
         messagebox.showinfo(
             "Rollback Setup",

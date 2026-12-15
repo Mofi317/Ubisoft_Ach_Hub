@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -22,11 +23,13 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+from core.atomic_io import replace_with_retry
 from core.detector import STRICT_DLL_SIGNATURE_EXES
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
 from core.pe_detector import inspect_game_folder
 from core.proxy_deployer import (
+    canonical_game_dir_key,
     get_default_deployment_manifest_path,
     get_deployment_manifest_entry,
     is_universal_sideload_dll,
@@ -41,13 +44,31 @@ _GENERIC_WIN_PROFILE_RE = re.compile(r"(?i)[a-z]:(?:\\+|/)users(?:\\+|/)[^\\/\r\
 _POSIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\r\n\"']+)")
 _STEAM_KEY_QUERY_RE = re.compile(r"(?i)([?&]key=)([^&\s\"']+)")
 _EMAIL_RE = re.compile(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b")
+_STEAMID64_RE = re.compile(r"\b7656119\d{10}\b")
 _CODEX_FALLBACK_LINE_RE = re.compile(r"(?i)[^\r\n]*codex_fallback[^\r\n]*(?:\r?\n)?")
 _R1_UPLAY_ID_RE = re.compile(r"\bUplayId=(\d+)\b")
 _R2_PRODUCT_ID_RE = re.compile(r"\bProductId=(\d+)\b")
+_GENERIC_HOST_TOKENS = frozenset(
+    {
+        "user",
+        "admin",
+        "administrator",
+        "system",
+        "default",
+        "desktop",
+        "laptop",
+        "windows",
+        "localhost",
+        "pc",
+        "server",
+        "client",
+        "public",
+    }
+)
 
 
 def scrub_pii(text: str) -> str:
-    """Strictly scrub Windows user profile paths, emails, usernames, API keys, and codex_fallback refs."""
+    """Strictly scrub Windows user profile paths, emails, SteamID64, COMPUTERNAME, usernames, and codex_fallback refs."""
     if not text:
         return ""
     out = text
@@ -75,13 +96,20 @@ def scrub_pii(text: str) -> str:
     # 4. POSIX /Users/<name> or /home/<name>
     out = _POSIX_USER_PATH_RE.sub(r"\1<REDACTED>", out)
 
-    # 5. Email addresses & Steam API query keys
+    # 5. Email addresses, SteamID64 identifiers, & Steam API query keys
     out = _EMAIL_RE.sub("<REDACTED>", out)
+    out = _STEAMID64_RE.sub("<STEAMID64>", out)
     out = _STEAM_KEY_QUERY_RE.sub(r"\1<REDACTED>", out)
 
-    # 6. Explicit OS USERNAME in paths/identity fields (and standalone if >= 4 chars)
+    # 6. Explicit COMPUTERNAME (run before USERNAME so e.g. MAHAMD-PC -> <COMPUTERNAME>)
+    computername = (os.environ.get("COMPUTERNAME") or "").strip()
+    if len(computername) >= 4 and computername.lower() not in _GENERIC_HOST_TOKENS:
+        esc_comp = re.escape(computername)
+        out = re.compile(rf"(?i)\b{esc_comp}\b").sub("<COMPUTERNAME>", out)
+
+    # 7. Explicit OS USERNAME in paths/identity fields (and standalone if >= 4 chars)
     username = (os.environ.get("USERNAME") or "").strip()
-    if username and username.lower() not in ("user", "admin", "administrator", "system", "default"):
+    if username and username.lower() not in _GENERIC_HOST_TOKENS:
         escaped = re.escape(username)
         out = re.compile(
             rf"(?i)(users(?:\\+|/)|(?:user(?:name)?|player(?:name)?|account(?:_?id)?)\s*[=:]\s*[\"']?){escaped}"
@@ -193,67 +221,93 @@ def export_diagnostics_zip(
         else (Path(data_dir) / "deploy_backups" / "operation_log.json")
     )
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr(
-            "diagnostics_summary.json",
-            json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
-        )
-
-        if eff_log.is_file():
-            try:
-                log_text = eff_log.read_text(encoding="utf-8-sig", errors="replace")
-                zf.writestr("logs/ubisoft_ach_hub.log", redact_sensitive_text(log_text))
-            except OSError:
-                pass
-
-        if eff_ops.is_file():
-            try:
-                ops_text = eff_ops.read_text(encoding="utf-8-sig", errors="replace")
-                zf.writestr("operation_log.json", redact_sensitive_text(ops_text))
-            except OSError:
-                pass
-
-        if eff_cfg.is_file():
-            try:
-                raw_cfg = json.loads(eff_cfg.read_text(encoding="utf-8-sig"))
-                if isinstance(raw_cfg, dict):
-                    redacted = redact_config_dict(raw_cfg)
-                else:
-                    redacted = {"note": "hub_config.json did not contain a JSON object"}
-            except (OSError, ValueError):
-                redacted = {"note": "hub_config.json could not be parsed"}
+    fd, tmp_name = tempfile.mkstemp(dir=zip_path.parent, prefix=".diag_legacy_", suffix=".zip.tmp")
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr(
-                "hub_config.redacted.json",
-                json.dumps(redacted, indent=2, ensure_ascii=False) + "\n",
+                "diagnostics_summary.json",
+                json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
             )
+
+            if eff_log.is_file():
+                try:
+                    log_text = eff_log.read_text(encoding="utf-8-sig", errors="replace")
+                    zf.writestr("logs/ubisoft_ach_hub.log", redact_sensitive_text(log_text))
+                except OSError:
+                    pass
+
+            if eff_ops.is_file():
+                try:
+                    ops_text = eff_ops.read_text(encoding="utf-8-sig", errors="replace")
+                    zf.writestr("operation_log.json", redact_sensitive_text(ops_text))
+                except OSError:
+                    pass
+
+            if eff_cfg.is_file():
+                try:
+                    raw_cfg = json.loads(eff_cfg.read_text(encoding="utf-8-sig"))
+                    if isinstance(raw_cfg, dict):
+                        redacted = redact_config_dict(raw_cfg)
+                    else:
+                        redacted = {"note": "hub_config.json did not contain a JSON object"}
+                except (OSError, ValueError):
+                    redacted = {"note": "hub_config.json could not be parsed"}
+                zf.writestr(
+                    "hub_config.redacted.json",
+                    json.dumps(redacted, indent=2, ensure_ascii=False) + "\n",
+                )
+        replace_with_retry(tmp_zip, zip_path)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
 
     return zip_path
 
 
 def _read_tail_utf8(path: Path, max_bytes: int) -> str:
-    """Read up to the last `max_bytes` of `path` safely, prepending truncation notice if larger."""
+    """Read up to the last `max_bytes` of `path` safely, dropping any partial leading line."""
     size = path.stat().st_size
     if size <= max_bytes:
         return path.read_text(encoding="utf-8-sig", errors="replace")
     with path.open("rb") as fh:
         fh.seek(max(0, size - max_bytes))
         raw = fh.read(max_bytes)
+    nl_idx = raw.find(b"\n")
+    if nl_idx != -1 and nl_idx + 1 < len(raw):
+        raw = raw[nl_idx + 1 :]
     kb_cap = max(1, max_bytes // 1024)
     return f"[TRUNCATED TO LAST {kb_cap} KB]\n" + raw.decode("utf-8", errors="replace")
 
 
+def _extract_last_proxy_session(log_text: str) -> str:
+    """Return text from the last `DLL loaded:` session marker onward (or full log if absent)."""
+    if not log_text:
+        return ""
+    marker = "DLL loaded:"
+    idx = log_text.rfind(marker)
+    if idx == -1:
+        return log_text
+    line_start = log_text.rfind("\n", 0, idx)
+    return log_text[line_start + 1 if line_start != -1 else 0 :]
+
+
 def _is_dir_writable(target_dir: Path) -> bool:
-    """Safely check if `target_dir` (or its nearest existing ancestor) is writable."""
-    probe = target_dir
-    while not probe.exists() and probe.parent != probe:
-        probe = probe.parent
-    if not probe.is_dir():
-        return False
+    """Check if `target_dir` (or its nearest existing ancestor) is writable without creating probe files."""
+    probe = Path(target_dir)
     try:
-        with tempfile.NamedTemporaryFile(dir=probe, prefix=".diag_probe_", delete=True) as tmp:
-            tmp.write(b"1")
-            tmp.flush()
-        return True
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        if not probe.is_dir():
+            return False
+        st_mode = probe.stat().st_mode
+        if not (st_mode & stat.S_IWRITE):
+            return False
+        return os.access(probe, os.W_OK)
     except OSError:
         return False
 
@@ -328,7 +382,7 @@ def export_diagnostic_bundle(
     # --- AUTO_FLAGS ---
     auto_flags: List[str] = []
 
-    # 1. DB_MISMATCH: scan uplay_ach_debug.log for UplayId=(\d+) (R1) AND ProductId=(\d+) (R2)
+    # 1. DB_MISMATCH: scan LAST session in uplay_ach_debug.log for UplayId=(\d+) (R1) AND ProductId=(\d+) (R2)
     debug_log_raw = ""
     if debug_log_path is not None:
         try:
@@ -336,9 +390,10 @@ def export_diagnostic_bundle(
         except OSError:
             debug_log_raw = ""
     if debug_log_raw and game_entry is not None:
+        last_session_log = _extract_last_proxy_session(debug_log_raw)
         db_ids = [str(x).strip() for x in (game_entry.get("uplay_ids") or []) if str(x).strip()]
-        r1_ids = sorted(set(_R1_UPLAY_ID_RE.findall(debug_log_raw)))
-        r2_ids = sorted(set(_R2_PRODUCT_ID_RE.findall(debug_log_raw)))
+        r1_ids = sorted(set(_R1_UPLAY_ID_RE.findall(last_session_log)))
+        r2_ids = sorted(set(_R2_PRODUCT_ID_RE.findall(last_session_log)))
         runtime_ids = sorted(set(r1_ids + r2_ids))
         missing_ids = [rid for rid in runtime_ids if rid not in db_ids]
         if missing_ids:
@@ -459,30 +514,66 @@ def export_diagnostic_bundle(
 
     summary_text = scrub_pii("\n".join(lines) + "\n")
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.writestr("summary.txt", summary_text)
+    fd, tmp_name = tempfile.mkstemp(dir=zip_path.parent, prefix=".diag_bundle_", suffix=".zip.tmp")
+    os.close(fd)
+    tmp_zip = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr("summary.txt", summary_text)
 
-        if eff_app_log is not None and eff_app_log.is_file():
+            if eff_app_log is not None and eff_app_log.is_file():
+                try:
+                    app_text = _read_tail_utf8(eff_app_log, max_log_bytes)
+                    zf.writestr("ubisoft_ach_hub.log", scrub_pii(app_text))
+                except OSError:
+                    pass
+
+            if debug_log_raw:
+                zf.writestr("uplay_ach_debug.log", scrub_pii(debug_log_raw))
+
+            if map_ini_path is not None and map_ini_path.is_file():
+                try:
+                    ini_text = map_ini_path.read_text(encoding="utf-8-sig", errors="replace")
+                    zf.writestr("uplay_ach_map.ini", scrub_pii(ini_text))
+                except OSError:
+                    pass
+
+            if eff_manifest.is_file():
+                try:
+                    if gdir is not None:
+                        try:
+                            raw_man = json.loads(eff_manifest.read_text(encoding="utf-8-sig"))
+                            if isinstance(raw_man, dict) and isinstance(raw_man.get("games"), dict):
+                                sel_key = canonical_game_dir_key(gdir)
+                                res_key = canonical_game_dir_key(gdir.resolve())
+                                raw_games = raw_man["games"]
+                                filtered_games: Dict[str, Any] = {}
+                                if sel_key and sel_key in raw_games:
+                                    filtered_games[sel_key] = raw_games[sel_key]
+                                elif res_key and res_key in raw_games:
+                                    filtered_games[res_key] = raw_games[res_key]
+                                filtered_man = {
+                                    "version": int(raw_man.get("version", 1)),
+                                    "games": filtered_games,
+                                }
+                                man_text = json.dumps(filtered_man, indent=2, ensure_ascii=False) + "\n"
+                            else:
+                                man_text = json.dumps({"version": 1, "games": {}}, indent=2) + "\n"
+                        except ValueError:
+                            man_text = json.dumps(
+                                {"version": 1, "games": {}, "note": "manifest JSON invalid"},
+                                indent=2,
+                            ) + "\n"
+                    else:
+                        man_text = eff_manifest.read_text(encoding="utf-8-sig", errors="replace")
+                    zf.writestr("rollback_manifest.json", scrub_pii(man_text))
+                except OSError:
+                    pass
+        replace_with_retry(tmp_zip, zip_path)
+    finally:
+        if tmp_zip.exists():
             try:
-                app_text = _read_tail_utf8(eff_app_log, max_log_bytes)
-                zf.writestr("ubisoft_ach_hub.log", scrub_pii(app_text))
-            except OSError:
-                pass
-
-        if debug_log_raw:
-            zf.writestr("uplay_ach_debug.log", scrub_pii(debug_log_raw))
-
-        if map_ini_path is not None and map_ini_path.is_file():
-            try:
-                ini_text = map_ini_path.read_text(encoding="utf-8-sig", errors="replace")
-                zf.writestr("uplay_ach_map.ini", scrub_pii(ini_text))
-            except OSError:
-                pass
-
-        if eff_manifest.is_file():
-            try:
-                man_text = eff_manifest.read_text(encoding="utf-8-sig", errors="replace")
-                zf.writestr("rollback_manifest.json", scrub_pii(man_text))
+                tmp_zip.unlink()
             except OSError:
                 pass
 

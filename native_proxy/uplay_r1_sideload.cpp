@@ -66,8 +66,7 @@ typedef WINBOOL(WINAPI* FnVerQueryValueW)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
 static HMODULE g_hSelf = nullptr;
 static uintptr_t g_selfBase = 0;
 static size_t g_selfImageSize = 0;
-static HMODULE g_hSysVersion = nullptr;
-static std::mutex g_sysVerMtx;
+static std::atomic<HMODULE> g_hSysVersion{nullptr};
 static std::mutex g_mtx;
 
 static std::wstring g_dllDirW;
@@ -116,20 +115,28 @@ static void EnsureHooksOnCallerThread();
 
 static HMODULE GetSystemVersionModule() {
     EnsureHooksOnCallerThread();
-    std::lock_guard<std::mutex> lock(g_sysVerMtx);
-    if (g_hSysVersion != nullptr) {
-        return g_hSysVersion;
+    HMODULE cached = g_hSysVersion.load(std::memory_order_acquire);
+    if (cached != nullptr) {
+        return cached;
     }
     wchar_t sysDir[MAX_PATH] = {0};
     UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        std::wstring fullPath = std::wstring(sysDir, n) + L"\\version.dll";
-        HMODULE hMod = LoadLibraryW(fullPath.c_str());
-        if (hMod != nullptr && hMod != g_hSelf) {
-            g_hSysVersion = hMod;
-        }
+    if (n == 0 || n >= MAX_PATH) {
+        return nullptr;
     }
-    return g_hSysVersion;
+    std::wstring fullPath = std::wstring(sysDir, n) + L"\\version.dll";
+    // Load strictly outside any mutex so Loader Lock -> mutex lock inversion cannot occur
+    HMODULE loaded = LoadLibraryW(fullPath.c_str());
+    if (loaded == nullptr || loaded == g_hSelf) {
+        return nullptr;
+    }
+    HMODULE expected = nullptr;
+    if (g_hSysVersion.compare_exchange_strong(
+            expected, loaded, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return loaded;
+    }
+    FreeLibrary(loaded);
+    return expected;
 }
 
 static std::string WideToUtf8(const std::wstring& w) {
@@ -1113,9 +1120,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 CloseHandle(g_stopHookEvent);
                 g_stopHookEvent = nullptr;
             }
-            if (g_hSysVersion) {
-                FreeLibrary(g_hSysVersion);
-                g_hSysVersion = nullptr;
+            HMODULE hVer = g_hSysVersion.exchange(nullptr, std::memory_order_acq_rel);
+            if (hVer) {
+                FreeLibrary(hVer);
             }
         }
     }
