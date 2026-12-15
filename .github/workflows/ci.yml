@@ -60,6 +60,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
+      - name: Set up MSYS2 MinGW toolchains (x86 & x64)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-i686-gcc
+            mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build 6 open-source proxy & side-load DLLs
+        shell: pwsh
+        run: .\native_proxy\build_proxies.ps1 -MsysRoot "${{ steps.msys2.outputs.msys2-location }}"
+
       - name: Build clean Public --onedir ZIP
         shell: pwsh
         run: .\build_exe.ps1 -Mode public
@@ -72,4 +86,4 @@ jobs:
           if (-not (Test-Path $zipPath)) { throw "Missing expected Public ZIP: $zipPath" }
           if (-not (Test-Path "dist\SHA256SUMS.txt")) { throw "Missing dist\SHA256SUMS.txt" }
           Get-Content "dist\SHA256SUMS.txt"
-          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); assert not any('LumaPlay' in n or 'UbiAPI' in n for n in names); print('PUBLIC_ZIP_SMOKE_OK', len(names))"
+          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); required = ['uplay_r1_proxy32.dll', 'uplay_r1_proxy64.dll', 'uplay_r2_proxy32.dll', 'uplay_r2_proxy64.dll', 'uplay_r1_sideload32.dll', 'uplay_r1_sideload64.dll']; assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); missing = [d for d in required if not any(n.endswith('/runtime/proxy/' + d) for n in names)]; assert not missing, f'Missing proxy/sideload DLLs in Public ZIP: {missing}'; codex_hits = [n for n in names if 'codex' in n.lower()]; assert not codex_hits, f'Unexpected codex entries in Public ZIP: {codex_hits}'; assert not any('LumaPlay' in n or 'UbiAPI' in n for n in names); print('PUBLIC_ZIP_SMOKE_OK', len(names))"

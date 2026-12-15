@@ -192,6 +192,18 @@ def detect_ali213_in_game_dir(
     return None
 
 
+def snapshot_proxy_log_state(exe_dir: Path) -> Tuple[bool, Optional[int], Optional[int]]:
+    """Capture (exists, mtime_ns, size) of uplay_ach_debug.log prior to launching a game."""
+    log_file = exe_dir / "uplay_ach_debug.log"
+    if not log_file.is_file():
+        return False, None, None
+    try:
+        st = log_file.stat()
+        return True, st.st_mtime_ns, st.st_size
+    except OSError:
+        return False, None, None
+
+
 def monitor_proxy_launch_process(
     proc: Any,
     exe_path: Path,
@@ -200,11 +212,13 @@ def monitor_proxy_launch_process(
     *,
     timeout_seconds: float = 8.0,
     poll_interval: float = 0.25,
+    pre_launch_log_state: Optional[Tuple[bool, Optional[int], Optional[int]]] = None,
 ) -> Optional[int]:
     """Watch a newly launched game process for early exit before Light Proxy loads.
 
-    If the process exits within `timeout_seconds` and `uplay_ach_debug.log` has not
-    been created in `exe_dir`, logs the exit code and a clear diagnostic warning.
+    If the process exits within `timeout_seconds` and `uplay_ach_debug.log` was not
+    created or was not updated compared to `pre_launch_log_state` (both size and
+    mtime_ns unchanged), logs the exit code and a clear diagnostic warning.
     Returns the exit code if the process exited early, or None if still running.
     """
     if proc is None:
@@ -213,15 +227,30 @@ def monitor_proxy_launch_process(
     deadline = start + max(0.0, float(timeout_seconds))
     sleep_step = max(0.02, float(poll_interval))
     log_file = exe_dir / "uplay_ach_debug.log"
+    prev_exists, prev_mtime_ns, prev_size = (
+        pre_launch_log_state if pre_launch_log_state is not None else (False, None, None)
+    )
 
     while True:
         exit_code = proc.poll()
         if exit_code is not None:
             elapsed = time.monotonic() - start
-            if not log_file.is_file():
+            cur_exists, cur_mtime_ns, cur_size = snapshot_proxy_log_state(exe_dir)
+            log_unchanged = (
+                prev_exists
+                and cur_exists
+                and cur_mtime_ns == prev_mtime_ns
+                and cur_size == prev_size
+            )
+            if not cur_exists or log_unchanged:
+                detail = (
+                    f"without updating pre-existing '{log_file.name}'"
+                    if log_unchanged
+                    else f"before '{log_file.name}' was created"
+                )
                 on_log(
                     f"[Proxy Watch] WARNING: '{exe_path.name}' exited early after {elapsed:.1f}s "
-                    f"(exit code {exit_code}) before '{log_file.name}' was created — the process "
+                    f"(exit code {exit_code}) {detail} — the process "
                     "closed before Light Proxy finished loading (possible incompatible/anti-rename "
                     "loader such as ALI213, missing DLL dependency, or antivirus block)."
                 )
@@ -1777,6 +1806,17 @@ class UbisoftAchHubGUI:
                     "Auto Plan: ALI213 loader detected -> will install Side-load IAT Hook "
                     "(version.dll, keeps ALI213 untouched)"
                 )
+            elif (
+                find_compatible_codex_fallback(
+                    insp.arch,
+                    (insp.exe_report.imported_uplay_functions or ()) if insp.exe_report else (),
+                )
+                is not None
+            ):
+                status_line = (
+                    "Auto Plan: ALI213 loader detected -> will deploy local CODEX fallback "
+                    "behind Light Proxy"
+                )
             else:
                 status_line = (
                     "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
@@ -1846,6 +1886,7 @@ class UbisoftAchHubGUI:
         exe_dir: Path,
         *,
         timeout_seconds: float = 8.0,
+        pre_launch_log_state: Optional[Tuple[bool, Optional[int], Optional[int]]] = None,
     ) -> Optional[threading.Thread]:
         """Monitor a proxy-launched game process for 8s to catch early exit before proxy load."""
         if proc is None:
@@ -1853,7 +1894,10 @@ class UbisoftAchHubGUI:
         thread = threading.Thread(
             target=monitor_proxy_launch_process,
             args=(proc, exe_path, exe_dir, self._log_threadsafe),
-            kwargs={"timeout_seconds": timeout_seconds},
+            kwargs={
+                "timeout_seconds": timeout_seconds,
+                "pre_launch_log_state": pre_launch_log_state,
+            },
             name="ProxyLaunchMonitor",
             daemon=True,
         )
@@ -1896,11 +1940,14 @@ class UbisoftAchHubGUI:
                     self._refresh_quick_play_status()
                     return
             try:
+                pre_log_state = snapshot_proxy_log_state(exe_dir)
                 proc = self._launch_executable(insp.main_exe, exe_dir)
                 self._log_threadsafe(
                     f"[Quick Play] Launched {insp.main_exe.name} via Light R2 Proxy -> GSE Saves"
                 )
-                self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                self._start_proxy_launch_monitor(
+                    proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                )
             except OSError as exc:
                 messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
             self._refresh_quick_play_status()
@@ -1947,11 +1994,14 @@ class UbisoftAchHubGUI:
                     self._refresh_quick_play_status()
                     return
                 try:
+                    pre_log_state = snapshot_proxy_log_state(exe_dir)
                     proc = self._launch_executable(insp.main_exe, exe_dir)
                     self._log_threadsafe(
                         f"[Quick Play] Launched {insp.main_exe.name} via Side-load IAT Hook (version.dll) -> GSE Saves"
                     )
-                    self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                    self._start_proxy_launch_monitor(
+                        proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                    )
                 except OSError as exc:
                     messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
                 self._refresh_quick_play_status()
@@ -1971,11 +2021,14 @@ class UbisoftAchHubGUI:
                     self._refresh_quick_play_status()
                     return
                 try:
+                    pre_log_state = snapshot_proxy_log_state(exe_dir)
                     proc = self._launch_executable(insp.main_exe, exe_dir)
                     self._log_threadsafe(
                         f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy (CODEX fallback) -> GSE Saves"
                     )
-                    self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                    self._start_proxy_launch_monitor(
+                        proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                    )
                 except OSError as exc:
                     messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
                 self._refresh_quick_play_status()
@@ -2013,11 +2066,14 @@ class UbisoftAchHubGUI:
                 self._refresh_quick_play_status()
                 return
             try:
+                pre_log_state = snapshot_proxy_log_state(exe_dir)
                 proc = self._launch_executable(insp.main_exe, exe_dir)
                 self._log_threadsafe(
                     f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy -> GSE Saves"
                 )
-                self._start_proxy_launch_monitor(proc, insp.main_exe, exe_dir)
+                self._start_proxy_launch_monitor(
+                    proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                )
             except OSError as exc:
                 messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
             self._refresh_quick_play_status()
@@ -2777,12 +2833,15 @@ class UbisoftAchHubGUI:
                     if rep is None or rep.dry_run:
                         return
                 try:
+                    pre_log_state = snapshot_proxy_log_state(exe_dir)
                     proc = self._launch_executable(pre_insp.main_exe, exe_dir)
                     self._log_threadsafe(
                         f"[Play via Light Proxy] Launched {pre_insp.main_exe.name} "
                         f"(Achievements -> GSE Saves/{self._current_game().get('steam_appid')})"
                     )
-                    self._start_proxy_launch_monitor(proc, pre_insp.main_exe, exe_dir)
+                    self._start_proxy_launch_monitor(
+                        proc, pre_insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                    )
                 except OSError as exc:
                     self._log_threadsafe(f"[Play via Light Proxy] Launch failed: {exc}")
                     messagebox.showerror("Launch Failed", f"Could not launch {pre_insp.main_exe}:\n{exc}")

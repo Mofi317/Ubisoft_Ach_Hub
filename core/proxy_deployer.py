@@ -560,6 +560,15 @@ def deploy_r1_proxy(
         else:
             # Keep ALI213 uplay_r1_loader*.dll / .ubi / ALI213.ini 100% untouched; deploy version.dll
             had_foreign_version = version_target.is_file()
+            if had_foreign_version:
+                foreign_warn = (
+                    f"Detected pre-existing foreign '{version_target.name}' (e.g., ASI Loader or ReShade) "
+                    f"in '{exe_dir}'. Backing up original '{version_target.name}' before replacing it with "
+                    "the Side-load IAT Hook; 'Rollback Last Setup' will restore it cleanly."
+                )
+                report.warnings.append(foreign_warn)
+                if on_log:
+                    on_log(f"[R1 Side-load] WARNING: {foreign_warn}")
             if _deploy(sideload_src, version_target, create_backup=had_foreign_version) is None:
                 return report
 

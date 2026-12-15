@@ -29,7 +29,7 @@ from core.proxy_deployer import (
     parse_proxy_log,
     rollback_r1_proxy,
 )
-from main import detect_ali213_in_game_dir, monitor_proxy_launch_process
+from main import detect_ali213_in_game_dir, monitor_proxy_launch_process, snapshot_proxy_log_state
 from tests.test_pe_detector import _build_synthetic_pe
 
 
@@ -663,3 +663,72 @@ int main() {
     assert parsed.self_dll is not None and parsed.self_dll.lower() == "version.dll"
     assert parsed.orig_dll == "uplay_r1_loader64.dll"
     assert "ACRogue_Ach_9 (RawID=9)" in parsed.unlocked_keys
+
+
+def test_ali213_sideload_foreign_version_dll_emits_explicit_warning_in_report_and_log(tmp_path: Path) -> None:
+    game_dir = tmp_path / "ACRogue_ForeignWarn"
+    game_dir.mkdir()
+    (game_dir / "ACC.exe").write_bytes(_make_game_exe_with_version_dll("x64"))
+    (game_dir / "uplay_r1_loader64.dll").write_bytes(_make_ali213_dll_by_section("x64"))
+    (game_dir / "version.dll").write_bytes(b"THIRD_PARTY_RESHADE_OR_ASI_LOADER")
+
+    proxy_dir = tmp_path / "proxy_runtime"
+    proxy_dir.mkdir()
+    (proxy_dir / "uplay_r1_proxy64.dll").write_bytes(_make_proxy_dll("x64"))
+    (proxy_dir / "uplay_r1_sideload64.dll").write_bytes(_make_sideload_dll("x64"))
+
+    game = {"name": "Assassin's Creed Rogue", "slug": "ac_rogue", "steam_appid": "311560", "achievements": {"1": {}}}
+    logs: List[str] = []
+    report = deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        backup_root=tmp_path / "backups",
+        on_log=logs.append,
+    )
+
+    assert report.ok is True
+    assert report.deployment_mode == "sideload_version_iat"
+    assert any("foreign 'version.dll'" in w and "Rollback" in w for w in report.warnings)
+    assert any("WARNING:" in ln and "foreign 'version.dll'" in ln for ln in logs)
+
+
+def test_monitor_proxy_launch_warns_when_preexisting_log_unchanged_after_early_exit(tmp_path: Path) -> None:
+    log_path = tmp_path / "uplay_ach_debug.log"
+    log_path.write_text("[x64] Stale log from previous session\n", encoding="utf-8")
+    pre_state = snapshot_proxy_log_state(tmp_path)
+    assert pre_state[0] is True
+
+    # Case 1: Early exit with stale (unchanged mtime_ns and size) log -> MUST warn
+    logs_stale: List[str] = []
+    code_stale = monitor_proxy_launch_process(
+        _FakeProcess([None, 1]),
+        tmp_path / "ACC.exe",
+        tmp_path,
+        logs_stale.append,
+        timeout_seconds=1.0,
+        poll_interval=0.02,
+        pre_launch_log_state=pre_state,
+    )
+    assert code_stale == 1
+    assert len(logs_stale) == 1
+    assert "exit code 1" in logs_stale[0]
+    assert "without updating pre-existing" in logs_stale[0]
+
+    # Case 2: Log grows (new session wrote entries) before early exit -> NO warning
+    log_path.write_text(
+        "[x64] Stale log from previous session\n[x64] DLL loaded: Self=VERSION.dll\n",
+        encoding="utf-8",
+    )
+    logs_updated: List[str] = []
+    code_updated = monitor_proxy_launch_process(
+        _FakeProcess([0]),
+        tmp_path / "ACC.exe",
+        tmp_path,
+        logs_updated.append,
+        timeout_seconds=1.0,
+        poll_interval=0.02,
+        pre_launch_log_state=pre_state,
+    )
+    assert code_updated == 0
+    assert logs_updated == []

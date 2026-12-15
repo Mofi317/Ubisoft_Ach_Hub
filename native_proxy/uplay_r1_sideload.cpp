@@ -576,8 +576,8 @@ static int __cdecl Hook_UPLAY_ACH_EarnAchievement(unsigned int aAchievementId, v
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aAchievementId, aOverlapped) : 1;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         RecordAchievementLocked(aAchievementId, "UPLAY_ACH_EarnAchievement");
@@ -590,8 +590,8 @@ static int __cdecl Hook_UPLAY_ACH_Write(unsigned int aAchievementId) {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aAchievementId) : 1;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         RecordAchievementLocked(aAchievementId, "UPLAY_ACH_Write");
@@ -608,8 +608,8 @@ static int __cdecl Hook_UPLAY_WIN_SetActionsCompleted(
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aActionIdsUtf8, aActionIdsCount, aOverlapped) : 1;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         if (aActionIdsUtf8 && aActionIdsCount > 0) {
@@ -639,8 +639,8 @@ static int __cdecl Hook_UPLAY_Startup(
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aUplayId, aGameVersion, aLanguageCountryCodeUtf8) : 0;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         std::string lang = aLanguageCountryCodeUtf8 ? aLanguageCountryCodeUtf8 : "(null)";
@@ -656,8 +656,8 @@ static int __cdecl Hook_UPLAY_Init() {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig() : 1;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         WriteLog("UPLAY_Init called.");
@@ -670,8 +670,8 @@ static int __cdecl Hook_UPLAY_Quit() {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig() : 1;
     }
-    ScopedReentryGuard guard;
     {
+        ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
         InitEarlyLoggerLocked();
         WriteLog("UPLAY_Quit called.");
@@ -710,9 +710,32 @@ static bool PatchSingleIatSlot(
 
     origStorage.store(reinterpret_cast<FnPtr>(reinterpret_cast<void*>(currentAddr)), std::memory_order_release);
 
+    auto isExecutableProtect = [](DWORD prot) -> bool {
+        DWORD baseProt = prot & 0xFF;
+        return baseProt == PAGE_EXECUTE ||
+               baseProt == PAGE_EXECUTE_READ ||
+               baseProt == PAGE_EXECUTE_READWRITE ||
+               baseProt == PAGE_EXECUTE_WRITECOPY;
+    };
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    DWORD desiredProt = PAGE_READWRITE;
+    if (VirtualQuery(&thunkIAT->u1.Function, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        isExecutableProtect(mbi.Protect)) {
+        desiredProt = PAGE_EXECUTE_READWRITE;
+    }
+
     DWORD oldProt = 0;
-    if (!VirtualProtect(&thunkIAT->u1.Function, sizeof(thunkIAT->u1.Function), PAGE_READWRITE, &oldProt)) {
+    if (!VirtualProtect(&thunkIAT->u1.Function, sizeof(thunkIAT->u1.Function), desiredProt, &oldProt)) {
         return false;
+    }
+    if (desiredProt != PAGE_EXECUTE_READWRITE && isExecutableProtect(oldProt)) {
+        DWORD execOld = 0;
+        if (!VirtualProtect(&thunkIAT->u1.Function, sizeof(thunkIAT->u1.Function), PAGE_EXECUTE_READWRITE, &execOld)) {
+            DWORD restoreProt = 0;
+            VirtualProtect(&thunkIAT->u1.Function, sizeof(thunkIAT->u1.Function), oldProt, &restoreProt);
+            return false;
+        }
     }
     InterlockedExchangePointer(
         reinterpret_cast<PVOID*>(&thunkIAT->u1.Function),
@@ -767,6 +790,9 @@ static void RunMainExeIatHookPassLocked(const char* passLabel) {
 
         DWORD intRva = desc->OriginalFirstThunk;
         if (intRva == 0 || intRva >= imageSize) {
+            WriteLog("WARNING: IAT Hook pass [" + std::string(passLabel) + "] on " + g_exeNameUtf8 +
+                     " skipped import descriptor '" + std::string(dllName) +
+                     "' (missing or invalid OriginalFirstThunk=" + FormatHexPtr(intRva) + ").");
             continue;
         }
 
@@ -849,8 +875,13 @@ static DWORD WINAPI SideloadIatHookThread(LPVOID lpParam) {
 
     // Wait outside Loader Lock until Uplay R1 loader module is mapped (instant 0ms when statically imported)
     for (int i = 0; i < 40; ++i) {
-        RefreshDetectedLoaderModule();
-        if (g_detectedLoaderLoaded) break;
+        bool loaderReady = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            RefreshDetectedLoaderModule();
+            loaderReady = g_detectedLoaderLoaded;
+        }
+        if (loaderReady) break;
         if (g_stopHookEvent && WaitForSingleObject(g_stopHookEvent, 25) == WAIT_OBJECT_0) {
             if (hPinned) FreeLibraryAndExitThread(hPinned, 0);
             return 0;

@@ -117,8 +117,8 @@ For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_
             $dllSrcPath = Join-Path $srcProxy $openSrcDll
             if (Test-Path $dllSrcPath) {
                 Copy-Item -Path $dllSrcPath -Destination (Join-Path $dstProxy $openSrcDll) -Force
-            } elseif (Test-Path "C:\msys64\mingw32\bin\g++.exe") {
-                throw "Missing required open-source proxy/sideload DLL for Public build: $dllSrcPath"
+            } else {
+                throw "Missing required open-source proxy/sideload DLL for Public build: $dllSrcPath (run native_proxy\build_proxies.ps1 first)."
             }
         }
         $dynLoader = Join-Path $srcRuntime "loaders\r1_x86\uplay_r1_loader_dynamic_all.dll"
