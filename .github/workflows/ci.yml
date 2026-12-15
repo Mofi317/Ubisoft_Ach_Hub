@@ -44,7 +44,7 @@ jobs:
     name: Public Release Build Smoke Test
     runs-on: windows-latest
     needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/beta' || github.event_name == 'workflow_dispatch'
 
     steps:
       - name: Checkout repository
