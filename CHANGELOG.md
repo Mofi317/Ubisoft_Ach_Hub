@@ -2,6 +2,14 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
+## [1.2.0] - 2026-12-15
+
+### Added
+- **`version.dll` Side-load IAT Hook for ALI213 (`uplay_r1_sideload32.dll` / `uplay_r1_sideload64.dll`):** Intercepts Uplay R1 achievement calls in the main executable's IAT without renaming or touching VMProtect-guarded ALI213 `uplay_r1_loader*.dll` binaries, while forwarding all 17 Windows `version.dll` exports lock-free to `System32\version.dll` and preserving original Uplay targets across external overlay re-hooks.
+- **Persistent Atomic Rollback & On-Disk Smart Fallback (`deployment_manifest.json`):** Multi-game atomic rollback manifest surviving restarts, strict path-containment & symlink/junction guards during rollback, and deterministic 4-step rollback resolution (Session -> Exact Manifest -> On-Disk Smart Fallback -> Last-Game Manifest Fallback).
+- **PII-Scrubbed Diagnostic Bug Report Bundle (`core/diagnostics.py`):** 1-click `Export Bug Report` ZIP with automated root-cause flags (`DB_MISMATCH` on last session, `FOREIGN_VERSION_DLL`, `AV_QUARANTINE_SUSPECT`, `SAVE_DIR_NOT_WRITABLE`), 512 KB line-aligned log tails, selected-game manifest filtering, and strict scrubbing of Windows user paths, emails, `SteamID64`, `COMPUTERNAME`, and `USERNAME`.
+- **Unified `QuickPlayPlan` & Live-Tested Matrix (`TESTED_GAMES.md`):** Single-source Quick Play mode resolution across UI status bar, launcher, and diagnostics, plus CI artifact upload and live `x86` & `x64` native IAT hook smoke verification.
+
 ## [1.1.1] - 2026-12-14
 
 ### Added

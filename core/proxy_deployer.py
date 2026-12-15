@@ -12,21 +12,34 @@ and any Uplay R1 title that does not enforce Authenticode signature checks on
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from core.atomic_io import atomic_write_text as _core_atomic_write_text
+from core.atomic_io import (
+    atomic_write_json as _core_atomic_write_json,
+    atomic_write_text as _core_atomic_write_text,
+    quarantine_corrupt_file,
+)
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
 from core.mapper import map_achievement_id
 from core.pe_detector import (
+    PROFILE_NONE,
+    PROFILE_ORBIT_ONLY,
+    PROFILE_R1_2011_ORBIT,
     PROFILE_UPC_R2,
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
+    can_sideload_version_iat_hook,
     inspect_game_folder,
+    is_ali213_emulator_dll,
+    is_ali213_emulator_pe,
     parse_pe,
 )
 from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
@@ -34,8 +47,28 @@ from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime
 LogCallback = Callable[[str], None]
 
 PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
+SIDELOAD_MARKER_EXPORT = "UPLAY_SIDELOAD_IsUniversalBridge"
 DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
+DEFAULT_CODEX_FALLBACK_DIR = resolve_runtime_root() / "runtime" / "codex_fallback"
 DEFAULT_PROXY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "r1_proxy"
+_LOGGER = logging.getLogger("ubisoft_ach_hub")
+
+
+def get_default_deployment_manifest_path() -> Path:
+    """Return the persistent writable path for deployment_manifest.json (source & frozen EXE safe)."""
+    return get_writable_data_dir() / "deploy_backups" / "deployment_manifest.json"
+
+
+def canonical_game_dir_key(game_dir: Path | str) -> str:
+    """Return canonical normalized key so forward/backslash & casing variants match on Windows."""
+    raw = str(game_dir).strip()
+    if not raw:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(raw)))
+
+
+def _utc_iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 @dataclass
@@ -176,14 +209,25 @@ class ProxyDeploymentReport:
     created_files: List[Path] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    deployment_mode: str = "proxy"
+    had_foreign_version: bool = False
+    manifest_path: Optional[Path] = None
 
 
 def is_universal_proxy_dll(dll_path: Path) -> bool:
-    """Return True if dll_path is already our compiled Universal Uplay R1 Proxy."""
+    """Return True if dll_path is already our compiled Universal Uplay R1/R2 Proxy."""
     if not dll_path.is_file():
         return False
     pe = parse_pe(dll_path)
     return bool(pe.is_pe and PROXY_MARKER_EXPORT in set(pe.export_names))
+
+
+def is_universal_sideload_dll(dll_path: Path) -> bool:
+    """Return True if dll_path is our compiled Universal version.dll Side-load IAT Hook."""
+    if not dll_path.is_file():
+        return False
+    pe = parse_pe(dll_path)
+    return bool(pe.is_pe and SIDELOAD_MARKER_EXPORT in set(pe.export_names))
 
 
 def generate_proxy_map_ini(
@@ -253,7 +297,11 @@ def _find_latest_non_proxy_backup(deployer: FileDeployer, target_loader: Path) -
         if _path_key(entry.original_path) != target_key:
             continue
         bak_path = Path(entry.backup_path)
-        if bak_path.is_file() and not is_universal_proxy_dll(bak_path):
+        if (
+            bak_path.is_file()
+            and not is_universal_proxy_dll(bak_path)
+            and not is_universal_sideload_dll(bak_path)
+        ):
             return entry
     return None
 
@@ -263,12 +311,52 @@ def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
     return any(_path_key(entry.original_path) == target_key for entry in deployer.list_backups())
 
 
+def find_compatible_codex_fallback(
+    arch: Optional[str],
+    required_exports: Sequence[str] = (),
+    fallback_root: Optional[Path | str] = None,
+) -> Optional[Tuple[Path, Optional[Path]]]:
+    """Locate a local Full_AIO CODEX R1 fallback DLL (+ optional codex.ini) matching arch & exports."""
+    if arch not in ("x86", "x64"):
+        return None
+    root = Path(fallback_root) if fallback_root is not None else DEFAULT_CODEX_FALLBACK_DIR
+    arch_dir = root / arch
+    if not arch_dir.is_dir():
+        return None
+
+    candidates = (
+        ("uplay_r1_loader64.dll", "codex64.dll", "uplay_r164.dll")
+        if arch == "x64"
+        else ("uplay_r1_loader.dll", "codex.dll", "uplay_r1.dll")
+    )
+    req_set = {fn for fn in required_exports if fn}
+    ini_cand = arch_dir / "codex.ini"
+    ini_path = ini_cand if ini_cand.is_file() else None
+
+    for name in candidates:
+        cand = arch_dir / name
+        if not cand.is_file():
+            continue
+        pe = parse_pe(cand)
+        if not pe.is_pe or not pe.is_dll or pe.arch != arch:
+            continue
+        if is_ali213_emulator_pe(pe)[0]:
+            continue
+        if req_set and not req_set.issubset(set(pe.export_names)):
+            continue
+        return cand, ini_path
+    return None
+
+
 def deploy_r1_proxy(
     game: Dict[str, Any],
     game_dir: Path | str,
     *,
     proxy_runtime_dir: Optional[Path | str] = None,
+    codex_fallback_dir: Optional[Path | str] = None,
+    allow_codex_fallback: bool = True,
     backup_root: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
     main_exe: Optional[Path | str] = None,
     write_gse: bool = True,
     write_goldberg: bool = False,
@@ -285,6 +373,7 @@ def deploy_r1_proxy(
         if backup_root is not None
         else (get_writable_data_dir() / "deploy_backups" / "r1_proxy")
     )
+    eff_manifest_path = Path(manifest_path) if manifest_path is not None else get_default_deployment_manifest_path()
 
     inspection = inspect_game_folder(folder, main_exe=main_exe)
     report = ProxyDeploymentReport(
@@ -296,6 +385,7 @@ def deploy_r1_proxy(
         arch=inspection.arch,
         backup_root=bkp_root,
         dry_run=dry_run,
+        manifest_path=eff_manifest_path,
     )
 
     if inspection.main_exe is None or inspection.exe_report is None or not inspection.exe_report.is_valid_pe:
@@ -378,7 +468,57 @@ def deploy_r1_proxy(
     report.orig_loader_path = orig_loader
     report.ini_path = ini_target
 
-    if not proxy_src.is_file():
+    # Guard & Side-load IAT Hook: ALI213 loaders refuse module renaming (uplay_r1_orig32/64.dll).
+    already_proxy = is_universal_proxy_dll(target_loader)
+    use_version_sideload = False
+    sideload_src = proxy_dir / ("uplay_r1_sideload64.dll" if arch == "x64" else "uplay_r1_sideload32.dll")
+    version_target = exe_dir / "version.dll"
+    codex_fallback_pair: Optional[Tuple[Path, Optional[Path]]] = None
+    if target_loader.is_file() and not already_proxy:
+        is_ali, ali_hits = is_ali213_emulator_dll(target_loader)
+        if is_ali:
+            if not is_r2:
+                sideload_ok, _sideload_info = can_sideload_version_iat_hook(inspection.main_exe)
+                if sideload_ok and sideload_src.is_file():
+                    use_version_sideload = True
+            if not use_version_sideload and allow_codex_fallback and not is_r2:
+                codex_fallback_pair = find_compatible_codex_fallback(
+                    arch,
+                    inspection.exe_report.imported_uplay_functions or (),
+                    fallback_root=codex_fallback_dir,
+                )
+            if not use_version_sideload and codex_fallback_pair is None:
+                details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+                msg = (
+                    f"ALI213 loader detected ('{target_loader.name}': {details}). "
+                    f"ALI213 refuses renaming to '{orig_name}' and terminates with a blank Error dialog "
+                    "before the Light Proxy can load. Use LumaPlay mode (if your game's imports are "
+                    "compatible) or replace the loader with a proxy-compatible one (e.g., CODEX) in Full_AIO."
+                )
+                report.errors.append(msg)
+                if on_log:
+                    on_log(f"[Proxy Guard] {msg}")
+                return report
+    elif already_proxy and orig_loader.is_file():
+        is_ali, ali_hits = is_ali213_emulator_dll(orig_loader)
+        if is_ali:
+            details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+            msg = (
+                f"Existing '{orig_name}' is an ALI213 loader ({details}), which cannot run under "
+                "a renamed filename. Click 'Rollback Last Setup' to restore the original files, "
+                "then run Setup again to deploy Side-load IAT Hook (version.dll) or LumaPlay."
+            )
+            report.errors.append(msg)
+            if on_log:
+                on_log(f"[Proxy Guard] {msg}")
+            return report
+
+    if use_version_sideload:
+        report.deployment_mode = "sideload_version_iat"
+        report.proxy_source = sideload_src
+        report.target_loader_path = version_target
+        report.orig_loader_path = target_loader
+    elif not proxy_src.is_file():
         report.errors.append(f"Compiled proxy DLL not found: {proxy_src}")
         return report
 
@@ -421,9 +561,124 @@ def deploy_r1_proxy(
             return None
         return res
 
+    if use_version_sideload:
+        already_sideload = is_universal_sideload_dll(version_target)
+        if already_sideload:
+            sl_sha = compute_sha256(sideload_src)
+            cur_sha = compute_sha256(version_target)
+            if cur_sha == sl_sha:
+                report.deployments.append(
+                    DeploymentResult(
+                        action="update",
+                        status="skipped",
+                        source_path=sideload_src,
+                        dest_path=version_target,
+                        source_sha256=sl_sha,
+                        dest_sha256=cur_sha,
+                        dry_run=dry_run,
+                        message="Side-load version.dll already installed with matching SHA-256.",
+                    )
+                )
+                report.warnings.append("Side-load version.dll already up to date (SHA-256 match); skipped overwrite.")
+            else:
+                if _deploy(sideload_src, version_target, create_backup=False) is None:
+                    return report
+            if not dry_run:
+                prior_ver_bkp = _find_latest_non_proxy_backup(deployer, version_target)
+                if prior_ver_bkp is not None and all(b.backup_id != prior_ver_bkp.backup_id for b in report.backups):
+                    report.backups.append(prior_ver_bkp)
+                elif not _has_backup_for_path(deployer, version_target):
+                    if version_target not in report.created_files:
+                        report.created_files.append(version_target)
+        else:
+            # Keep ALI213 uplay_r1_loader*.dll / .ubi / ALI213.ini 100% untouched; deploy version.dll
+            had_foreign_version = version_target.is_file()
+            report.had_foreign_version = had_foreign_version
+            if had_foreign_version:
+                foreign_warn = (
+                    f"Detected pre-existing foreign '{version_target.name}' (e.g., ASI Loader or ReShade) "
+                    f"in '{exe_dir}'. Your existing tool will be disabled while Side-load mode is active "
+                    "because our version.dll forwards only to System32\\version.dll. Backing up original "
+                    f"'{version_target.name}' before replacing it; 'Rollback Last Setup' will restore it cleanly."
+                )
+                report.warnings.append(foreign_warn)
+                if on_log:
+                    on_log(f"[R1 Side-load] WARNING: {foreign_warn}")
+            if _deploy(sideload_src, version_target, create_backup=had_foreign_version) is None:
+                return report
+
+        if not dry_run:
+            ini_existed = ini_target.exists()
+            ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
+            same_ini = False
+            if ini_existed:
+                try:
+                    same_ini = ini_target.read_text(encoding="utf-8", errors="replace") == ini_text
+                except OSError:
+                    same_ini = False
+            if not same_ini:
+                if ini_existed and not already_sideload:
+                    bkp = deployer.backup_file(
+                        ini_target,
+                        operation="r1_sideload_ini",
+                        note=f"Pre-overwrite backup for {game.get('slug', 'game')}",
+                    )
+                    if bkp is not None:
+                        report.backups.append(bkp)
+                _atomic_write_text(ini_target, ini_text)
+            if not ini_existed or (already_sideload and not ini_had_prior_backup):
+                if ini_target not in report.created_files:
+                    report.created_files.append(ini_target)
+
+        if on_log:
+            on_log(
+                f"[R1 Side-load] Installed {sideload_src.name} -> version.dll "
+                f"(IAT Hook on {inspection.main_exe.name}; kept {target_loader.name} untouched, "
+                f"SteamAppId={game.get('steam_appid')}, WriteGSE={int(write_gse)}, WriteGoldberg={int(write_goldberg)})."
+            )
+        if not dry_run:
+            record_deployment_in_manifest(
+                game_dir=folder,
+                exe_dir=exe_dir,
+                game_id=str(game.get("steam_appid") or game.get("slug") or ""),
+                mode="sideload_version_iat",
+                deployed_files=[version_target, ini_target],
+                renamed_originals=[],
+                backups=report.backups,
+                created_files=report.created_files,
+                backup_root=bkp_root,
+                had_foreign_version=report.had_foreign_version,
+                manifest_path=eff_manifest_path,
+            )
+        report.ok = True
+        return report
+
     # Preserve existing non-proxy loader as uplay_r1_orig32/64.dll (never overwrite orig with proxy!)
-    already_proxy = is_universal_proxy_dll(target_loader)
-    if target_loader.is_file() and not already_proxy:
+    used_codex_fallback = False
+    if codex_fallback_pair is not None:
+        codex_dll, codex_ini = codex_fallback_pair
+        if not dry_run:
+            ali_bkp = deployer.backup_file(
+                target_loader,
+                operation="pre_codex_fallback",
+                note=f"Backup original ALI213 {target_loader.name} before CODEX fallback",
+            )
+            if ali_bkp is not None:
+                report.backups.append(ali_bkp)
+        if _deploy(codex_dll, orig_loader, create_backup=True) is None:
+            return report
+        if codex_ini is not None and not (exe_dir / "codex.ini").exists():
+            if _deploy(codex_ini, exe_dir / "codex.ini", create_backup=False) is None:
+                return report
+        used_codex_fallback = True
+        fb_msg = (
+            f"ALI213 detected on '{target_loader.name}'; backed up original ALI213 and deployed "
+            f"compatible CODEX fallback '{codex_dll.name}' -> '{orig_loader.name}' behind Light Proxy."
+        )
+        report.warnings.append(fb_msg)
+        if on_log:
+            on_log(f"[Proxy Fallback] {fb_msg}")
+    elif target_loader.is_file() and not already_proxy:
         if not orig_loader.is_file():
             if _deploy(target_loader, orig_loader) is None:
                 return report
@@ -472,7 +727,7 @@ def deploy_r1_proxy(
                     report.created_files.append(orig_loader)
     else:
         # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
-        if _deploy(proxy_src, target_loader, create_backup=True) is None:
+        if _deploy(proxy_src, target_loader, create_backup=not used_codex_fallback) is None:
             return report
 
     # Write uplay_ach_map.ini atomically (with backup only if overwriting a pre-proxy user file)
@@ -509,6 +764,20 @@ def deploy_r1_proxy(
             f"WriteGSE={int(write_gse)}, WriteGoldberg={int(write_goldberg)})."
         )
 
+    if not dry_run:
+        record_deployment_in_manifest(
+            game_dir=folder,
+            exe_dir=exe_dir,
+            game_id=str(game.get("steam_appid") or game.get("slug") or ""),
+            mode="light_proxy",
+            deployed_files=[target_loader, ini_target],
+            renamed_originals=[{"orig_name": target_loader.name, "renamed_name": orig_loader.name}],
+            backups=report.backups,
+            created_files=report.created_files,
+            backup_root=bkp_root,
+            had_foreign_version=False,
+            manifest_path=eff_manifest_path,
+        )
     report.ok = True
     return report
 
@@ -530,7 +799,8 @@ def rollback_r1_proxy(
     target_key = _path_key(report.target_loader_path) if report.target_loader_path else ""
     for entry in reversed(report.backups):
         if target_key and _path_key(entry.original_path) == target_key:
-            if is_universal_proxy_dll(Path(entry.backup_path)):
+            bak_p = Path(entry.backup_path)
+            if is_universal_proxy_dll(bak_p) or is_universal_sideload_dll(bak_p):
                 continue
         try:
             res = deployer.restore_backup(entry.backup_id, confirmed=True)
@@ -573,4 +843,834 @@ def rollback_r1_proxy(
             except OSError as exc:
                 errors.append(f"Failed to remove {created}: {exc}")
 
+    if not errors:
+        remove_deployment_manifest_entry(report.game_dir, manifest_path=report.manifest_path)
+
     return errors
+
+
+# --- Persistent Deployment Manifest & 3-Tier / On-Disk Smart Rollback ---
+
+_PROXY_RENAME_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ("uplay_r1_loader64.dll", "uplay_r1_orig64.dll"),
+    ("uplay_r1_loader.dll", "uplay_r1_orig32.dll"),
+    ("upc_r1_loader64.dll", "uplay_r1_orig64.dll"),
+    ("upc_r1_loader.dll", "uplay_r1_orig32.dll"),
+    ("uplay_r2_loader64.dll", "uplay_r2_orig64.dll"),
+    ("uplay_r2_loader.dll", "uplay_r2_orig32.dll"),
+    ("upc_r2_loader64.dll", "uplay_r2_orig64.dll"),
+    ("upc_r2_loader.dll", "uplay_r2_orig32.dll"),
+    ("ubiorbitapi_r2_loader64.dll", "ubiorbitapi_r2_orig64.dll"),
+    ("ubiorbitapi_r2_loader.dll", "ubiorbitapi_r2_orig.dll"),
+    ("ubiorbitapi_r2_loader.dll", "ubiorbitapi_r2_orig32.dll"),
+)
+
+
+def load_deployment_manifest(manifest_path: Optional[Path | str] = None) -> Dict[str, Any]:
+    """Load persistent deployment_manifest.json safely, quarantining corrupt JSON if encountered."""
+    mpath = Path(manifest_path) if manifest_path is not None else get_default_deployment_manifest_path()
+    if not mpath.is_file():
+        return {"version": 1, "last_game_dir": "", "games": {}}
+    try:
+        raw = json.loads(mpath.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError("Manifest root is not a JSON object")
+        games = raw.get("games")
+        if not isinstance(games, dict):
+            games = {}
+        return {
+            "version": int(raw.get("version", 1)),
+            "last_game_dir": str(raw.get("last_game_dir") or ""),
+            "games": games,
+        }
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        quarantine_corrupt_file(mpath)
+        _LOGGER.warning("Corrupt deployment_manifest.json quarantined (%s); starting fresh.", exc)
+        return {"version": 1, "last_game_dir": "", "games": {}}
+
+
+def save_deployment_manifest(
+    manifest: Dict[str, Any],
+    manifest_path: Optional[Path | str] = None,
+) -> Path:
+    """Atomically persist deployment_manifest.json (temp file -> fsync -> os.replace)."""
+    mpath = Path(manifest_path) if manifest_path is not None else get_default_deployment_manifest_path()
+    mpath.parent.mkdir(parents=True, exist_ok=True)
+    _core_atomic_write_json(mpath, manifest, prefix=".deploy_manifest_")
+    return mpath
+
+
+def record_deployment_in_manifest(
+    *,
+    game_dir: Path | str,
+    exe_dir: Optional[Path | str],
+    game_id: str,
+    mode: str,
+    deployed_files: Sequence[Path | str],
+    renamed_originals: Sequence[Dict[str, str]],
+    backups: Sequence[BackupEntry],
+    created_files: Sequence[Path | str],
+    backup_root: Optional[Path | str],
+    had_foreign_version: bool = False,
+    manifest_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Record a successful setup (Proxy / Side-load / LumaPlay) in deployment_manifest.json."""
+    key = canonical_game_dir_key(game_dir)
+    if not key:
+        return {}
+    manifest = load_deployment_manifest(manifest_path)
+    entry = {
+        "game_dir": str(Path(game_dir).resolve()),
+        "canonical_key": key,
+        "exe_dir": str(Path(exe_dir).resolve()) if exe_dir else str(Path(game_dir).resolve()),
+        "game_id": str(game_id or ""),
+        "mode": str(mode),
+        "timestamp": _utc_iso_now(),
+        "deployed_files": [str(p) for p in deployed_files],
+        "renamed_originals": [dict(r) for r in renamed_originals],
+        "backups": [asdict(b) for b in backups],
+        "created_files": [str(p) for p in created_files],
+        "backup_root": str(backup_root) if backup_root else "",
+        "had_foreign_version": bool(had_foreign_version),
+    }
+    manifest["games"][key] = entry
+    manifest["last_game_dir"] = key
+    save_deployment_manifest(manifest, manifest_path)
+    return entry
+
+
+def get_deployment_manifest_entry(
+    game_dir: Optional[Path | str] = None,
+    *,
+    allow_last_fallback: bool = False,
+    manifest_path: Optional[Path | str] = None,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    """Return (entry, used_last_fallback) from deployment_manifest.json."""
+    manifest = load_deployment_manifest(manifest_path)
+    games: Dict[str, Any] = manifest.get("games", {})
+    if game_dir is not None and str(game_dir).strip():
+        key = canonical_game_dir_key(game_dir)
+        if key in games and isinstance(games[key], dict):
+            return games[key], False
+    if allow_last_fallback:
+        last_key = str(manifest.get("last_game_dir") or "").strip()
+        if last_key and last_key in games and isinstance(games[last_key], dict):
+            return games[last_key], True
+    return None, False
+
+
+def remove_deployment_manifest_entry(
+    game_dir: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    *,
+    canonical_key: Optional[str] = None,
+) -> bool:
+    """Remove a rolled-back game's entry from deployment_manifest.json atomically."""
+    key = str(canonical_key or "").strip()
+    if not key and game_dir is not None:
+        key = canonical_game_dir_key(game_dir)
+    if not key:
+        return False
+    manifest = load_deployment_manifest(manifest_path)
+    games: Dict[str, Any] = manifest.get("games", {})
+    removed = games.pop(key, None) is not None
+    if manifest.get("last_game_dir") == key:
+        manifest["last_game_dir"] = next(reversed(games.keys()), "") if games else ""
+    if removed:
+        save_deployment_manifest(manifest, manifest_path)
+    return removed
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if `path` itself is a symlink or Win32 reparse point (junction)."""
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        file_attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return bool(file_attrs & reparse_flag)
+    except OSError:
+        return False
+
+
+def _resolve_contained_game_path(
+    raw_path: Path | str,
+    *,
+    game_dir: Path,
+    exe_dir: Path,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve `raw_path` and verify strict containment inside `exe_dir` or `game_dir`."""
+    raw_str = str(raw_path or "").strip()
+    if not raw_str:
+        return None, "empty path"
+    cand = Path(raw_str)
+    if not cand.is_absolute():
+        cand = exe_dir / cand
+
+    game_norm = os.path.normcase(str(game_dir))
+    cur = cand
+    while cur != cur.parent and os.path.normcase(str(cur)) != game_norm:
+        if _is_reparse_or_symlink(cur):
+            try:
+                link_target = cur.resolve()
+            except OSError as exc:
+                return None, f"unresolvable symlink/junction '{cur}': {exc}"
+            if cur == cand or not link_target.is_relative_to(game_dir):
+                return None, f"symlink/junction '{cur}' is not allowed or escapes '{game_dir}'"
+        cur = cur.parent
+
+    try:
+        resolved = cand.resolve()
+    except OSError as exc:
+        return None, f"cannot resolve '{cand}': {exc}"
+
+    if resolved == game_dir or resolved == exe_dir:
+        return None, f"target '{resolved}' points to directory root instead of a file"
+    if not (resolved.is_relative_to(exe_dir) or resolved.is_relative_to(game_dir)):
+        return None, f"target '{resolved}' escapes game directory '{game_dir}'"
+    return resolved, None
+
+
+def rollback_from_manifest_entry(
+    entry: Dict[str, Any],
+    *,
+    on_log: Optional[LogCallback] = None,
+    manifest_path: Optional[Path | str] = None,
+    allowed_backup_root: Optional[Path | str] = None,
+) -> List[str]:
+    """Execute rollback from a persisted deployment_manifest.json entry with strict path containment."""
+    errors: List[str] = []
+
+    def _warn_reject(msg: str) -> None:
+        _LOGGER.warning("[Manifest Rollback Security] %s", msg)
+        if on_log:
+            on_log(f"[Rollback Security] WARNING: {msg}")
+        errors.append(msg)
+
+    raw_game_dir = str(entry.get("game_dir") or "").strip()
+    if not raw_game_dir:
+        _warn_reject("Rejected manifest rollback: missing 'game_dir' in manifest entry.")
+        return errors
+
+    try:
+        game_dir = Path(raw_game_dir).resolve()
+        raw_exe_dir = str(entry.get("exe_dir") or raw_game_dir).strip()
+        exe_dir = Path(raw_exe_dir).resolve()
+    except OSError as exc:
+        _warn_reject(f"Rejected manifest rollback: invalid game_dir/exe_dir ({exc}).")
+        return errors
+
+    if not exe_dir.is_relative_to(game_dir):
+        _warn_reject(
+            f"Rejected manifest rollback: exe_dir '{exe_dir}' is outside game_dir '{game_dir}'."
+        )
+        return errors
+
+    mode = str(entry.get("mode") or "")
+    default_bkp = (
+        get_writable_data_dir() / "deploy_backups" / ("lumaplay" if mode == "lumaplay" else "r1_proxy")
+    )
+    bkp_root_raw = str(entry.get("backup_root") or "").strip()
+    try:
+        bkp_root = (Path(bkp_root_raw) if bkp_root_raw else default_bkp).resolve()
+        if allowed_backup_root is not None:
+            allowed_bkp = Path(allowed_backup_root).resolve()
+            bkp_ok = bkp_root.is_relative_to(allowed_bkp)
+        else:
+            allowed_bkp = get_writable_data_dir().resolve()
+            bkp_ok = (bkp_root != allowed_bkp) and bkp_root.is_relative_to(allowed_bkp)
+    except OSError as exc:
+        _warn_reject(f"Rejected manifest rollback: invalid backup_root ({exc}).")
+        return errors
+
+    if not bkp_ok:
+        _warn_reject(
+            f"Rejected manifest rollback: backup_root '{bkp_root}' violates containment under '{allowed_bkp}'."
+        )
+        return errors
+
+    deployer = FileDeployer(
+        backup_root=bkp_root,
+        enforce_restrictions=False,
+        on_log=on_log,
+    )
+
+    raw_backups = entry.get("backups") or []
+    for b_dict in reversed(raw_backups):
+        if not isinstance(b_dict, dict):
+            continue
+        bid = str(b_dict.get("backup_id") or "").strip()
+        orig_p_raw = str(b_dict.get("original_path") or "").strip()
+        bak_p_raw = str(b_dict.get("backup_path") or "").strip()
+
+        safe_orig_p, orig_err = _resolve_contained_game_path(
+            orig_p_raw, game_dir=game_dir, exe_dir=exe_dir
+        )
+        if safe_orig_p is None:
+            _warn_reject(f"Blocked out-of-bounds backup restore target '{orig_p_raw}': {orig_err}")
+            continue
+
+        if bak_p_raw:
+            try:
+                bak_resolved = Path(bak_p_raw).resolve()
+            except OSError as exc:
+                _warn_reject(f"Blocked invalid backup_path '{bak_p_raw}': {exc}")
+                continue
+            if bak_resolved == bkp_root or not bak_resolved.is_relative_to(bkp_root):
+                _warn_reject(
+                    f"Blocked out-of-root backup_path '{bak_p_raw}' (outside '{bkp_root}')."
+                )
+                continue
+        else:
+            bak_resolved = Path()
+
+        stored_entry = deployer.get_backup(bid) if bid else None
+        if stored_entry is not None:
+            stored_orig, st_err = _resolve_contained_game_path(
+                stored_entry.original_path, game_dir=game_dir, exe_dir=exe_dir
+            )
+            if stored_orig is None:
+                _warn_reject(
+                    f"Blocked tampered backup manifest original_path '{stored_entry.original_path}': {st_err}"
+                )
+                continue
+            try:
+                stored_bak = Path(stored_entry.backup_path).resolve()
+            except OSError as exc:
+                _warn_reject(f"Blocked unreadable stored backup_path for '{bid}': {exc}")
+                continue
+            if stored_bak == bkp_root or not stored_bak.is_relative_to(bkp_root):
+                _warn_reject(
+                    f"Blocked stored backup_path '{stored_bak}' escaping backup_root '{bkp_root}'."
+                )
+                continue
+            bak_check_path = stored_bak
+        else:
+            bak_check_path = bak_resolved
+
+        if mode != "lumaplay" and bak_check_path.is_file() and (
+            is_universal_proxy_dll(bak_check_path) or is_universal_sideload_dll(bak_check_path)
+        ):
+            continue
+        try:
+            res = deployer.restore_backup(bid, dest_override=safe_orig_p, confirmed=True)
+            if res.status != "completed":
+                errors.append(f"Restore failed for {safe_orig_p}: {res.message}")
+        except Exception as exc:
+            errors.append(f"Restore error for {safe_orig_p} ({bid}): {exc}")
+
+    # Defensive restore from renamed_originals if proxy loader is still present on disk
+    for pair in entry.get("renamed_originals") or []:
+        if not isinstance(pair, dict):
+            continue
+        orig_name = str(pair.get("orig_name") or "").strip()
+        renamed_name = str(pair.get("renamed_name") or "").strip()
+        if not orig_name or not renamed_name:
+            continue
+        if (
+            Path(orig_name).name != orig_name
+            or orig_name in (".", "..")
+            or "/" in orig_name
+            or "\\" in orig_name
+            or ":" in orig_name
+            or Path(renamed_name).name != renamed_name
+            or renamed_name in (".", "..")
+            or "/" in renamed_name
+            or "\\" in renamed_name
+            or ":" in renamed_name
+        ):
+            _warn_reject(
+                f"Blocked traversal in renamed_originals ({orig_name!r} <-> {renamed_name!r})."
+            )
+            continue
+        orig_p, orig_err = _resolve_contained_game_path(
+            exe_dir / orig_name, game_dir=game_dir, exe_dir=exe_dir
+        )
+        renamed_p, ren_err = _resolve_contained_game_path(
+            exe_dir / renamed_name, game_dir=game_dir, exe_dir=exe_dir
+        )
+        if orig_p is None or renamed_p is None:
+            _warn_reject(
+                f"Blocked out-of-bounds renamed_originals ({orig_err or ren_err})."
+            )
+            continue
+        if is_universal_proxy_dll(orig_p) and renamed_p.is_file() and not is_universal_proxy_dll(renamed_p):
+            res = deployer.deploy_file(
+                renamed_p,
+                orig_p,
+                mode="replace",
+                create_backup=False,
+                verify_hash=True,
+                confirmed=True,
+            )
+            if res.status != "completed":
+                errors.append(f"Fallback restore failed for {orig_p}: {res.message}")
+
+    for created_raw in reversed(entry.get("created_files") or []):
+        safe_cp, cp_err = _resolve_contained_game_path(
+            str(created_raw), game_dir=game_dir, exe_dir=exe_dir
+        )
+        if safe_cp is None:
+            _warn_reject(f"Blocked out-of-bounds created_files deletion '{created_raw}': {cp_err}")
+            continue
+        if safe_cp.exists():
+            # Safety invariant: never unlink version.dll unless it is ours
+            if safe_cp.name.lower() == "version.dll" and not is_universal_sideload_dll(safe_cp):
+                continue
+            try:
+                os.chmod(safe_cp, stat.S_IWRITE | stat.S_IREAD)
+                safe_cp.unlink()
+            except OSError as exc:
+                errors.append(f"Failed to remove {safe_cp}: {exc}")
+
+    if not errors:
+        pref_key = str(entry.get("canonical_key") or "").strip()
+        if pref_key or entry.get("game_dir"):
+            remove_deployment_manifest_entry(
+                entry.get("game_dir"),
+                manifest_path=manifest_path,
+                canonical_key=pref_key or None,
+            )
+    return errors
+
+
+@dataclass
+class OnDiskRollbackPlan:
+    """Tier 3 on-disk smart fallback rollback plan when no manifest/session entry exists."""
+
+    game_dir: Path
+    exe_dir: Path
+    restore_pairs: List[Tuple[Path, Path]] = field(default_factory=list)  # (renamed_orig, target_loader)
+    delete_files: List[Path] = field(default_factory=list)
+    descriptions: List[str] = field(default_factory=list)
+    has_sideload_version: bool = False
+
+
+def plan_ondisk_smart_rollback(
+    game_dir: Path | str,
+    *,
+    main_exe: Optional[Path | str] = None,
+) -> Optional[OnDiskRollbackPlan]:
+    """Inspect game_dir for a reversible Light Proxy or our Side-load setup without manifest."""
+    gdir = Path(game_dir)
+    if not gdir.is_dir():
+        return None
+    insp = inspect_game_folder(gdir, main_exe=main_exe)
+    exe_dir = insp.main_exe.parent if insp.main_exe else gdir
+
+    restore_pairs: List[Tuple[Path, Path]] = []
+    delete_files: List[Path] = []
+    descriptions: List[str] = []
+    has_sideload_version = False
+
+    seen_targets: set[str] = set()
+    for loader_name, orig_name in _PROXY_RENAME_PAIRS:
+        loader_p = exe_dir / loader_name
+        orig_p = exe_dir / orig_name
+        lkey = loader_name.lower()
+        if lkey in seen_targets:
+            continue
+        if is_universal_proxy_dll(loader_p) and orig_p.is_file() and not is_universal_proxy_dll(orig_p):
+            seen_targets.add(lkey)
+            restore_pairs.append((orig_p, loader_p))
+            delete_files.append(orig_p)
+            descriptions.append(f"Restore {orig_name} -> {loader_name} (and remove {orig_name})")
+
+    version_p = exe_dir / "version.dll"
+    if version_p.is_file() and is_universal_sideload_dll(version_p):
+        has_sideload_version = True
+        delete_files.append(version_p)
+        descriptions.append(
+            "Remove our Side-load IAT Hook version.dll "
+            "(Note: without a manifest record, any previously backed-up foreign version.dll "
+            "such as ASI Loader / ReShade will NOT be restored automatically; check deploy_backups/r1_proxy if you had one)"
+        )
+
+    if not restore_pairs and not delete_files:
+        return None
+
+    ini_p = exe_dir / "uplay_ach_map.ini"
+    if ini_p.is_file():
+        delete_files.append(ini_p)
+        descriptions.append("Remove uplay_ach_map.ini")
+
+    return OnDiskRollbackPlan(
+        game_dir=gdir,
+        exe_dir=exe_dir,
+        restore_pairs=restore_pairs,
+        delete_files=delete_files,
+        descriptions=descriptions,
+        has_sideload_version=has_sideload_version,
+    )
+
+
+def execute_ondisk_smart_rollback(
+    plan: OnDiskRollbackPlan,
+    *,
+    backup_root: Optional[Path | str] = None,
+    on_log: Optional[LogCallback] = None,
+) -> List[str]:
+    """Execute a confirmed Tier 3 OnDiskRollbackPlan safely."""
+    errors: List[str] = []
+    bkp_root = (
+        Path(backup_root)
+        if backup_root is not None
+        else (get_writable_data_dir() / "deploy_backups" / "r1_proxy")
+    )
+    deployer = FileDeployer(
+        backup_root=bkp_root,
+        enforce_restrictions=False,
+        on_log=on_log,
+    )
+
+    for src_orig, dst_loader in plan.restore_pairs:
+        res = deployer.deploy_file(
+            src_orig,
+            dst_loader,
+            mode="replace",
+            create_backup=False,
+            verify_hash=True,
+            confirmed=True,
+        )
+        if res.status != "completed":
+            errors.append(f"Failed to restore {src_orig.name} -> {dst_loader.name}: {res.message}")
+
+    if not errors:
+        for del_p in plan.delete_files:
+            if del_p.exists():
+                if del_p.name.lower() == "version.dll" and not is_universal_sideload_dll(del_p):
+                    continue
+                try:
+                    os.chmod(del_p, stat.S_IWRITE | stat.S_IREAD)
+                    del_p.unlink()
+                except OSError as exc:
+                    errors.append(f"Failed to remove {del_p}: {exc}")
+
+    return errors
+
+
+@dataclass
+class RollbackResolution:
+    """Deterministic 4-step rollback resolution across Session, Exact Manifest, On-Disk, and Last-Game."""
+
+    tier: str  # "session_proxy" | "session_lumaplay" | "manifest_exact" | "ondisk_smart" | "manifest_last_fallback" | "none"
+    session_report: Any = None
+    manifest_entry: Optional[Dict[str, Any]] = None
+    ondisk_plan: Optional[OnDiskRollbackPlan] = None
+
+
+def resolve_rollback_target(
+    selected_dir: Optional[Path | str],
+    *,
+    last_proxy_deploy: Any = None,
+    last_lumaplay_deploy: Any = None,
+    main_exe: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+) -> RollbackResolution:
+    """Resolve rollback target in strict priority order:
+    1) Tier 1: In-memory session record matching `selected_dir` (or last session if `selected_dir` is None)
+    2) Tier 2: Exact persistent manifest match for `selected_dir` (`allow_last_fallback=False`)
+    3) Tier 3: On-disk smart fallback on `selected_dir` (`plan_ondisk_smart_rollback`)
+    4) Fallback: Last-game persistent manifest entry (`allow_last_fallback=True`) ONLY when `selected_dir`
+       is None or after Tier 3 found nothing on `selected_dir`.
+    """
+    sel_path: Optional[Path] = None
+    if selected_dir is not None and str(selected_dir).strip():
+        cand = Path(selected_dir)
+        if cand.is_dir():
+            sel_path = cand
+    selected_key = canonical_game_dir_key(sel_path) if sel_path is not None else ""
+
+    # 1. Tier 1 (Session)
+    if last_proxy_deploy is not None:
+        sess_key = canonical_game_dir_key(last_proxy_deploy.game_dir)
+        if not selected_key or selected_key == sess_key:
+            return RollbackResolution(tier="session_proxy", session_report=last_proxy_deploy)
+
+    if last_lumaplay_deploy is not None:
+        sess_key = canonical_game_dir_key(last_lumaplay_deploy.game_dir)
+        if not selected_key or selected_key == sess_key:
+            return RollbackResolution(tier="session_lumaplay", session_report=last_lumaplay_deploy)
+
+    # 2. Tier 2 (Exact Manifest Match)
+    if sel_path is not None:
+        exact_entry, _ = get_deployment_manifest_entry(
+            sel_path,
+            allow_last_fallback=False,
+            manifest_path=manifest_path,
+        )
+        if exact_entry is not None:
+            return RollbackResolution(tier="manifest_exact", manifest_entry=exact_entry)
+
+    # 3. Tier 3 (On-Disk Smart Fallback on selected_dir)
+    if sel_path is not None:
+        plan = plan_ondisk_smart_rollback(sel_path, main_exe=main_exe)
+        if plan is not None:
+            return RollbackResolution(tier="ondisk_smart", ondisk_plan=plan)
+
+    # 4. Last-Game Manifest Fallback (only when selected_dir is None or Tier 3 found nothing)
+    last_entry, _ = get_deployment_manifest_entry(
+        None,
+        allow_last_fallback=True,
+        manifest_path=manifest_path,
+    )
+    if last_entry is not None:
+        return RollbackResolution(tier="manifest_last_fallback", manifest_entry=last_entry)
+
+    return RollbackResolution(tier="none")
+
+
+# --- Unified Quick Play Decision Helper (Single Source of Truth for UI & Diagnostics) ---
+
+
+def detect_ali213_in_inspection(
+    insp: GameFolderInspection,
+    exe_dir: Path,
+) -> Optional[Tuple[str, List[str]]]:
+    """Return (filename, reasons) if an ALI213 loader DLL is present in the game folder."""
+    for fl in insp.folder_loaders:
+        if fl.is_ali213_emulator:
+            return fl.filename, [r for r in fl.reasons if "ALI213" in r] or ["ALI213 signature"]
+    for orig_name in (
+        "uplay_r1_orig64.dll",
+        "uplay_r1_orig32.dll",
+        "uplay_r2_orig64.dll",
+        "uplay_r2_orig32.dll",
+    ):
+        cand = exe_dir / orig_name
+        if cand.is_file():
+            is_ali, hits = is_ali213_emulator_dll(cand)
+            if is_ali:
+                return orig_name, hits
+    return None
+
+
+@dataclass(frozen=True)
+class QuickPlayPlan:
+    """Unified decision output consumed identically by Quick Play status bar, launcher, and diagnostics."""
+
+    action: str
+    status_line: str
+    badge_text: str
+    badge_tone: str  # "emerald" | "sky" | "amber"
+    cta_text: str
+    proxy_ready: bool = False
+    sideload_ready: bool = False
+    luma_ready: bool = False
+    ali213_hit: Optional[Tuple[str, List[str]]] = None
+    codex_fallback: Optional[Tuple[Path, Optional[Path]]] = None
+
+
+def resolve_quick_play_plan(
+    insp: GameFolderInspection,
+    *,
+    strict_sig: bool = False,
+    luma_ready: bool = False,
+    proxy_runtime_dir: Optional[Path | str] = None,
+    codex_fallback_dir: Optional[Path | str] = None,
+) -> QuickPlayPlan:
+    """Single source of truth for Quick Play mode selection and status-bar display."""
+    exe_dir = insp.main_exe.parent if insp.main_exe else insp.game_dir
+    arch = insp.arch or "?"
+    profile = insp.profile or "?"
+
+    loader_candidates = (
+        ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
+        if arch == "x64"
+        else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
+    )
+    proxy_ready = (
+        any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
+        and (exe_dir / "uplay_ach_map.ini").is_file()
+    )
+    sideload_ready = (
+        is_universal_sideload_dll(exe_dir / "version.dll")
+        and (exe_dir / "uplay_ach_map.ini").is_file()
+    )
+    ali213_hit = detect_ali213_in_inspection(insp, exe_dir)
+
+    if proxy_ready and ali213_hit is not None:
+        ali_name, _ = ali213_hit
+        return QuickPlayPlan(
+            action="block_ali213_behind_proxy",
+            status_line=(
+                f"WARNING: '{ali_name}' is an ALI213 loader (refuses proxy renaming) — "
+                "click 'Rollback Last Setup' then click Setup to deploy Side-load (version.dll)."
+            ),
+            badge_text="  WARNING • ALI213 PROXY  ",
+            badge_tone="amber",
+            cta_text="▶   Play Now (ALI213 Warning)",
+            proxy_ready=True,
+            sideload_ready=sideload_ready,
+            luma_ready=luma_ready,
+            ali213_hit=ali213_hit,
+        )
+
+    if sideload_ready:
+        return QuickPlayPlan(
+            action="launch_sideload",
+            status_line=(
+                "Mode: Side-load IAT Hook (version.dll) installed -> writes directly to GSE Saves "
+                "(ALI213 untouched)"
+            ),
+            badge_text="  READY • SIDE-LOAD HOOK  ",
+            badge_tone="emerald",
+            cta_text="▶   Play Now (Side-load Ready)",
+            sideload_ready=True,
+            luma_ready=luma_ready,
+            ali213_hit=ali213_hit,
+        )
+
+    if proxy_ready:
+        return QuickPlayPlan(
+            action="launch_proxy",
+            status_line="Mode: Light Proxy installed -> writes directly to GSE Saves",
+            badge_text="  READY • LIGHT PROXY  ",
+            badge_tone="emerald",
+            cta_text="▶   Play Now (Light Proxy Ready)",
+            proxy_ready=True,
+            luma_ready=luma_ready,
+        )
+
+    if luma_ready:
+        return QuickPlayPlan(
+            action="launch_lumaplay",
+            status_line="Mode: LumaPlay installed -> launches game + live watcher to GSE Saves",
+            badge_text="  READY • LUMAPLAY  ",
+            badge_tone="emerald",
+            cta_text="▶   Play Now (LumaPlay Ready)",
+            luma_ready=True,
+            ali213_hit=ali213_hit,
+        )
+
+    if profile == PROFILE_UPC_R2:
+        return QuickPlayPlan(
+            action="setup_r2_proxy",
+            status_line="Auto Plan: Will install Light R2 Proxy (writes directly to GSE Saves)",
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+            ali213_hit=ali213_hit,
+        )
+
+    if strict_sig:
+        return QuickPlayPlan(
+            action="setup_lumaplay_strict",
+            status_line="Auto Plan: Will install LumaPlay (required for strict signed-DLL check)",
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+            ali213_hit=ali213_hit,
+        )
+
+    has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
+    has_cracked_loader = any(not fl.is_clean_original for fl in insp.folder_loaders)
+    req_fns = (insp.exe_report.imported_uplay_functions or ()) if insp.exe_report else ()
+
+    # Evaluate ALI213 before Orbit / side-loaded detour branches to match deploy_r1_proxy() precedence
+    if ali213_hit is not None:
+        ali_name, _ali_hits = ali213_hit
+        p_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
+        sl_name = "uplay_r1_sideload64.dll" if arch == "x64" else "uplay_r1_sideload32.dll"
+        if insp.main_exe and can_sideload_version_iat_hook(insp.main_exe)[0] and (p_dir / sl_name).is_file():
+            return QuickPlayPlan(
+                action="setup_ali213_sideload",
+                status_line=(
+                    "Auto Plan: ALI213 loader detected -> will install Side-load IAT Hook "
+                    "(version.dll, keeps ALI213 untouched)"
+                ),
+                badge_text="  NEEDS SETUP  ",
+                badge_tone="sky",
+                cta_text="▶   Setup & Play Now (Auto)",
+                ali213_hit=ali213_hit,
+            )
+
+        codex_fb = find_compatible_codex_fallback(
+            arch,
+            req_fns,
+            fallback_root=codex_fallback_dir,
+        )
+        if codex_fb is not None:
+            return QuickPlayPlan(
+                action="setup_ali213_codex",
+                status_line=(
+                    f"Auto Plan: ALI213 loader detected -> will deploy local CODEX fallback "
+                    f"('{codex_fb[0].name}') behind Light Proxy"
+                ),
+                badge_text="  NEEDS SETUP  ",
+                badge_tone="sky",
+                cta_text="▶   Setup & Play Now (Auto)",
+                ali213_hit=ali213_hit,
+                codex_fallback=codex_fb,
+            )
+
+        lumaplay_compatible = (
+            not has_upc_r1
+            and not insp.side_loaded_detours
+            and profile not in (PROFILE_UPC_R2, PROFILE_R1_2011_ORBIT, PROFILE_ORBIT_ONLY, PROFILE_NONE)
+        )
+        if lumaplay_compatible:
+            return QuickPlayPlan(
+                action="setup_ali213_lumaplay",
+                status_line=(
+                    "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
+                    "-> will install LumaPlay"
+                ),
+                badge_text="  NEEDS SETUP  ",
+                badge_tone="sky",
+                cta_text="▶   Setup & Play Now (Auto)",
+                ali213_hit=ali213_hit,
+            )
+
+        return QuickPlayPlan(
+            action="block_ali213_unsupported",
+            status_line=(
+                f"BLOCKED: ALI213 loader '{ali_name}' is incompatible with Light Proxy renaming "
+                f"and profile '{profile}' cannot fall back automatically."
+            ),
+            badge_text="  WARNING • ALI213 BLOCKED  ",
+            badge_tone="amber",
+            cta_text="▶   ALI213 Not Supported",
+            ali213_hit=ali213_hit,
+        )
+
+    if profile == PROFILE_R1_2011_ORBIT:
+        return QuickPlayPlan(
+            action="setup_r1_proxy_orbit",
+            status_line="Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)",
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+            ali213_hit=ali213_hit,
+        )
+
+    if insp.side_loaded_detours:
+        return QuickPlayPlan(
+            action="setup_r1_proxy_detour",
+            status_line=(
+                f"Auto Plan: Will install Light R1 Proxy "
+                f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
+            ),
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+            ali213_hit=ali213_hit,
+        )
+
+    if has_upc_r1 or has_cracked_loader:
+        return QuickPlayPlan(
+            action="setup_r1_proxy",
+            status_line="Auto Plan: Will install Light R1 Proxy (writes directly to GSE Saves)",
+            badge_text="  NEEDS SETUP  ",
+            badge_tone="sky",
+            cta_text="▶   Setup & Play Now (Auto)",
+        )
+
+    return QuickPlayPlan(
+        action="setup_lumaplay",
+        status_line="Auto Plan: Click 'Setup & Play Now (Auto)' to configure & launch",
+        badge_text="  NEEDS SETUP  ",
+        badge_tone="sky",
+        cta_text="▶   Setup & Play Now (Auto)",
+    )

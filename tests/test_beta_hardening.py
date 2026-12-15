@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import tempfile
 import threading
 import tkinter as tk
 import unittest
 from pathlib import Path
+from typing import Optional, Tuple
 from unittest import mock
 
 import main as app_main
@@ -40,6 +43,51 @@ class _ObservableRunningSet(set):
             self._hook_fired = True
             hook = self.after_first_discard
             hook()
+
+
+def _require_native_tests() -> bool:
+    return os.environ.get("REQUIRE_NATIVE_TESTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _find_mingw32_gpp() -> Optional[Path]:
+    """Discover 32-bit MinGW g++ portably across GitHub Actions (setup-msys2) and local MSYS2."""
+    which_i686 = shutil.which("i686-w64-mingw32-g++")
+    if which_i686:
+        p = Path(which_i686)
+        if p.is_file():
+            return p
+    candidates = []
+    msys_root = os.environ.get("MSYS2_ROOT", "").strip()
+    if msys_root:
+        candidates.append(Path(msys_root) / "mingw32" / "bin" / "g++.exe")
+        candidates.append(Path(msys_root) / "mingw32" / "bin" / "i686-w64-mingw32-g++.exe")
+    candidates.append(Path(r"C:\msys64\mingw32\bin\g++.exe"))
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_mingw64_tools() -> Optional[Tuple[Path, Path]]:
+    """Discover 64-bit MinGW g++ and dlltool portably across GitHub Actions (setup-msys2) and local MSYS2."""
+    roots = []
+    msys_root = os.environ.get("MSYS2_ROOT", "").strip()
+    if msys_root:
+        roots.extend([Path(msys_root) / "ucrt64" / "bin", Path(msys_root) / "mingw64" / "bin"])
+    roots.extend([Path(r"C:\msys64\ucrt64\bin"), Path(r"C:\msys64\mingw64\bin")])
+    for rdir in roots:
+        gpp = rdir / "g++.exe"
+        dlltool = rdir / "dlltool.exe"
+        if gpp.is_file() and dlltool.is_file():
+            return gpp, dlltool
+    which_x64 = shutil.which("x86_64-w64-mingw32-g++")
+    if which_x64:
+        gpp = Path(which_x64)
+        cand_dt = gpp.parent / "dlltool.exe"
+        which_dt = str(cand_dt) if cand_dt.is_file() else (shutil.which("x86_64-w64-mingw32-dlltool") or shutil.which("dlltool"))
+        if gpp.is_file() and which_dt and Path(which_dt).is_file():
+            return gpp, Path(which_dt)
+    return None
 
 
 class TestBetaHardening(unittest.TestCase):
@@ -512,14 +560,13 @@ class TestBetaHardening(unittest.TestCase):
 
     # --- Native C++ Proxy Tests (N1 Re-entrancy, BOM/Quarantine, Atomic Reclaim, Early Log) ---
 
-    @unittest.skipUnless(
-        (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r1_proxy64.dll").is_file()
-        and (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r2_proxy64.dll").is_file(),
-        "Compiled x64 native proxy DLLs not present (gitignored on cloud CI)",
-    )
+    def _skip_or_fail_native(self, reason: str) -> None:
+        if _require_native_tests():
+            self.fail(f"REQUIRE_NATIVE_TESTS=1: {reason}")
+        self.skipTest(reason)
+
     def test_native_proxies_early_log_bom_and_corrupt_json_quarantine(self) -> None:
         import json
-        import shutil
         import subprocess
         import sys
         from core.proxy_deployer import parse_proxy_log
@@ -527,6 +574,8 @@ class TestBetaHardening(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         r1_proxy = repo_root / "runtime" / "proxy" / "uplay_r1_proxy64.dll"
         r2_proxy = repo_root / "runtime" / "proxy" / "uplay_r2_proxy64.dll"
+        if not (r1_proxy.is_file() and r2_proxy.is_file()):
+            self._skip_or_fail_native("Compiled x64 native proxy DLLs not present")
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp) / "ألعاب_اختبار"
@@ -628,23 +677,21 @@ class TestBetaHardening(unittest.TestCase):
             self.assertIn("Reclaim pass [1/PostLoader] completed:", r2_log)
             self.assertIn("Reclaim pass [2/Deferred150ms] completed:", r2_log)
 
-    @unittest.skipUnless(
-        (Path(__file__).resolve().parent.parent / "runtime" / "proxy" / "uplay_r1_proxy64.dll").is_file()
-        and Path(r"C:\msys64\ucrt64\bin\g++.exe").is_file(),
-        "Requires compiled uplay_r1_proxy64.dll and local MSYS2 UCRT64 g++",
-    )
     def test_native_proxy_reentrancy_guard_routes_to_orig_without_stack_overflow(self) -> None:
         import json
-        import os
-        import shutil
         import subprocess
 
         repo_root = Path(__file__).resolve().parent.parent
         r1_proxy = repo_root / "runtime" / "proxy" / "uplay_r1_proxy64.dll"
-        gpp = r"C:\msys64\ucrt64\bin\g++.exe"
-        dlltool = r"C:\msys64\ucrt64\bin\dlltool.exe"
+        tools64 = _find_mingw64_tools()
+        if not r1_proxy.is_file() or tools64 is None:
+            self._skip_or_fail_native("Requires compiled uplay_r1_proxy64.dll and MSYS2 UCRT64/MinGW64 g++ + dlltool")
+        assert tools64 is not None
+        gpp_path, dlltool_path = tools64
+        gpp = str(gpp_path)
+        dlltool = str(dlltool_path)
         env = os.environ.copy()
-        env["PATH"] = r"C:\msys64\ucrt64\bin;" + env["PATH"]
+        env["PATH"] = f"{gpp_path.parent};{env.get('PATH', '')}"
 
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
@@ -749,7 +796,13 @@ extern "C" __declspec(dllimport) void __cdecl TouchDetour();
 extern "C" __declspec(dllimport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int, void*);
 int main() {
     TouchDetour();
-    Sleep(50);
+    for (int i = 0; i < 80; ++i) {
+        if (GetFileAttributesW(L"uplay_ach_debug.log") != INVALID_FILE_ATTRIBUTES) {
+            Sleep(25);
+            break;
+        }
+        Sleep(25);
+    }
     int rc = UPLAY_ACH_EarnAchievement(1, nullptr);
     std::printf("rc=%d\n", rc);
     return (rc == 1077) ? 0 : 3;
@@ -788,6 +841,191 @@ int main() {
             self.assertIn("Reclaimed external in-memory detour", dbg)
             # Recorded exactly once despite re-entry!
             self.assertEqual(dbg.count("UPLAY_ACH_EarnAchievement -> RawID=1"), 1)
+
+    def test_sideload32_pe32_exports_deploy_rollback_and_live_x86_iat_hook(self) -> None:
+        import json
+        import subprocess
+        from core.pe_detector import PE_MACHINE_X86, parse_pe
+        from tests.test_pe_detector import _build_synthetic_pe
+
+        repo_root = Path(__file__).resolve().parent.parent
+        sideload32 = repo_root / "runtime" / "proxy" / "uplay_r1_sideload32.dll"
+        if not sideload32.is_file():
+            self._skip_or_fail_native("Requires compiled runtime/proxy/uplay_r1_sideload32.dll")
+
+        pe = parse_pe(sideload32)
+        self.assertTrue(pe.is_pe)
+        self.assertTrue(pe.is_dll)
+        self.assertEqual(pe.machine, PE_MACHINE_X86)
+        self.assertEqual(pe.arch, "x86")
+        expected_17 = {
+            "GetFileVersionInfoA",
+            "GetFileVersionInfoByHandle",
+            "GetFileVersionInfoExA",
+            "GetFileVersionInfoExW",
+            "GetFileVersionInfoSizeA",
+            "GetFileVersionInfoSizeExA",
+            "GetFileVersionInfoSizeExW",
+            "GetFileVersionInfoSizeW",
+            "GetFileVersionInfoW",
+            "VerFindFileA",
+            "VerFindFileW",
+            "VerInstallFileA",
+            "VerInstallFileW",
+            "VerLanguageNameA",
+            "VerLanguageNameW",
+            "VerQueryValueA",
+            "VerQueryValueW",
+        }
+        self.assertTrue(expected_17.issubset(set(pe.export_names)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            gdir = troot / "Game32"
+            gdir.mkdir()
+            (gdir / "Game32.exe").write_bytes(
+                _build_synthetic_pe(
+                    arch="x86",
+                    is_dll=False,
+                    static_imports={
+                        "VERSION.dll": ["GetFileVersionInfoSizeW"],
+                        "uplay_r1_loader.dll": ["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+                    },
+                )
+            )
+            ali32 = _build_synthetic_pe(
+                arch="x86",
+                is_dll=True,
+                static_imports={"KERNEL32.dll": ["GetModuleFileNameA"]},
+                exports=["THEGFW", "UPLAY_Startup", "UPLAY_ACH_EarnAchievement"],
+                section_name=".ALI2130",
+            )
+            (gdir / "uplay_r1_loader.dll").write_bytes(ali32)
+            rep = deploy_r1_proxy(
+                game={"name": "Mock x86 ALI213", "slug": "mock32", "steam_appid": "12345", "achievements": {"5": {}}},
+                game_dir=gdir,
+                backup_root=troot / "bkp",
+                manifest_path=troot / "manifest.json",
+            )
+            self.assertTrue(rep.ok)
+            self.assertEqual(rep.deployment_mode, "sideload_version_iat")
+            self.assertTrue((gdir / "version.dll").is_file())
+            self.assertEqual(rollback_r1_proxy(rep), [])
+            self.assertFalse((gdir / "version.dll").exists())
+            self.assertEqual((gdir / "uplay_r1_loader.dll").read_bytes(), ali32)
+
+            # Live x86 IAT hook integration harness with MinGW32 g++ (portable across local & CI setup-msys2)
+            gpp32 = _find_mingw32_gpp()
+            if os.name != "nt" or gpp32 is None:
+                self._skip_or_fail_native(
+                    "Requires Windows + MinGW32 g++ (i686-w64-mingw32-g++) for live x86 IAT hook harness"
+                )
+            assert gpp32 is not None
+            if True:
+                work = troot / "x86_live"
+                work.mkdir()
+                out_gse = troot / "gse32"
+                out_gse.mkdir()
+
+                mock_cpp = work / "mock32.cpp"
+                mock_cpp.write_text(
+                    r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstring>
+static int g_cnt = 0;
+extern "C" {
+__declspec(dllexport) int __cdecl UPLAY_Startup(unsigned int id, unsigned int, const char*) { return (id == 895) ? 0 : 2; }
+__declspec(dllexport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int id, void*) { if (id == 5) ++g_cnt; return 1; }
+__declspec(dllexport) int __cdecl UPLAY_Quit() { return g_cnt; }
+}
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        char p[MAX_PATH] = {0};
+        GetModuleFileNameA(hMod, p, MAX_PATH);
+        const char* s = strrchr(p, '\\');
+        if (_stricmp(s ? s + 1 : p, "uplay_r1_loader.dll") != 0) ExitProcess(99);
+    }
+    return TRUE;
+}
+""",
+                    encoding="utf-8",
+                )
+                host_cpp = work / "host32.cpp"
+                host_cpp.write_text(
+                    r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+extern "C" {
+DWORD WINAPI GetFileVersionInfoSizeW(LPCWSTR, LPDWORD);
+__declspec(dllimport) int __cdecl UPLAY_Startup(unsigned int, unsigned int, const char*);
+__declspec(dllimport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int, void*);
+__declspec(dllimport) int __cdecl UPLAY_Quit();
+}
+int main() {
+    DWORD d = 0;
+    if (GetFileVersionInfoSizeW(L"C:\\Windows\\System32\\kernel32.dll", &d) == 0) return 10;
+    for (int i = 0; i < 80; ++i) {
+        if (GetFileAttributesW(L"uplay_ach_debug.log") != INVALID_FILE_ATTRIBUTES) break;
+        Sleep(25);
+    }
+    if (UPLAY_Startup(895, 1, "en-US") != 0) return 11;
+    if (UPLAY_ACH_EarnAchievement(5, nullptr) != 1) return 12;
+    if (UPLAY_Quit() != 1) return 13;
+    return 0;
+}
+""",
+                    encoding="utf-8",
+                )
+                env32 = os.environ.copy()
+                env32["PATH"] = f"{gpp32.parent};{env32.get('PATH', '')}"
+                implib32 = work / "libuplay32.a"
+                subprocess.check_call(
+                    [
+                        str(gpp32),
+                        "-shared",
+                        "-O2",
+                        "-static",
+                        str(mock_cpp),
+                        "-o",
+                        str(work / "uplay_r1_loader.dll"),
+                        f"-Wl,--out-implib,{implib32}",
+                    ],
+                    env=env32,
+                )
+                subprocess.check_call(
+                    [
+                        str(gpp32),
+                        "-O2",
+                        "-static",
+                        str(host_cpp),
+                        str(implib32),
+                        "-lversion",
+                        "-o",
+                        str(work / "Host32.exe"),
+                    ],
+                    env=env32,
+                )
+                shutil.copy2(sideload32, work / "version.dll")
+                (work / "uplay_ach_map.ini").write_text(
+                    f"[Settings]\nSteamAppId = 311560\nKeyPrefix = Test32_Ach_\n"
+                    f"WriteGSE = 0\nWriteGoldberg = 0\nCustomJsonDir = {out_gse}\nDebugLog = 1\n",
+                    encoding="utf-8",
+                )
+                res32 = subprocess.run([str(work / "Host32.exe")], cwd=str(work), timeout=10)
+                self.assertEqual(res32.returncode, 0)
+                ach32 = json.loads((out_gse / "achievements.json").read_text(encoding="utf-8"))
+                self.assertTrue(ach32["Test32_Ach_5"]["earned"])
+
+    def test_require_native_tests_env_fails_instead_of_skipping(self) -> None:
+        with mock.patch.dict(os.environ, {"REQUIRE_NATIVE_TESTS": "1"}):
+            self.assertTrue(_require_native_tests())
+            with self.assertRaises(AssertionError):
+                self._skip_or_fail_native("missing binary test")
+        with mock.patch.dict(os.environ, {"REQUIRE_NATIVE_TESTS": "0"}):
+            self.assertFalse(_require_native_tests())
+            with self.assertRaises(unittest.SkipTest):
+                self._skip_or_fail_native("optional skip test")
 
 
 if __name__ == "__main__":

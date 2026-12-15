@@ -1,7 +1,7 @@
 # Build `--onedir` standalone release package(s) via PyInstaller and zip into dist/
 # Usage:
-#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Full_AIO.zip)
-#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.0.0_Public.zip)
+#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Full_AIO.zip)
+#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Public.zip)
 #   .\build_exe.ps1 -Mode both     -> builds both Full AIO and Public ZIPs + dist\SHA256SUMS.txt
 param(
     [ValidateSet("full", "public", "both")]
@@ -54,8 +54,30 @@ foreach ($m in $modesToBuild) {
     $dstRuntime = Join-Path $outDir "runtime"
     New-Item -ItemType Directory -Path $dstRuntime -Force | Out-Null
 
+    # Auto-build open-source proxy & version.dll side-load DLLs if missing and MSYS2 is available
+    $openSourceProxyDlls = @(
+        "uplay_r1_proxy32.dll",
+        "uplay_r1_proxy64.dll",
+        "uplay_r2_proxy32.dll",
+        "uplay_r2_proxy64.dll",
+        "uplay_r1_sideload32.dll",
+        "uplay_r1_sideload64.dll"
+    )
+    $srcProxyDir = Join-Path $srcRuntime "proxy"
+    $missingOpenSrc = $openSourceProxyDlls | Where-Object { -not (Test-Path (Join-Path $srcProxyDir $_)) }
+    if ($missingOpenSrc -and (Test-Path "C:\msys64\mingw32\bin\g++.exe")) {
+        Write-Host "Building missing open-source proxy/sideload DLLs via native_proxy\build_proxies.ps1..." -ForegroundColor Yellow
+        & (Join-Path $PSScriptRoot "native_proxy\build_proxies.ps1")
+    }
+
     if ($m -eq "full") {
-        # Full All-in-One: bundle all local loaders, LumaPlay x86/x64, R1/R2 proxies, README & manifest
+        # Full All-in-One: bundle all local loaders, LumaPlay x86/x64, R1/R2 proxies + version.dll side-load DLLs, README & manifest
+        foreach ($reqDll in $openSourceProxyDlls) {
+            $reqPath = Join-Path $srcProxyDir $reqDll
+            if (-not (Test-Path $reqPath)) {
+                throw "Missing required compiled proxy/sideload binary: $reqPath (run native_proxy\build_proxies.ps1 first)."
+            }
+        }
         $srcFiles = Get-ChildItem -Path $srcRuntime -Recurse -File | Where-Object { $_.Name -ne ".gitkeep" }
         foreach ($f in $srcFiles) {
             $rel = $f.FullName.Substring($srcRuntime.Length).TrimStart("\")
@@ -78,7 +100,12 @@ Quick Start (3 Steps):
 
 Windows Defender / Antivirus Note:
 If Windows Defender flags LumaPlay or a proxy DLL, add an exclusion for this folder (and your game folder), then re-extract if needed.
-For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
+
+System & Side-load Notes:
+- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
+- Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     } else {
         # Clean Public Release: ONLY open-source metadata, R1/R2 proxies, and our dynamic x86 loader
@@ -91,9 +118,12 @@ For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_
         $srcProxy = Join-Path $srcRuntime "proxy"
         $dstProxy = Join-Path $dstRuntime "proxy"
         New-Item -ItemType Directory -Path $dstProxy -Force | Out-Null
-        if (Test-Path $srcProxy) {
-            Get-ChildItem -Path $srcProxy -Filter "*.dll" -File | ForEach-Object {
-                Copy-Item -Path $_.FullName -Destination (Join-Path $dstProxy $_.Name) -Force
+        foreach ($openSrcDll in $openSourceProxyDlls) {
+            $dllSrcPath = Join-Path $srcProxy $openSrcDll
+            if (Test-Path $dllSrcPath) {
+                Copy-Item -Path $dllSrcPath -Destination (Join-Path $dstProxy $openSrcDll) -Force
+            } else {
+                throw "Missing required open-source proxy/sideload DLL for Public build: $dllSrcPath (run native_proxy\build_proxies.ps1 first)."
             }
         }
         $dynLoader = Join-Path $srcRuntime "loaders\r1_x86\uplay_r1_loader_dynamic_all.dll"
@@ -102,7 +132,7 @@ For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_
         if (Test-Path $dynLoader) {
             Copy-Item -Path $dynLoader -Destination (Join-Path $dstR1x86 "uplay_r1_loader_dynamic_all.dll") -Force
         }
-        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64", "lumaplay\x86", "lumaplay\x64")) {
+        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64")) {
             New-Item -ItemType Directory -Path (Join-Path $dstRuntime $emptySub) -Force | Out-Null
         }
 
@@ -116,10 +146,15 @@ Quick Start (3 Steps):
 3. Play & unlock achievements! Click "Check Game Log" to verify unlocks, or "Rollback Last Setup" to restore original files anytime.
 
 Note:
-This Public build ships with our open-source Universal Light R1 & R2 Proxies (works out of the box on Orbit, R1 & R2 titles).
+This Public build ships with our open-source Universal Light R1 & R2 Proxies and version.dll Side-load IAT Hook (works out of the box on Orbit, R1, ALI213 & R2 titles).
 Optional LumaPlay / signed Ubisoft loaders can be placed inside runtime\ (see runtime\README.md).
 If Windows Defender flags a proxy DLL, add an exclusion for this folder and your game folder.
-For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
+
+System & Side-load Notes:
+- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
+- Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     }
 

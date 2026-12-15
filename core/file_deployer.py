@@ -29,6 +29,7 @@ from core.atomic_io import (
     quarantine_corrupt_file,
 )
 from core.detector import ORBIT_DLLS, R1_DLLS, R2_DLLS, inspect_pe_file
+from core.pe_detector import is_ali213_emulator_dll
 
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
 
@@ -37,6 +38,16 @@ ConfirmCallback = Callable[[str], bool]
 
 # Isolated restriction: protected Ubisoft DRM/launcher loader filenames.
 PROTECTED_DRM_LOADERS = frozenset(name.lower() for name in (*R1_DLLS, *R2_DLLS, *ORBIT_DLLS))
+
+# Proxy original-loader target filenames that must never wrap an anti-rename ALI213 emulator DLL
+PROXY_ORIG_LOADER_NAMES = frozenset(
+    {
+        "uplay_r1_orig32.dll",
+        "uplay_r1_orig64.dll",
+        "uplay_r2_orig32.dll",
+        "uplay_r2_orig64.dll",
+    }
+)
 
 ARCH_DIR_ALIASES: Dict[str, Tuple[str, ...]] = {
     "x86": ("x86", "win32", "32bit", "32-bit", "i386"),
@@ -528,6 +539,38 @@ class FileDeployer:
                 dry_run=dry_run,
                 message=msg,
             )
+
+        if dst.name.lower() in PROXY_ORIG_LOADER_NAMES:
+            is_ali213, ali_hits = is_ali213_emulator_dll(src)
+            if is_ali213:
+                details = "; ".join(ali_hits) if ali_hits else "ALI213 signature"
+                msg = (
+                    f"Blocked renaming ALI213 loader '{src.name}' -> '{dst.name}' ({details}). "
+                    "ALI213 refuses module renaming and exits with a blank Error dialog before "
+                    "the proxy loads. Use LumaPlay mode (if imports are compatible) or switch "
+                    "to a proxy-compatible loader (e.g., CODEX) in Full_AIO."
+                )
+                self._emit_log(f"[FileDeployer] BLOCKED: {msg}")
+                self._record_operation(
+                    OperationRecord(
+                        operation_id=uuid.uuid4().hex[:12],
+                        timestamp=_utc_iso(),
+                        action=mode_norm,
+                        source_path=str(src),
+                        dest_path=str(dst),
+                        status="failed",
+                        dry_run=dry_run,
+                        message=msg,
+                    )
+                )
+                return DeploymentResult(
+                    action=mode_norm,
+                    status="failed",
+                    source_path=src,
+                    dest_path=dst,
+                    dry_run=dry_run,
+                    message=msg,
+                )
 
         exists = dst.is_file()
         if mode_norm == "replace" and not exists:
