@@ -689,8 +689,8 @@ def test_ali213_sideload_foreign_version_dll_emits_explicit_warning_in_report_an
 
     assert report.ok is True
     assert report.deployment_mode == "sideload_version_iat"
-    assert any("foreign 'version.dll'" in w and "Rollback" in w for w in report.warnings)
-    assert any("WARNING:" in ln and "foreign 'version.dll'" in ln for ln in logs)
+    assert any("foreign 'version.dll'" in w and "disabled" in w and "System32" in w and "Rollback" in w for w in report.warnings)
+    assert any("WARNING:" in ln and "foreign 'version.dll'" in ln and "disabled" in ln for ln in logs)
 
 
 def test_monitor_proxy_launch_warns_when_preexisting_log_unchanged_after_early_exit(tmp_path: Path) -> None:

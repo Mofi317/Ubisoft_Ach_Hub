@@ -100,7 +100,11 @@ Quick Start (3 Steps):
 
 Windows Defender / Antivirus Note:
 If Windows Defender flags LumaPlay or a proxy DLL, add an exclusion for this folder (and your game folder), then re-extract if needed.
-For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
+
+System & Side-load Notes:
+- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
 "@
     } else {
         # Clean Public Release: ONLY open-source metadata, R1/R2 proxies, and our dynamic x86 loader
@@ -144,7 +148,11 @@ Note:
 This Public build ships with our open-source Universal Light R1 & R2 Proxies and version.dll Side-load IAT Hook (works out of the box on Orbit, R1, ALI213 & R2 titles).
 Optional LumaPlay / signed Ubisoft loaders can be placed inside runtime\ (see runtime\README.md).
 If Windows Defender flags a proxy DLL, add an exclusion for this folder and your game folder.
-For troubleshooting, click "App Log" in the app header or open logs\ubisoft_ach_hub.log.
+For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
+
+System & Side-load Notes:
+- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
 "@
     }
 

@@ -10,22 +10,86 @@ Bundles:
 
 from __future__ import annotations
 
+import ctypes
 import json
+import os
 import platform
 import re
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
+from core.detector import STRICT_DLL_SIGNATURE_EXES
+from core.file_deployer import compute_sha256
+from core.gse_writer import default_gse_saves_root
+from core.pe_detector import inspect_game_folder
+from core.proxy_deployer import (
+    get_default_deployment_manifest_path,
+    get_deployment_manifest_entry,
+    is_universal_sideload_dll,
+    resolve_quick_play_plan,
+)
 from core.runtime_paths import RuntimePaths
 from core.version import __version__
 
 _WIN_USER_PATH_RE = re.compile(r"(?i)([A-Z]:\\{1,2}Users\\{1,2})([^\\/\r\n\"']+)")
 _WIN_USER_FWD_RE = re.compile(r"(?i)([A-Z]:/Users/)([^\\/\r\n\"']+)")
+_GENERIC_WIN_PROFILE_RE = re.compile(r"(?i)[a-z]:(?:\\+|/)users(?:\\+|/)[^\\/\r\n\"'<>|]+")
 _POSIX_USER_PATH_RE = re.compile(r"(/(?:Users|home)/)([^/\r\n\"']+)")
 _STEAM_KEY_QUERY_RE = re.compile(r"(?i)([?&]key=)([^&\s\"']+)")
+_EMAIL_RE = re.compile(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b")
+_CODEX_FALLBACK_LINE_RE = re.compile(r"(?i)[^\r\n]*codex_fallback[^\r\n]*(?:\r?\n)?")
+_R1_UPLAY_ID_RE = re.compile(r"\bUplayId=(\d+)\b")
+_R2_PRODUCT_ID_RE = re.compile(r"\bProductId=(\d+)\b")
+
+
+def scrub_pii(text: str) -> str:
+    """Strictly scrub Windows user profile paths, emails, usernames, API keys, and codex_fallback refs."""
+    if not text:
+        return ""
+    out = text
+
+    # 1. Strip any lines referencing codex_fallback first so local fallback paths never leak
+    out = _CODEX_FALLBACK_LINE_RE.sub("", out)
+
+    # 2. Scrub actual home directory in \, /, and JSON-escaped \\ forms
+    home = os.path.expanduser("~")
+    if home and len(home) > 3:
+        variants = {
+            home,
+            home.replace("\\", "/"),
+            home.replace("/", "\\"),
+            home.replace("\\", "\\\\"),
+            home.replace("/", "\\\\"),
+        }
+        for variant in sorted(variants, key=len, reverse=True):
+            if variant:
+                out = re.compile(re.escape(variant), re.IGNORECASE).sub("%USERPROFILE%", out)
+
+    # 3. Generic Windows profile paths (single/double backslash and forward slash)
+    out = _GENERIC_WIN_PROFILE_RE.sub("%USERPROFILE%", out)
+
+    # 4. POSIX /Users/<name> or /home/<name>
+    out = _POSIX_USER_PATH_RE.sub(r"\1<REDACTED>", out)
+
+    # 5. Email addresses & Steam API query keys
+    out = _EMAIL_RE.sub("<REDACTED>", out)
+    out = _STEAM_KEY_QUERY_RE.sub(r"\1<REDACTED>", out)
+
+    # 6. Explicit OS USERNAME in paths/identity fields (and standalone if >= 4 chars)
+    username = (os.environ.get("USERNAME") or "").strip()
+    if username and username.lower() not in ("user", "admin", "administrator", "system", "default"):
+        escaped = re.escape(username)
+        out = re.compile(
+            rf"(?i)(users(?:\\+|/)|(?:user(?:name)?|player(?:name)?|account(?:_?id)?)\s*[=:]\s*[\"']?){escaped}"
+        ).sub(r"\1<REDACTED>", out)
+        if len(username) >= 4:
+            out = re.compile(rf"(?i)\b{escaped}\b").sub("<REDACTED>", out)
+
+    return out
 
 
 def redact_sensitive_text(text: str) -> str:
@@ -162,5 +226,264 @@ def export_diagnostics_zip(
                 "hub_config.redacted.json",
                 json.dumps(redacted, indent=2, ensure_ascii=False) + "\n",
             )
+
+    return zip_path
+
+
+def _read_tail_utf8(path: Path, max_bytes: int) -> str:
+    """Read up to the last `max_bytes` of `path` safely, prepending truncation notice if larger."""
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    with path.open("rb") as fh:
+        fh.seek(max(0, size - max_bytes))
+        raw = fh.read(max_bytes)
+    kb_cap = max(1, max_bytes // 1024)
+    return f"[TRUNCATED TO LAST {kb_cap} KB]\n" + raw.decode("utf-8", errors="replace")
+
+
+def _is_dir_writable(target_dir: Path) -> bool:
+    """Safely check if `target_dir` (or its nearest existing ancestor) is writable."""
+    probe = target_dir
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    if not probe.is_dir():
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(dir=probe, prefix=".diag_probe_", delete=True) as tmp:
+            tmp.write(b"1")
+            tmp.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _is_admin_process() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _default_goldberg_saves_root() -> Path:
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "Goldberg SteamEmu Saves"
+    return Path.home() / "AppData" / "Roaming" / "Goldberg SteamEmu Saves"
+
+
+def export_diagnostic_bundle(
+    output_zip_path: Path | str,
+    game_entry: Optional[Dict[str, Any]] = None,
+    game_dir: Optional[Path | str] = None,
+    build_mode: str = "public",
+    app_log_path: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    max_log_bytes: int = 512 * 1024,
+    *,
+    gse_saves_root: Optional[Path | str] = None,
+    goldberg_saves_root: Optional[Path | str] = None,
+) -> Path:
+    """Export a strict PII-scrubbed diagnostic bug-report ZIP bundle.
+
+    Allowed archive members (and NOTHING else):
+      1) summary.txt
+      2) ubisoft_ach_hub.log (if present, tail-capped at max_log_bytes)
+      3) uplay_ach_debug.log (if present in game_dir/exe_dir, tail-capped at max_log_bytes)
+      4) uplay_ach_map.ini (if present in game_dir/exe_dir)
+      5) rollback_manifest.json (if persistent manifest exists)
+    """
+    zip_path = Path(output_zip_path)
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+
+    eff_app_log = Path(app_log_path) if app_log_path is not None else None
+    eff_manifest = Path(manifest_path) if manifest_path is not None else get_default_deployment_manifest_path()
+    eff_gse_root = Path(gse_saves_root) if gse_saves_root is not None else default_gse_saves_root()
+    eff_gb_root = Path(goldberg_saves_root) if goldberg_saves_root is not None else _default_goldberg_saves_root()
+
+    gdir = Path(game_dir) if game_dir is not None and str(game_dir).strip() else None
+    insp = inspect_game_folder(gdir) if (gdir is not None and gdir.is_dir()) else None
+    exe_dir = insp.main_exe.parent if (insp and insp.main_exe) else gdir
+
+    debug_log_path: Optional[Path] = None
+    map_ini_path: Optional[Path] = None
+    if exe_dir is not None and exe_dir.is_dir():
+        cand_dbg = exe_dir / "uplay_ach_debug.log"
+        if cand_dbg.is_file():
+            debug_log_path = cand_dbg
+        cand_ini = exe_dir / "uplay_ach_map.ini"
+        if cand_ini.is_file():
+            map_ini_path = cand_ini
+    if debug_log_path is None and gdir is not None and gdir.is_dir():
+        cand_dbg = gdir / "uplay_ach_debug.log"
+        if cand_dbg.is_file():
+            debug_log_path = cand_dbg
+    if map_ini_path is None and gdir is not None and gdir.is_dir():
+        cand_ini = gdir / "uplay_ach_map.ini"
+        if cand_ini.is_file():
+            map_ini_path = cand_ini
+
+    # --- AUTO_FLAGS ---
+    auto_flags: List[str] = []
+
+    # 1. DB_MISMATCH: scan uplay_ach_debug.log for UplayId=(\d+) (R1) AND ProductId=(\d+) (R2)
+    debug_log_raw = ""
+    if debug_log_path is not None:
+        try:
+            debug_log_raw = _read_tail_utf8(debug_log_path, max_log_bytes)
+        except OSError:
+            debug_log_raw = ""
+    if debug_log_raw and game_entry is not None:
+        db_ids = [str(x).strip() for x in (game_entry.get("uplay_ids") or []) if str(x).strip()]
+        r1_ids = sorted(set(_R1_UPLAY_ID_RE.findall(debug_log_raw)))
+        r2_ids = sorted(set(_R2_PRODUCT_ID_RE.findall(debug_log_raw)))
+        runtime_ids = sorted(set(r1_ids + r2_ids))
+        missing_ids = [rid for rid in runtime_ids if rid not in db_ids]
+        if missing_ids:
+            auto_flags.append(
+                f"DB_MISMATCH: runtime ID(s) {missing_ids} observed in uplay_ach_debug.log "
+                f"missing from games_db uplay_ids={db_ids}"
+            )
+
+    # 2. FOREIGN_VERSION_DLL
+    if exe_dir is not None and exe_dir.is_dir():
+        ver_dll = exe_dir / "version.dll"
+        if ver_dll.is_file() and not is_universal_sideload_dll(ver_dll):
+            auto_flags.append(
+                f"FOREIGN_VERSION_DLL: '{ver_dll.name}' exists in game folder and is NOT our Side-load DLL"
+            )
+
+    # 3. AV_QUARANTINE_SUSPECT
+    manifest_entry: Optional[Dict[str, Any]] = None
+    if gdir is not None:
+        manifest_entry, _ = get_deployment_manifest_entry(gdir, allow_last_fallback=False, manifest_path=eff_manifest)
+        if manifest_entry and str(manifest_entry.get("mode") or "") in ("light_proxy", "sideload_version_iat"):
+            for dep_raw in manifest_entry.get("deployed_files") or []:
+                dep_p = Path(str(dep_raw))
+                if dep_p.suffix.lower() == ".dll" and not dep_p.is_file():
+                    auto_flags.append(
+                        f"AV_QUARANTINE_SUSPECT: manifest records active deployment of '{dep_p.name}', "
+                        "but DLL is missing on disk"
+                    )
+
+    # 4. SAVE_DIR_NOT_WRITABLE
+    gse_writable = _is_dir_writable(eff_gse_root)
+    gb_writable = _is_dir_writable(eff_gb_root)
+    if not gse_writable:
+        auto_flags.append(f"SAVE_DIR_NOT_WRITABLE: GSE Saves directory is not writable ({eff_gse_root})")
+    if not gb_writable:
+        auto_flags.append(f"SAVE_DIR_NOT_WRITABLE: Goldberg directory is not writable ({eff_gb_root})")
+
+    lines: List[str] = [
+        "=== AUTO_FLAGS ===",
+    ]
+    if auto_flags:
+        lines.extend(f"- {fl}" for fl in auto_flags)
+    else:
+        lines.append("- NONE (all automated checks passed)")
+
+    lines.extend(
+        [
+            "",
+            "=== ENVIRONMENT ===",
+            f"Hub Version: {__version__}",
+            f"Build Mode: {build_mode}",
+            f"Frozen EXE: {bool(getattr(sys, 'frozen', False))}",
+            f"OS: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"Admin Process: {_is_admin_process()}",
+            f"GSE Saves Dir: {eff_gse_root} (writable={gse_writable})",
+            f"Goldberg Saves Dir: {eff_gb_root} (writable={gb_writable})",
+        ]
+    )
+
+    if game_entry is not None:
+        lines.extend(
+            [
+                "",
+                "=== SELECTED GAME ===",
+                f"Name: {game_entry.get('name', '?')} ({game_entry.get('slug', '?')})",
+                f"SteamAppId: {game_entry.get('steam_appid', '?')}",
+                f"DB Uplay IDs: {game_entry.get('uplay_ids', [])}",
+            ]
+        )
+
+    if gdir is not None:
+        lines.extend(["", "=== GAME SNAPSHOT ===", f"Game Dir: {gdir}"])
+        if insp is not None:
+            strict_sig = bool(insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES)
+            qp = resolve_quick_play_plan(insp, strict_sig=strict_sig)
+            lines.extend(
+                [
+                    f"Main EXE: {insp.main_exe.name if insp.main_exe else 'None'}",
+                    f"Arch: {insp.arch} | Profile: {insp.profile}",
+                    f"Side-loaded Detours: {insp.side_loaded_detours}",
+                    f"Quick Play Decision: {qp.action} ({qp.status_line})",
+                ]
+            )
+            if insp.warnings:
+                lines.append("PE Warnings: " + "; ".join(insp.warnings))
+        lines.append(
+            "Manifest State: "
+            + (
+                f"mode={manifest_entry.get('mode')} @ {manifest_entry.get('timestamp')}"
+                if manifest_entry
+                else "none"
+            )
+        )
+        hash_dir = exe_dir or gdir
+        if hash_dir.is_dir():
+            lines.append("DLL SHA-256 Inventory:")
+            dll_names: Sequence[str] = (
+                "uplay_r1_loader64.dll",
+                "uplay_r1_loader.dll",
+                "uplay_r1_orig64.dll",
+                "uplay_r1_orig32.dll",
+                "upc_r1_loader64.dll",
+                "upc_r1_loader.dll",
+                "uplay_r2_loader64.dll",
+                "uplay_r2_loader.dll",
+                "upc_r2_loader64.dll",
+                "upc_r2_loader.dll",
+                "ubiorbitapi_r2_loader.dll",
+                "version.dll",
+            )
+            for dn in dll_names:
+                dp = hash_dir / dn
+                if dp.is_file():
+                    try:
+                        lines.append(f"  {dn} ({dp.stat().st_size} B): {compute_sha256(dp)}")
+                    except OSError:
+                        lines.append(f"  {dn}: <unreadable>")
+
+    summary_text = scrub_pii("\n".join(lines) + "\n")
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("summary.txt", summary_text)
+
+        if eff_app_log is not None and eff_app_log.is_file():
+            try:
+                app_text = _read_tail_utf8(eff_app_log, max_log_bytes)
+                zf.writestr("ubisoft_ach_hub.log", scrub_pii(app_text))
+            except OSError:
+                pass
+
+        if debug_log_raw:
+            zf.writestr("uplay_ach_debug.log", scrub_pii(debug_log_raw))
+
+        if map_ini_path is not None and map_ini_path.is_file():
+            try:
+                ini_text = map_ini_path.read_text(encoding="utf-8-sig", errors="replace")
+                zf.writestr("uplay_ach_map.ini", scrub_pii(ini_text))
+            except OSError:
+                pass
+
+        if eff_manifest.is_file():
+            try:
+                man_text = eff_manifest.read_text(encoding="utf-8-sig", errors="replace")
+                zf.writestr("rollback_manifest.json", scrub_pii(man_text))
+            except OSError:
+                pass
 
     return zip_path

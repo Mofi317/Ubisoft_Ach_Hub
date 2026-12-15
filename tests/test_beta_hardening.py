@@ -795,6 +795,179 @@ int main() {
             # Recorded exactly once despite re-entry!
             self.assertEqual(dbg.count("UPLAY_ACH_EarnAchievement -> RawID=1"), 1)
 
+    def test_sideload32_pe32_exports_deploy_rollback_and_live_x86_iat_hook(self) -> None:
+        import json
+        import os
+        import shutil
+        import subprocess
+        from core.pe_detector import PE_MACHINE_X86, parse_pe
+        from core.proxy_deployer import deploy_r1_proxy, rollback_r1_proxy
+        from tests.test_pe_detector import _build_synthetic_pe
+
+        repo_root = Path(__file__).resolve().parent.parent
+        sideload32 = repo_root / "runtime" / "proxy" / "uplay_r1_sideload32.dll"
+        if not sideload32.is_file():
+            self.skipTest("Requires compiled runtime/proxy/uplay_r1_sideload32.dll")
+
+        pe = parse_pe(sideload32)
+        self.assertTrue(pe.is_pe)
+        self.assertTrue(pe.is_dll)
+        self.assertEqual(pe.machine, PE_MACHINE_X86)
+        self.assertEqual(pe.arch, "x86")
+        expected_17 = {
+            "GetFileVersionInfoA",
+            "GetFileVersionInfoByHandle",
+            "GetFileVersionInfoExA",
+            "GetFileVersionInfoExW",
+            "GetFileVersionInfoSizeA",
+            "GetFileVersionInfoSizeExA",
+            "GetFileVersionInfoSizeExW",
+            "GetFileVersionInfoSizeW",
+            "GetFileVersionInfoW",
+            "VerFindFileA",
+            "VerFindFileW",
+            "VerInstallFileA",
+            "VerInstallFileW",
+            "VerLanguageNameA",
+            "VerLanguageNameW",
+            "VerQueryValueA",
+            "VerQueryValueW",
+        }
+        self.assertTrue(expected_17.issubset(set(pe.export_names)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            gdir = troot / "Game32"
+            gdir.mkdir()
+            (gdir / "Game32.exe").write_bytes(
+                _build_synthetic_pe(
+                    arch="x86",
+                    is_dll=False,
+                    static_imports={
+                        "VERSION.dll": ["GetFileVersionInfoSizeW"],
+                        "uplay_r1_loader.dll": ["UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
+                    },
+                )
+            )
+            ali32 = _build_synthetic_pe(
+                arch="x86",
+                is_dll=True,
+                static_imports={"KERNEL32.dll": ["GetModuleFileNameA"]},
+                exports=["THEGFW", "UPLAY_Startup", "UPLAY_ACH_EarnAchievement"],
+                section_name=".ALI2130",
+            )
+            (gdir / "uplay_r1_loader.dll").write_bytes(ali32)
+            rep = deploy_r1_proxy(
+                game={"name": "Mock x86 ALI213", "slug": "mock32", "steam_appid": "12345", "achievements": {"5": {}}},
+                game_dir=gdir,
+                backup_root=troot / "bkp",
+                manifest_path=troot / "manifest.json",
+            )
+            self.assertTrue(rep.ok)
+            self.assertEqual(rep.deployment_mode, "sideload_version_iat")
+            self.assertTrue((gdir / "version.dll").is_file())
+            self.assertEqual(rollback_r1_proxy(rep), [])
+            self.assertFalse((gdir / "version.dll").exists())
+            self.assertEqual((gdir / "uplay_r1_loader.dll").read_bytes(), ali32)
+
+            # Live x86 IAT hook integration harness with MinGW32 g++
+            gpp32 = Path(r"C:\msys64\mingw32\bin\g++.exe")
+            if os.name == "nt" and gpp32.is_file():
+                work = troot / "x86_live"
+                work.mkdir()
+                out_gse = troot / "gse32"
+                out_gse.mkdir()
+
+                mock_cpp = work / "mock32.cpp"
+                mock_cpp.write_text(
+                    r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <cstring>
+static int g_cnt = 0;
+extern "C" {
+__declspec(dllexport) int __cdecl UPLAY_Startup(unsigned int id, unsigned int, const char*) { return (id == 895) ? 0 : 2; }
+__declspec(dllexport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int id, void*) { if (id == 5) ++g_cnt; return 1; }
+__declspec(dllexport) int __cdecl UPLAY_Quit() { return g_cnt; }
+}
+BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        char p[MAX_PATH] = {0};
+        GetModuleFileNameA(hMod, p, MAX_PATH);
+        const char* s = strrchr(p, '\\');
+        if (_stricmp(s ? s + 1 : p, "uplay_r1_loader.dll") != 0) ExitProcess(99);
+    }
+    return TRUE;
+}
+""",
+                    encoding="utf-8",
+                )
+                host_cpp = work / "host32.cpp"
+                host_cpp.write_text(
+                    r"""
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+extern "C" {
+DWORD WINAPI GetFileVersionInfoSizeW(LPCWSTR, LPDWORD);
+__declspec(dllimport) int __cdecl UPLAY_Startup(unsigned int, unsigned int, const char*);
+__declspec(dllimport) int __cdecl UPLAY_ACH_EarnAchievement(unsigned int, void*);
+__declspec(dllimport) int __cdecl UPLAY_Quit();
+}
+int main() {
+    DWORD d = 0;
+    if (GetFileVersionInfoSizeW(L"C:\\Windows\\System32\\kernel32.dll", &d) == 0) return 10;
+    for (int i = 0; i < 80; ++i) {
+        if (GetFileAttributesW(L"uplay_ach_debug.log") != INVALID_FILE_ATTRIBUTES) break;
+        Sleep(25);
+    }
+    if (UPLAY_Startup(895, 1, "en-US") != 0) return 11;
+    if (UPLAY_ACH_EarnAchievement(5, nullptr) != 1) return 12;
+    if (UPLAY_Quit() != 1) return 13;
+    return 0;
+}
+""",
+                    encoding="utf-8",
+                )
+                env32 = os.environ.copy()
+                env32["PATH"] = f"{gpp32.parent};{env32.get('PATH', '')}"
+                implib32 = work / "libuplay32.a"
+                subprocess.check_call(
+                    [
+                        str(gpp32),
+                        "-shared",
+                        "-O2",
+                        "-static",
+                        str(mock_cpp),
+                        "-o",
+                        str(work / "uplay_r1_loader.dll"),
+                        f"-Wl,--out-implib,{implib32}",
+                    ],
+                    env=env32,
+                )
+                subprocess.check_call(
+                    [
+                        str(gpp32),
+                        "-O2",
+                        "-static",
+                        str(host_cpp),
+                        str(implib32),
+                        "-lversion",
+                        "-o",
+                        str(work / "Host32.exe"),
+                    ],
+                    env=env32,
+                )
+                shutil.copy2(sideload32, work / "version.dll")
+                (work / "uplay_ach_map.ini").write_text(
+                    f"[Settings]\nSteamAppId = 311560\nKeyPrefix = Test32_Ach_\n"
+                    f"WriteGSE = 0\nWriteGoldberg = 0\nCustomJsonDir = {out_gse}\nDebugLog = 1\n",
+                    encoding="utf-8",
+                )
+                res32 = subprocess.run([str(work / "Host32.exe")], cwd=str(work), timeout=10)
+                self.assertEqual(res32.returncode, 0)
+                ach32 = json.loads((out_gse / "achievements.json").read_text(encoding="utf-8"))
+                self.assertTrue(ach32["Test32_Ach_5"]["earned"])
+
 
 if __name__ == "__main__":
     unittest.main()

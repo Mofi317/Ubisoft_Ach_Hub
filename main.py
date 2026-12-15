@@ -77,7 +77,7 @@ from core.atomic_io import (  # noqa: E402
     atomic_write_text,
     quarantine_corrupt_file,
 )
-from core.diagnostics import export_diagnostics_zip  # noqa: E402
+from core.diagnostics import export_diagnostic_bundle  # noqa: E402
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -119,23 +119,27 @@ from core.mapper import (  # noqa: E402
     map_achievement_id,
 )
 from core.pe_detector import (  # noqa: E402
-    PROFILE_NONE,
-    PROFILE_ORBIT_ONLY,
     PROFILE_R1_2011_ORBIT,
-    PROFILE_UPC_R2,
     GameFolderInspection,
     can_sideload_version_iat_hook,
     inspect_game_folder,
-    is_ali213_emulator_dll,
     validate_ubiapi_dll,
 )
 from core.proxy_deployer import (  # noqa: E402
     ProxyDeploymentReport,
+    canonical_game_dir_key,
     deploy_r1_proxy,
-    find_compatible_codex_fallback,
+    detect_ali213_in_inspection,
+    execute_ondisk_smart_rollback,
+    get_deployment_manifest_entry,
     is_universal_proxy_dll,
     is_universal_sideload_dll,
     parse_proxy_log,
+    plan_ondisk_smart_rollback,
+    record_deployment_in_manifest,
+    remove_deployment_manifest_entry,
+    resolve_quick_play_plan,
+    rollback_from_manifest_entry,
     rollback_r1_proxy,
 )
 from core.registry_manager import LumaPlayRegistryManager  # noqa: E402
@@ -175,21 +179,7 @@ def detect_ali213_in_game_dir(
     exe_dir: Path,
 ) -> Optional[Tuple[str, List[str]]]:
     """Return (filename, reasons) if an ALI213 loader DLL is present in the game folder."""
-    for fl in insp.folder_loaders:
-        if fl.is_ali213_emulator:
-            return fl.filename, [r for r in fl.reasons if "ALI213" in r] or ["ALI213 signature"]
-    for orig_name in (
-        "uplay_r1_orig64.dll",
-        "uplay_r1_orig32.dll",
-        "uplay_r2_orig64.dll",
-        "uplay_r2_orig32.dll",
-    ):
-        cand = exe_dir / orig_name
-        if cand.is_file():
-            is_ali, hits = is_ali213_emulator_dll(cand)
-            if is_ali:
-                return orig_name, hits
-    return None
+    return detect_ali213_in_inspection(insp, exe_dir)
 
 
 def snapshot_proxy_log_state(exe_dir: Path) -> Tuple[bool, Optional[int], Optional[int]]:
@@ -1017,9 +1007,13 @@ class UbisoftAchHubGUI:
 
     def _export_diagnostics_zip(self) -> None:
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-        default_name = f"diagnostics-{ts}.zip"
+        game = self._current_game() if self.games else None
+        raw_dir = self.game_dir_var.get().strip()
+        game_slug = str(game.get("slug") or "global").strip() if game else "global"
+        safe_slug = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in game_slug) or "global"
+        default_name = f"ubisoft_ach_hub_diag_{safe_slug}_{ts}.zip"
         chosen = filedialog.asksaveasfilename(
-            title="Export Redacted Diagnostics ZIP",
+            title="Export Bug Report (.zip)",
             initialdir=str(self.logs_dir),
             initialfile=default_name,
             defaultextension=".zip",
@@ -1028,21 +1022,21 @@ class UbisoftAchHubGUI:
         if not chosen:
             return
         try:
-            out_path = export_diagnostics_zip(
-                output_dir=Path(chosen).parent,
-                output_file=Path(chosen),
-                app_dir=self.project_root,
-                data_dir=self.data_root,
-                runtime_paths=self.runtime_paths,
-                config_path=self.config_path,
-                log_path=get_log_file_path(),
-                operation_log_path=self.file_deployer.log_path,
+            has_luma = (self.runtime_paths.root_dir / "lumaplay" / "x64" / "LumaPlay_x64.exe").is_file()
+            build_mode = "full" if has_luma else "public"
+            out_path = export_diagnostic_bundle(
+                output_zip_path=Path(chosen),
+                game_entry=game,
+                game_dir=Path(raw_dir) if raw_dir else None,
+                build_mode=build_mode,
+                app_log_path=get_log_file_path(),
             )
-            self._log_threadsafe(f"[Diagnostics] Exported redacted archive -> {out_path}")
+            self._log_threadsafe(f"[Diagnostics] Exported PII-scrubbed bug report -> {out_path}")
             messagebox.showinfo(
-                "Diagnostics Exported",
-                f"Saved redacted diagnostics archive to:\n{out_path}\n\n"
-                "(Steam API keys and personal user paths were automatically redacted.)",
+                "Bug Report Exported",
+                f"Saved PII-scrubbed diagnostic bundle to:\n{out_path}\n\n"
+                "(User profile paths, usernames, emails, and Steam API keys were automatically scrubbed; "
+                "player saves and achievements.json are never included.)",
             )
         except Exception as exc:
             self._log_threadsafe(f"[Diagnostics] Export failed: {exc}")
@@ -1165,12 +1159,57 @@ class UbisoftAchHubGUI:
             header = Frame(self.root)
         header.pack(fill="x", padx=16, pady=(12, 6))
 
+        # Pack right_wrap FIRST so Export Bug Report / App Log never clip at default/min window width
+        right_wrap = Frame(header, fg_color="transparent") if HAS_CTK else Frame(header)
+        right_wrap.pack(side="right", padx=(6, 14), pady=8)
+        if HAS_CTK:
+            ctk.CTkButton(
+                right_wrap,
+                text="Export Bug Report",
+                width=124,
+                height=30,
+                corner_radius=8,
+                fg_color=THEME["slate_btn"],
+                hover_color=THEME["slate_btn_hover"],
+                border_width=1,
+                border_color=THEME["border_strong"],
+                font=("Segoe UI", 11, "bold"),
+                command=self._export_diagnostics_zip,
+            ).pack(side="right", padx=(6, 0))
+            ctk.CTkButton(
+                right_wrap,
+                text="App Log",
+                width=78,
+                height=30,
+                corner_radius=8,
+                fg_color=THEME["slate_btn"],
+                hover_color=THEME["slate_btn_hover"],
+                border_width=1,
+                border_color=THEME["border_strong"],
+                font=("Segoe UI", 11, "bold"),
+                command=self._open_app_log,
+            ).pack(side="right", padx=(6, 0))
+            ctk.CTkLabel(
+                right_wrap,
+                text="Auto-Backup Active",
+                font=("Segoe UI", 11, "bold"),
+                fg_color=THEME["emerald_soft"],
+                text_color="#6EE7B7",
+                corner_radius=8,
+                padx=10,
+                pady=4,
+            ).pack(side="right")
+        else:
+            Button(right_wrap, text="Export Bug Report", command=self._export_diagnostics_zip).pack(side="right", padx=(6, 0))
+            Button(right_wrap, text="App Log", command=self._open_app_log).pack(side="right", padx=(8, 0))
+            Label(right_wrap, text="Auto-Backup Active", font=("Segoe UI", 9)).pack(side="right")
+
         brand_wrap = Frame(header, fg_color="transparent") if HAS_CTK else Frame(header)
-        brand_wrap.pack(side="left", padx=14, pady=10)
+        brand_wrap.pack(side="left", padx=(14, 6), pady=10, fill="x", expand=True)
         Label(
             brand_wrap,
             text=APP_TITLE,
-            font=("Segoe UI", 19, "bold") if HAS_CTK else ("Segoe UI", 14, "bold"),
+            font=("Segoe UI", 18, "bold") if HAS_CTK else ("Segoe UI", 14, "bold"),
             **({"text_color": THEME["text_primary"]} if HAS_CTK else {}),
         ).pack(side="left")
 
@@ -1188,51 +1227,7 @@ class UbisoftAchHubGUI:
                 text="Orbit  •  Uplay R1  •  Uplay R2  →  GSE Saves",
                 font=("Segoe UI", 11),
                 text_color=THEME["text_muted"],
-            ).pack(side="left", padx=(12, 0))
-
-        right_wrap = Frame(header, fg_color="transparent") if HAS_CTK else Frame(header)
-        right_wrap.pack(side="right", padx=14, pady=8)
-        if HAS_CTK:
-            ctk.CTkButton(
-                right_wrap,
-                text="Diagnostics",
-                width=94,
-                height=30,
-                corner_radius=8,
-                fg_color=THEME["slate_btn"],
-                hover_color=THEME["slate_btn_hover"],
-                border_width=1,
-                border_color=THEME["border_strong"],
-                font=("Segoe UI", 11, "bold"),
-                command=self._export_diagnostics_zip,
-            ).pack(side="right", padx=(6, 0))
-            ctk.CTkButton(
-                right_wrap,
-                text="App Log",
-                width=82,
-                height=30,
-                corner_radius=8,
-                fg_color=THEME["slate_btn"],
-                hover_color=THEME["slate_btn_hover"],
-                border_width=1,
-                border_color=THEME["border_strong"],
-                font=("Segoe UI", 11, "bold"),
-                command=self._open_app_log,
-            ).pack(side="right", padx=(8, 0))
-            ctk.CTkLabel(
-                right_wrap,
-                text="Auto-Backup Active",
-                font=("Segoe UI", 11, "bold"),
-                fg_color=THEME["emerald_soft"],
-                text_color="#6EE7B7",
-                corner_radius=8,
-                padx=10,
-                pady=4,
-            ).pack(side="right")
-        else:
-            Button(right_wrap, text="Diagnostics", command=self._export_diagnostics_zip).pack(side="right", padx=(6, 0))
-            Button(right_wrap, text="App Log", command=self._open_app_log).pack(side="right", padx=(8, 0))
-            Label(right_wrap, text="Auto-Backup Active", font=("Segoe UI", 9)).pack(side="right")
+            ).pack(side="left", padx=(10, 0))
 
         if HAS_CTK:
             self.tabs = ctk.CTkTabview(
@@ -1726,104 +1721,28 @@ class UbisoftAchHubGUI:
         arch = insp.arch or "?"
         profile = insp.profile or "?"
 
-        exe_dir = insp.main_exe.parent if insp.main_exe else gdir
-        loader_candidates = (
-            ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
-            if arch == "x64"
-            else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
-        )
-        proxy_ready = (
-            any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
-            and (exe_dir / "uplay_ach_map.ini").is_file()
-        )
-        sideload_ready = (
-            is_universal_sideload_dll(exe_dir / "version.dll")
-            and (exe_dir / "uplay_ach_map.ini").is_file()
-        )
+        strict_sig = bool(insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES)
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
+        plan = resolve_quick_play_plan(insp, strict_sig=strict_sig, luma_ready=luma_ready)
 
-        ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
-
-        badge_text = "  NEEDS SETUP  "
-        badge_bg = THEME["sky"]
-        badge_fg = "#FFFFFF"
-        cta_text = "▶   Setup & Play Now (Auto)"
-        cta_bg = THEME["accent"]
-        cta_hover = THEME["accent_hover"]
-
-        if proxy_ready and ali213_hit is not None:
-            ali_name, _ali_hits = ali213_hit
-            status_line = (
-                f"WARNING: '{ali_name}' is an ALI213 loader (refuses proxy renaming) — "
-                "click 'Rollback Last Setup' then click Setup to deploy Side-load (version.dll)."
-            )
-            badge_text = "  WARNING • ALI213 PROXY  "
+        status_line = plan.status_line
+        badge_text = plan.badge_text
+        cta_text = plan.cta_text
+        if plan.badge_tone == "emerald":
+            badge_bg = THEME["emerald_soft"]
+            badge_fg = "#6EE7B7"
+            cta_bg = THEME["emerald"]
+            cta_hover = THEME["emerald_hover"]
+        elif plan.badge_tone == "amber":
             badge_bg = THEME["amber_soft"]
             badge_fg = "#FCD34D"
-            cta_text = "▶   Play Now (ALI213 Warning)"
             cta_bg = THEME["amber"]
             cta_hover = THEME["amber"]
-        elif sideload_ready:
-            status_line = (
-                "Mode: Side-load IAT Hook (version.dll) installed -> writes directly to GSE Saves (ALI213 untouched)"
-            )
-            badge_text = "  READY • SIDE-LOAD HOOK  "
-            badge_bg = THEME["emerald_soft"]
-            badge_fg = "#6EE7B7"
-            cta_text = "▶   Play Now (Side-load Ready)"
-            cta_bg = THEME["emerald"]
-            cta_hover = THEME["emerald_hover"]
-        elif proxy_ready:
-            status_line = "Mode: Light Proxy installed -> writes directly to GSE Saves"
-            badge_text = "  READY • LIGHT PROXY  "
-            badge_bg = THEME["emerald_soft"]
-            badge_fg = "#6EE7B7"
-            cta_text = "▶   Play Now (Light Proxy Ready)"
-            cta_bg = THEME["emerald"]
-            cta_hover = THEME["emerald_hover"]
-        elif luma_ready:
-            status_line = "Mode: LumaPlay installed -> launches game + live watcher to GSE Saves"
-            badge_text = "  READY • LUMAPLAY  "
-            badge_bg = THEME["emerald_soft"]
-            badge_fg = "#6EE7B7"
-            cta_text = "▶   Play Now (LumaPlay Ready)"
-            cta_bg = THEME["emerald"]
-            cta_hover = THEME["emerald_hover"]
-        elif profile == PROFILE_UPC_R2:
-            status_line = "Auto Plan: Will install Light R2 Proxy (writes directly to GSE Saves)"
-        elif insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES:
-            status_line = "Auto Plan: Will install LumaPlay (required for strict signed-DLL check)"
-        elif profile == PROFILE_R1_2011_ORBIT:
-            status_line = "Auto Plan: Will install Light R1 Proxy (best for Orbit + R1)"
-        elif insp.side_loaded_detours:
-            status_line = (
-                f"Auto Plan: Will install Light R1 Proxy "
-                f"(reclaims side-loaded detour: {', '.join(insp.side_loaded_detours)})"
-            )
-        elif ali213_hit is not None:
-            if insp.main_exe and can_sideload_version_iat_hook(insp.main_exe)[0]:
-                status_line = (
-                    "Auto Plan: ALI213 loader detected -> will install Side-load IAT Hook "
-                    "(version.dll, keeps ALI213 untouched)"
-                )
-            elif (
-                find_compatible_codex_fallback(
-                    insp.arch,
-                    (insp.exe_report.imported_uplay_functions or ()) if insp.exe_report else (),
-                )
-                is not None
-            ):
-                status_line = (
-                    "Auto Plan: ALI213 loader detected -> will deploy local CODEX fallback "
-                    "behind Light Proxy"
-                )
-            else:
-                status_line = (
-                    "Auto Plan: ALI213 loader detected (incompatible with Light Proxy renaming) "
-                    "-> will install LumaPlay"
-                )
         else:
-            status_line = "Auto Plan: Click 'Setup & Play Now (Auto)' to configure & launch"
+            badge_bg = THEME["sky"]
+            badge_fg = "#FFFFFF"
+            cta_bg = THEME["accent"]
+            cta_hover = THEME["accent_hover"]
 
         ach_warning = ""
         if insp.exe_report and insp.exe_report.imported_uplay_functions:
@@ -1916,137 +1835,32 @@ class UbisoftAchHubGUI:
             return
 
         exe_dir = insp.main_exe.parent
-        loader_candidates = (
-            ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
-            if insp.arch == "x64"
-            else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
-        )
-        proxy_ready = (
-            any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
-            and (exe_dir / "uplay_ach_map.ini").is_file()
-        )
-        sideload_ready = (
-            is_universal_sideload_dll(exe_dir / "version.dll")
-            and (exe_dir / "uplay_ach_map.ini").is_file()
-        )
+        strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
+        plan = resolve_quick_play_plan(insp, strict_sig=strict_sig, luma_ready=luma_ready)
 
-        ali213_hit = detect_ali213_in_game_dir(insp, exe_dir)
-
-        if insp.profile == PROFILE_UPC_R2:
-            if not proxy_ready:
-                rep = self._one_click_setup_r1_proxy(silent_success=True)
-                if rep is None or rep.dry_run:
-                    self._refresh_quick_play_status()
-                    return
-            try:
-                pre_log_state = snapshot_proxy_log_state(exe_dir)
-                proc = self._launch_executable(insp.main_exe, exe_dir)
-                self._log_threadsafe(
-                    f"[Quick Play] Launched {insp.main_exe.name} via Light R2 Proxy -> GSE Saves"
-                )
-                self._start_proxy_launch_monitor(
-                    proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
-                )
-            except OSError as exc:
-                messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
-            self._refresh_quick_play_status()
-            return
-
-        if proxy_ready and ali213_hit is not None:
-            ali_name, ali_hits = ali213_hit
+        if plan.action == "block_ali213_behind_proxy":
+            ali_name, ali_hits = plan.ali213_hit or ("uplay_r1_orig64.dll", ["ALI213 signature"])
             msg = (
                 f"Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}) behind Light Proxy.\n\n"
                 "ALI213 refuses module renaming (uplay_r1_orig64.dll / uplay_r1_orig32.dll) and "
                 "exits with a blank Error dialog before the proxy loads.\n\n"
                 "Recommended fix:\n"
                 "1. Click 'Rollback Last Setup' to restore the original files.\n"
-                "2. Use LumaPlay mode (if your game imports standard Uplay R1 APIs), OR switch to a "
-                "proxy-compatible loader (such as CODEX) in Full_AIO."
+                "2. Click Setup again to deploy Side-load IAT Hook (version.dll) or LumaPlay."
             )
             self._log_threadsafe(f"[Quick Play] Blocked proxy launch: {ali_name} is ALI213.")
             messagebox.showwarning("ALI213 Loader Incompatible with Light Proxy", msg)
             self._refresh_quick_play_status()
             return
 
-        if proxy_ready or sideload_ready or luma_ready:
+        if plan.action in ("launch_sideload", "launch_proxy", "launch_lumaplay"):
             self._setup_and_play_lumaplay()
             self._refresh_quick_play_status()
             return
 
-        # Choose automatically: strict-signature games -> LumaPlay; ALI213 -> Side-load IAT Hook (version.dll);
-        # Orbit / upc_r1 / other cracked / side-detour R1 -> Light Proxy
-        strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
-        has_upc_r1 = any((exe_dir / nm).is_file() for nm in ("upc_r1_loader.dll", "upc_r1_loader64.dll"))
-        has_cracked_loader = any(not fl.is_clean_original for fl in insp.folder_loaders)
-        has_sideload_detour = bool(insp.side_loaded_detours)
-
-        if ali213_hit is not None:
-            ali_name, ali_hits = ali213_hit
-            sideload_ok, _sl_info = can_sideload_version_iat_hook(insp.main_exe)
-            if sideload_ok and not strict_sig:
-                self._log_threadsafe(
-                    f"[Quick Play] Detected ALI213 loader '{ali_name}'; deploying Side-load IAT Hook "
-                    "(version.dll) while keeping ALI213 untouched..."
-                )
-                rep = self._one_click_setup_r1_proxy(silent_success=True)
-                if rep is None or rep.dry_run:
-                    self._refresh_quick_play_status()
-                    return
-                try:
-                    pre_log_state = snapshot_proxy_log_state(exe_dir)
-                    proc = self._launch_executable(insp.main_exe, exe_dir)
-                    self._log_threadsafe(
-                        f"[Quick Play] Launched {insp.main_exe.name} via Side-load IAT Hook (version.dll) -> GSE Saves"
-                    )
-                    self._start_proxy_launch_monitor(
-                        proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
-                    )
-                except OSError as exc:
-                    messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
-                self._refresh_quick_play_status()
-                return
-
-            codex_fb = find_compatible_codex_fallback(
-                insp.arch,
-                insp.exe_report.imported_uplay_functions or (),
-            )
-            if codex_fb is not None:
-                self._log_threadsafe(
-                    f"[Quick Play] Detected ALI213 loader '{ali_name}'; using local CODEX fallback "
-                    f"'{codex_fb[0].name}' behind Light Proxy..."
-                )
-                rep = self._one_click_setup_r1_proxy(silent_success=True)
-                if rep is None or rep.dry_run:
-                    self._refresh_quick_play_status()
-                    return
-                try:
-                    pre_log_state = snapshot_proxy_log_state(exe_dir)
-                    proc = self._launch_executable(insp.main_exe, exe_dir)
-                    self._log_threadsafe(
-                        f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy (CODEX fallback) -> GSE Saves"
-                    )
-                    self._start_proxy_launch_monitor(
-                        proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
-                    )
-                except OSError as exc:
-                    messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
-                self._refresh_quick_play_status()
-                return
-
-            lumaplay_compatible = (
-                not has_upc_r1
-                and not has_sideload_detour
-                and insp.profile not in (PROFILE_UPC_R2, PROFILE_R1_2011_ORBIT, PROFILE_ORBIT_ONLY, PROFILE_NONE)
-            )
-            if lumaplay_compatible:
-                self._log_threadsafe(
-                    f"[Quick Play] Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}). "
-                    "ALI213 refuses Light Proxy renaming — switching to LumaPlay mode automatically."
-                )
-                self._setup_and_play_lumaplay()
-                self._refresh_quick_play_status()
-                return
+        if plan.action == "block_ali213_unsupported":
+            ali_name, ali_hits = plan.ali213_hit or ("uplay_r1_loader64.dll", ["ALI213 signature"])
             msg = (
                 f"Detected ALI213 loader '{ali_name}' ({'; '.join(ali_hits)}).\n\n"
                 "ALI213 does not support Light Proxy renaming (uplay_r1_orig32/64.dll), and this "
@@ -2058,9 +1872,24 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        if not strict_sig and (
-            insp.profile == PROFILE_R1_2011_ORBIT or has_upc_r1 or has_cracked_loader or has_sideload_detour
+        if plan.action in (
+            "setup_r2_proxy",
+            "setup_r1_proxy_orbit",
+            "setup_r1_proxy_detour",
+            "setup_ali213_sideload",
+            "setup_ali213_codex",
+            "setup_r1_proxy",
         ):
+            if plan.action == "setup_ali213_sideload":
+                self._log_threadsafe(
+                    "[Quick Play] Detected ALI213 loader; deploying Side-load IAT Hook "
+                    "(version.dll) while keeping ALI213 untouched..."
+                )
+            elif plan.action == "setup_ali213_codex" and plan.codex_fallback is not None:
+                self._log_threadsafe(
+                    f"[Quick Play] Detected ALI213 loader; using local CODEX fallback "
+                    f"'{plan.codex_fallback[0].name}' behind Light Proxy..."
+                )
             rep = self._one_click_setup_r1_proxy(silent_success=True)
             if rep is None or rep.dry_run:
                 self._refresh_quick_play_status()
@@ -2068,8 +1897,13 @@ class UbisoftAchHubGUI:
             try:
                 pre_log_state = snapshot_proxy_log_state(exe_dir)
                 proc = self._launch_executable(insp.main_exe, exe_dir)
+                mode_tag = (
+                    "Side-load IAT Hook (version.dll)"
+                    if rep.deployment_mode == "sideload_version_iat"
+                    else ("Light R2 Proxy" if plan.action == "setup_r2_proxy" else "Light Proxy")
+                )
                 self._log_threadsafe(
-                    f"[Quick Play] Launched {insp.main_exe.name} via Light Proxy -> GSE Saves"
+                    f"[Quick Play] Launched {insp.main_exe.name} via {mode_tag} -> GSE Saves"
                 )
                 self._start_proxy_launch_monitor(
                     proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
@@ -2078,6 +1912,11 @@ class UbisoftAchHubGUI:
                 messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
             self._refresh_quick_play_status()
             return
+
+        if plan.action == "setup_ali213_lumaplay":
+            self._log_threadsafe(
+                "[Quick Play] Detected ALI213 loader — switching to LumaPlay mode automatically."
+            )
 
         self._setup_and_play_lumaplay()
         self._refresh_quick_play_status()
@@ -2552,12 +2391,12 @@ class UbisoftAchHubGUI:
         ).pack(fill="x", padx=10, pady=(10, 4))
 
         if HAS_CTK:
-            cred_box = ctk.CTkTextbox(cred_frame, font=("Segoe UI", 12))
+            cred_box = ctk.CTkTextbox(cred_frame, font=("Segoe UI", 12), wrap="word")
             cred_box.pack(fill="both", expand=True, padx=10, pady=(2, 10))
             cred_box.insert("1.0", CREDITS_TEXT)
             cred_box.configure(state="disabled")
         else:
-            cred_box = tk.Text(cred_frame, height=10, font=("Segoe UI", 10))
+            cred_box = tk.Text(cred_frame, height=10, font=("Segoe UI", 10), wrap="word")
             cred_box.pack(fill="both", expand=True, padx=10, pady=(2, 10))
             cred_box.insert("1.0", CREDITS_TEXT)
             cred_box.configure(state="disabled")
@@ -2687,10 +2526,34 @@ class UbisoftAchHubGUI:
         dry = bool(self.dry_run_var.get())
         write_goldberg = bool(self.mirror_goldberg_var.get())
         gdir = Path(raw_dir)
+        resolved_exe = self._resolve_main_exe_for_game(gdir)
+        pre_insp = inspect_game_folder(gdir, main_exe=resolved_exe)
+        pre_exe_dir = pre_insp.main_exe.parent if pre_insp.main_exe else gdir
+        if not dry and pre_insp.main_exe and detect_ali213_in_inspection(pre_insp, pre_exe_dir) is not None:
+            ver_p = pre_exe_dir / "version.dll"
+            if (
+                ver_p.is_file()
+                and not is_universal_sideload_dll(ver_p)
+                and can_sideload_version_iat_hook(pre_insp.main_exe)[0]
+            ):
+                proceed = messagebox.askyesno(
+                    "Foreign version.dll Detected",
+                    f"A pre-existing 'version.dll' (such as an ASI Loader or ReShade) was found in:\n"
+                    f"{pre_exe_dir}\n\n"
+                    "Installing Side-load IAT Hook will back up your existing 'version.dll' and "
+                    "temporarily disable that tool while Side-load mode is active (our version.dll "
+                    "forwards only to System32\\version.dll).\n\n"
+                    "Clicking 'Rollback Last Setup' later will restore your original 'version.dll'.\n\n"
+                    "Continue with Side-load installation?",
+                )
+                if not proceed:
+                    self._log_threadsafe("[R1 Side-load] Cancelled by user to preserve foreign version.dll.")
+                    return None
+
         report = deploy_r1_proxy(
             game=game,
             game_dir=gdir,
-            main_exe=self._resolve_main_exe_for_game(gdir),
+            main_exe=resolved_exe,
             write_gse=True,
             write_goldberg=write_goldberg,
             dry_run=dry,
@@ -2765,6 +2628,24 @@ class UbisoftAchHubGUI:
 
         self._last_lumaplay_deploy = report
         self._last_proxy_deploy = None
+        if not dry:
+            lp_deployed: List[Path] = []
+            if report.launcher_exe:
+                lp_deployed.append(report.launcher_exe)
+            if report.ini_path:
+                lp_deployed.append(report.ini_path)
+            record_deployment_in_manifest(
+                game_dir=gdir,
+                exe_dir=report.exe_dir or gdir,
+                game_id=str(report.uplay_game_id or game.get("steam_appid") or game.get("slug") or ""),
+                mode="lumaplay",
+                deployed_files=lp_deployed,
+                renamed_originals=[],
+                backups=report.backups,
+                created_files=report.created_files,
+                backup_root=report.backup_root,
+                had_foreign_version=False,
+            )
         self.selected_adapter_var.set("LumaPlay (R1)")
         for warn in report.warnings:
             self._log_threadsafe(f"[LumaPlay Setup] Note: {warn}")
@@ -2878,39 +2759,108 @@ class UbisoftAchHubGUI:
             messagebox.showerror("Launch Failed", f"Could not launch {launcher_path}:\n{exc}")
 
     def _rollback_lumaplay_setup(self) -> None:
+        raw_dir = self.game_dir_var.get().strip()
+        selected_dir = Path(raw_dir) if raw_dir and Path(raw_dir).is_dir() else None
+        selected_key = canonical_game_dir_key(selected_dir) if selected_dir else ""
+
+        # Tier 1: In-memory session record matching currently selected game_dir (or last session if none selected)
         if self._last_proxy_deploy is not None:
-            if not messagebox.askyesno(
-                "Rollback Light Proxy Setup",
-                f"Restore original loader and remove proxy files in:\n{self._last_proxy_deploy.game_dir}?",
-            ):
+            sess_key = canonical_game_dir_key(self._last_proxy_deploy.game_dir)
+            if not selected_key or selected_key == sess_key:
+                if not messagebox.askyesno(
+                    "Rollback Light Proxy / Side-load Setup",
+                    f"Restore original loader and remove Hub setup files in:\n{self._last_proxy_deploy.game_dir}?",
+                ):
+                    return
+                errors = rollback_r1_proxy(self._last_proxy_deploy, on_log=self._log_threadsafe)
+                if errors:
+                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+                else:
+                    self._log_threadsafe("[Rollback] Restored original files cleanly (Session Tier 1).")
+                    self._last_proxy_deploy = None
+                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                self._refresh_quick_play_status()
                 return
-            errors = rollback_r1_proxy(self._last_proxy_deploy, on_log=self._log_threadsafe)
+
+        if self._last_lumaplay_deploy is not None:
+            sess_key = canonical_game_dir_key(self._last_lumaplay_deploy.game_dir)
+            if not selected_key or selected_key == sess_key:
+                if not messagebox.askyesno(
+                    "Rollback LumaPlay Setup",
+                    f"Restore backed-up files and remove newly created LumaPlay files in:\n{self._last_lumaplay_deploy.game_dir}?",
+                ):
+                    return
+                errors = rollback_lumaplay_deployment(self._last_lumaplay_deploy, on_log=self._log_threadsafe)
+                if errors:
+                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+                else:
+                    remove_deployment_manifest_entry(self._last_lumaplay_deploy.game_dir)
+                    self._log_threadsafe("[LumaPlay Rollback] Restored original files cleanly (Session Tier 1).")
+                    self._last_lumaplay_deploy = None
+                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                self._refresh_quick_play_status()
+                return
+
+        # Tier 2: Persistent Atomic Manifest (deployment_manifest.json)
+        manifest_entry, used_last_fallback = get_deployment_manifest_entry(
+            selected_dir,
+            allow_last_fallback=True,
+        )
+        if manifest_entry is not None:
+            target_dir_str = str(manifest_entry.get("game_dir") or "")
+            mode_label = str(manifest_entry.get("mode") or "setup")
+            if used_last_fallback:
+                prompt = (
+                    "No setup record matched the currently selected folder, but a previous setup "
+                    f"({mode_label}) was found in persistent history for:\n{target_dir_str}\n\n"
+                    "Roll back that game folder now?"
+                )
+            else:
+                prompt = (
+                    f"Found persistent {mode_label} setup record from {manifest_entry.get('timestamp', '?')} for:\n"
+                    f"{target_dir_str}\n\n"
+                    "Restore original files and remove Hub setup files?"
+                )
+            if not messagebox.askyesno("Rollback Setup (Persistent Manifest)", prompt):
+                return
+            errors = rollback_from_manifest_entry(manifest_entry, on_log=self._log_threadsafe)
             if errors:
                 messagebox.showwarning("Rollback Warnings", "\n".join(errors))
             else:
-                self._log_threadsafe("[R1 Proxy Rollback] Restored original files cleanly.")
-                self._last_proxy_deploy = None
+                self._log_threadsafe(f"[Rollback] Restored original files cleanly for {target_dir_str} (Manifest Tier 2).")
                 messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            self._refresh_quick_play_status()
             return
 
-        if self._last_lumaplay_deploy is None:
-            messagebox.showinfo(
-                "Rollback Setup",
-                "No deployment recorded in this session. You can also restore backups from Tab 2.",
+        # Tier 3: Safe On-Disk Smart Fallback
+        if selected_dir is not None:
+            plan = plan_ondisk_smart_rollback(
+                selected_dir,
+                main_exe=self._resolve_main_exe_for_game(selected_dir),
             )
-            return
-        if not messagebox.askyesno(
-            "Rollback LumaPlay Setup",
-            f"Restore backed-up files and remove newly created LumaPlay files in:\n{self._last_lumaplay_deploy.game_dir}?",
-        ):
-            return
-        errors = rollback_lumaplay_deployment(self._last_lumaplay_deploy, on_log=self._log_threadsafe)
-        if errors:
-            messagebox.showwarning("Rollback Warnings", "\n".join(errors))
-        else:
-            self._log_threadsafe("[LumaPlay Rollback] Restored original files cleanly.")
-            self._last_lumaplay_deploy = None
-            messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+            if plan is not None:
+                actions_bullet = "\n".join(f"- {d}" for d in plan.descriptions)
+                if not messagebox.askyesno(
+                    "Smart On-Disk Rollback (No Manifest Found)",
+                    f"Detected Hub setup files on disk in:\n{plan.exe_dir}\n\n"
+                    f"The following restore actions will be performed:\n{actions_bullet}\n\n"
+                    "Continue?",
+                ):
+                    return
+                errors = execute_ondisk_smart_rollback(plan, on_log=self._log_threadsafe)
+                if errors:
+                    messagebox.showwarning("Rollback Warnings", "\n".join(errors))
+                else:
+                    self._log_threadsafe(f"[Rollback] On-disk smart rollback completed for {plan.exe_dir} (Tier 3).")
+                    messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                self._refresh_quick_play_status()
+                return
+
+        messagebox.showinfo(
+            "Rollback Setup",
+            "No active Hub setup was found in this session, persistent history, or the selected game folder.\n\n"
+            "Select your game folder in Step 1, or use 'Restore Last Backup' in Tab 3 (Files, INI & Schema Editor).",
+        )
 
     def _check_lumaplay_log(self) -> None:
         raw_dir = self.game_dir_var.get().strip()

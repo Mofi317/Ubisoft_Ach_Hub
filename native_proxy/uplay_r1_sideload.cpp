@@ -65,6 +65,7 @@ typedef WINBOOL(WINAPI* FnVerQueryValueW)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
 
 static HMODULE g_hSelf = nullptr;
 static uintptr_t g_selfBase = 0;
+static size_t g_selfImageSize = 0;
 static HMODULE g_hSysVersion = nullptr;
 static std::mutex g_sysVerMtx;
 static std::mutex g_mtx;
@@ -73,7 +74,7 @@ static std::wstring g_dllDirW;
 static std::string g_dllNameUtf8;
 static std::string g_exeNameUtf8;
 static std::string g_detectedLoaderName = kDefaultLoaderName;
-static bool g_detectedLoaderLoaded = false;
+static std::atomic<bool> g_detectedLoaderLoaded{false};
 
 static std::string g_steamAppId;
 static std::string g_keyPrefix;
@@ -279,18 +280,66 @@ static void LoadConfig() {
     }
 }
 
-static void RefreshDetectedLoaderModule() {
+static void InitSelfBounds(HMODULE hMod) noexcept {
+    g_selfBase = reinterpret_cast<uintptr_t>(hMod);
+    g_selfImageSize = 0;
+    if (g_selfBase == 0) {
+        return;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_selfBase);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        g_selfBase + static_cast<uintptr_t>(dos->e_lfanew)
+    );
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return;
+    }
+    g_selfImageSize = static_cast<size_t>(nt->OptionalHeader.SizeOfImage);
+}
+
+static bool IsAddressInsideSelf(const void* addr) noexcept {
+    if (addr == nullptr || g_selfBase == 0 || g_selfImageSize == 0) {
+        return false;
+    }
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(addr);
+    return ptr >= g_selfBase && ptr < (g_selfBase + g_selfImageSize);
+}
+
+struct LoaderProbeSnapshot {
+    bool loaderLoaded = false;
+    std::string loaderName;
+    HMODULE hExe = nullptr;
+};
+
+// Strictly unlocked module probe: NEVER call this while holding g_mtx.
+static LoaderProbeSnapshot ProbeModulesUnlocked() {
+    LoaderProbeSnapshot snap{};
+    snap.hExe = GetModuleHandleW(nullptr);
     for (const wchar_t* modName : kCandidateLoaderModulesW) {
         HMODULE hMod = GetModuleHandleW(modName);
         if (hMod != nullptr) {
-            g_detectedLoaderLoaded = true;
-            g_detectedLoaderName = WideToUtf8(modName);
-            return;
+            snap.loaderLoaded = true;
+            snap.loaderName = WideToUtf8(modName);
+            g_detectedLoaderLoaded.store(true, std::memory_order_release);
+            break;
+        }
+    }
+    return snap;
+}
+
+static void PublishLoaderProbeLocked(const LoaderProbeSnapshot& probe) {
+    if (probe.loaderLoaded) {
+        g_detectedLoaderLoaded.store(true, std::memory_order_release);
+        if (!probe.loaderName.empty()) {
+            g_detectedLoaderName = probe.loaderName;
         }
     }
 }
 
-static void InitEarlyLoggerLocked() {
+static void InitEarlyLoggerLocked(const LoaderProbeSnapshot& probe) {
+    PublishLoaderProbeLocked(probe);
     if (g_earlyLogReady) return;
     g_earlyLogReady = true;
 
@@ -316,12 +365,12 @@ static void InitEarlyLoggerLocked() {
     }
 
     LoadConfig();
-    RefreshDetectedLoaderModule();
+    bool isLoaded = g_detectedLoaderLoaded.load(std::memory_order_acquire);
 
     WriteLog("DLL loaded: Self=" + g_dllNameUtf8 +
              " | Base=" + FormatHexPtr(g_selfBase) +
              " | Orig=" + g_detectedLoaderName +
-             " (" + (g_detectedLoaderLoaded ? "LOADED" : "LAZY") + ")" +
+             " (" + (isLoaded ? "LOADED" : "LAZY") + ")" +
              " | SteamAppId=" + (g_steamAppId.empty() ? "(not set)" : g_steamAppId) +
              " | WriteGSE=" + (g_writeGSE ? "1" : "0") +
              " | WriteGoldberg=" + (g_writeGoldberg ? "1" : "0") +
@@ -571,15 +620,25 @@ static void RecordAchievementLocked(unsigned int achId, const char* sourceFn) {
 
 // --- IAT Hook Replacement Handlers (forward to untouched ALI213 / original loader) ---
 
+static LoaderProbeSnapshot ProbeIfNeededUnlocked() {
+    if (g_detectedLoaderLoaded.load(std::memory_order_acquire)) {
+        LoaderProbeSnapshot fast{};
+        fast.loaderLoaded = true;
+        return fast;
+    }
+    return ProbeModulesUnlocked();
+}
+
 static int __cdecl Hook_UPLAY_ACH_EarnAchievement(unsigned int aAchievementId, void* aOverlapped) {
     FnEarnAchievement orig = g_origEarnAchievement.load(std::memory_order_acquire);
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aAchievementId, aOverlapped) : 1;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         RecordAchievementLocked(aAchievementId, "UPLAY_ACH_EarnAchievement");
     }
     return orig ? orig(aAchievementId, aOverlapped) : 1;
@@ -590,10 +649,11 @@ static int __cdecl Hook_UPLAY_ACH_Write(unsigned int aAchievementId) {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aAchievementId) : 1;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         RecordAchievementLocked(aAchievementId, "UPLAY_ACH_Write");
     }
     return orig ? orig(aAchievementId) : 1;
@@ -608,10 +668,11 @@ static int __cdecl Hook_UPLAY_WIN_SetActionsCompleted(
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aActionIdsUtf8, aActionIdsCount, aOverlapped) : 1;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         if (aActionIdsUtf8 && aActionIdsCount > 0) {
             std::string joined;
             for (unsigned int i = 0; i < aActionIdsCount; ++i) {
@@ -639,10 +700,11 @@ static int __cdecl Hook_UPLAY_Startup(
     if (g_tlsReentryDepth > 0) {
         return orig ? orig(aUplayId, aGameVersion, aLanguageCountryCodeUtf8) : 0;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         std::string lang = aLanguageCountryCodeUtf8 ? aLanguageCountryCodeUtf8 : "(null)";
         WriteLog("UPLAY_Startup called -> UplayId=" + std::to_string(aUplayId) +
                  " | GameVersion=" + std::to_string(aGameVersion) +
@@ -656,10 +718,11 @@ static int __cdecl Hook_UPLAY_Init() {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig() : 1;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         WriteLog("UPLAY_Init called.");
     }
     return orig ? orig() : 1;
@@ -670,10 +733,11 @@ static int __cdecl Hook_UPLAY_Quit() {
     if (g_tlsReentryDepth > 0) {
         return orig ? orig() : 1;
     }
+    LoaderProbeSnapshot probe = ProbeIfNeededUnlocked();
     {
         ScopedReentryGuard guard;
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
         WriteLog("UPLAY_Quit called.");
     }
     return orig ? orig() : 1;
@@ -694,6 +758,7 @@ static bool IsTargetUplayLoaderImportName(const char* dllName) {
 template <typename FnPtr>
 static bool PatchSingleIatSlot(
     IMAGE_THUNK_DATA* thunkIAT,
+    const char* fnName,
     FnPtr hookFn,
     std::atomic<FnPtr>& origStorage,
     bool* outNewlyHooked
@@ -704,11 +769,23 @@ static bool PatchSingleIatSlot(
     if (currentAddr == 0) {
         return false;
     }
-    if (currentAddr == hookAddr) {
-        return true; // Already hooked and verified intact
+    if (currentAddr == hookAddr || IsAddressInsideSelf(reinterpret_cast<const void*>(currentAddr))) {
+        return true; // Already points to our hook or inside our module; never overwrite origStorage
     }
 
-    origStorage.store(reinterpret_cast<FnPtr>(reinterpret_cast<void*>(currentAddr)), std::memory_order_release);
+    FnPtr existingOrig = origStorage.load(std::memory_order_acquire);
+    if (existingOrig == nullptr) {
+        origStorage.store(reinterpret_cast<FnPtr>(reinterpret_cast<void*>(currentAddr)), std::memory_order_release);
+    } else {
+        uintptr_t prevOrigAddr = reinterpret_cast<uintptr_t>(reinterpret_cast<void*>(existingOrig));
+        if (currentAddr != prevOrigAddr) {
+            // Another component (overlay / ReShade) re-hooked this IAT slot after our initial capture.
+            // Preserve the genuine captured original target to prevent trampoline recursion back into our hook.
+            WriteLog("IAT Hook notice: external re-hook detected on " + std::string(fnName ? fnName : "UPLAY_*") +
+                     " (" + FormatHexPtr(currentAddr) + "); preserving original target " +
+                     FormatHexPtr(prevOrigAddr) + " and restoring IAT slot.");
+        }
+    }
 
     auto isExecutableProtect = [](DWORD prot) -> bool {
         DWORD baseProt = prot & 0xFF;
@@ -747,10 +824,10 @@ static bool PatchSingleIatSlot(
     return true;
 }
 
-static void RunMainExeIatHookPassLocked(const char* passLabel) {
-    RefreshDetectedLoaderModule();
+static void RunMainExeIatHookPassLocked(const char* passLabel, const LoaderProbeSnapshot& probe) {
+    PublishLoaderProbeLocked(probe);
 
-    HMODULE hExe = GetModuleHandleW(nullptr);
+    HMODULE hExe = probe.hExe;
     if (!hExe) {
         WriteLog(std::string("IAT Hook pass [") + passLabel + "] skipped: GetModuleHandleW(NULL) returned null.");
         return;
@@ -822,17 +899,17 @@ static void RunMainExeIatHookPassLocked(const char* passLabel) {
             bool newly = false;
             bool active = false;
             if (std::strcmp(fnName, "UPLAY_ACH_EarnAchievement") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_ACH_EarnAchievement, g_origEarnAchievement, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_ACH_EarnAchievement, g_origEarnAchievement, &newly);
             } else if (std::strcmp(fnName, "UPLAY_ACH_Write") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_ACH_Write, g_origAchWrite, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_ACH_Write, g_origAchWrite, &newly);
             } else if (std::strcmp(fnName, "UPLAY_WIN_SetActionsCompleted") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_WIN_SetActionsCompleted, g_origSetActionsCompleted, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_WIN_SetActionsCompleted, g_origSetActionsCompleted, &newly);
             } else if (std::strcmp(fnName, "UPLAY_Startup") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_Startup, g_origStartup, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_Startup, g_origStartup, &newly);
             } else if (std::strcmp(fnName, "UPLAY_Init") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_Init, g_origInit, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_Init, g_origInit, &newly);
             } else if (std::strcmp(fnName, "UPLAY_Quit") == 0) {
-                active = PatchSingleIatSlot(thunkIAT, &Hook_UPLAY_Quit, g_origQuit, &newly);
+                active = PatchSingleIatSlot(thunkIAT, fnName, &Hook_UPLAY_Quit, g_origQuit, &newly);
             }
 
             if (newly) ++newlyHooked;
@@ -857,10 +934,12 @@ static void EnsureHooksOnCallerThread() {
     if (g_initialHookDone.load(std::memory_order_acquire)) {
         return;
     }
+    // Probe modules strictly OUTSIDE g_mtx (zero GetModuleHandleW calls under g_mtx)
+    LoaderProbeSnapshot probe = ProbeModulesUnlocked();
     std::lock_guard<std::mutex> lock(g_mtx);
-    InitEarlyLoggerLocked();
-    if (!g_initialHookDone.load(std::memory_order_relaxed) && g_detectedLoaderLoaded) {
-        RunMainExeIatHookPassLocked("0/CallerSync");
+    InitEarlyLoggerLocked(probe);
+    if (!g_initialHookDone.load(std::memory_order_relaxed) && probe.loaderLoaded) {
+        RunMainExeIatHookPassLocked("0/CallerSync", probe);
         g_initialHookDone.store(true, std::memory_order_release);
     }
 }
@@ -868,30 +947,25 @@ static void EnsureHooksOnCallerThread() {
 static DWORD WINAPI SideloadIatHookThread(LPVOID lpParam) {
     HMODULE hPinned = reinterpret_cast<HMODULE>(lpParam);
 
+    LoaderProbeSnapshot probe = ProbeModulesUnlocked();
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
+        InitEarlyLoggerLocked(probe);
     }
 
-    // Wait outside Loader Lock until Uplay R1 loader module is mapped (instant 0ms when statically imported)
-    for (int i = 0; i < 40; ++i) {
-        bool loaderReady = false;
-        {
-            std::lock_guard<std::mutex> lock(g_mtx);
-            RefreshDetectedLoaderModule();
-            loaderReady = g_detectedLoaderLoaded;
-        }
-        if (loaderReady) break;
+    // Wait outside Loader Lock (and outside g_mtx) until Uplay R1 loader module is mapped
+    for (int i = 0; i < 40 && !probe.loaderLoaded; ++i) {
         if (g_stopHookEvent && WaitForSingleObject(g_stopHookEvent, 25) == WAIT_OBJECT_0) {
             if (hPinned) FreeLibraryAndExitThread(hPinned, 0);
             return 0;
         }
+        probe = ProbeModulesUnlocked();
     }
 
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        InitEarlyLoggerLocked();
-        RunMainExeIatHookPassLocked("1/Initial");
+        InitEarlyLoggerLocked(probe);
+        RunMainExeIatHookPassLocked("1/Initial", probe);
         g_initialHookDone.store(true, std::memory_order_release);
     }
 
@@ -903,8 +977,9 @@ static DWORD WINAPI SideloadIatHookThread(LPVOID lpParam) {
         if (WaitForSingleObject(g_stopHookEvent, delaysMs[p]) != WAIT_TIMEOUT) {
             break;
         }
+        LoaderProbeSnapshot verifyProbe = ProbeModulesUnlocked();
         std::lock_guard<std::mutex> lock(g_mtx);
-        RunMainExeIatHookPassLocked(passTags[p]);
+        RunMainExeIatHookPassLocked(passTags[p], verifyProbe);
     }
 
     if (hPinned) {
@@ -1011,7 +1086,7 @@ __declspec(dllexport) WINBOOL WINAPI VerQueryValueW(LPCVOID pBlock, LPCWSTR lpSu
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         g_hSelf = hModule;
-        g_selfBase = reinterpret_cast<uintptr_t>(hModule);
+        InitSelfBounds(hModule);
         DisableThreadLibraryCalls(hModule);
 
         if (!g_stopHookEvent) {
