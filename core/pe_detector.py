@@ -924,6 +924,124 @@ _SIDELOAD_IAT_ACH_FUNCTIONS = frozenset(
     }
 )
 
+SYSTEM_PROXY_DLL_PRIORITY: Tuple[str, ...] = (
+    "version.dll",
+    "dinput8.dll",
+    "dsound.dll",
+    "winmm.dll",
+)
+
+
+@dataclass(frozen=True)
+class SystemProxySelection:
+    """Read-only preflight selection of a non-colliding system proxy DLL from an EXE's static IAT."""
+
+    selected_dll: Optional[str]
+    arch: Optional[str]
+    imported_candidates: Tuple[str, ...] = ()
+    collisions: Tuple[str, ...] = ()
+    reason: str = ""
+
+
+def select_system_proxy_dll(
+    exe_path: Path | str,
+    exe_dir: Optional[Path | str] = None,
+) -> SystemProxySelection:
+    """Select the highest-priority non-colliding system proxy DLL statically imported by `exe_path`.
+
+    Priority order: `version.dll` -> `dinput8.dll` -> `dsound.dll` -> `winmm.dll`.
+    Strictly read-only: checks `exe_dir` (defaulting to `exe_path.parent`) for existing files
+    and verifies PE architecture (`x86` or `x64`) directly from the EXE PE header.
+    """
+    target = Path(exe_path)
+    folder = Path(exe_dir) if exe_dir is not None else target.parent
+    pe = parse_pe(target)
+
+    if not pe.is_pe:
+        return SystemProxySelection(
+            selected_dll=None,
+            arch=None,
+            imported_candidates=(),
+            collisions=(),
+            reason=pe.error or "Target is not a valid PE executable.",
+        )
+    if pe.is_dll:
+        return SystemProxySelection(
+            selected_dll=None,
+            arch=pe.arch if pe.arch in ("x86", "x64") else None,
+            imported_candidates=(),
+            collisions=(),
+            reason=f"'{target.name}' is a PE DLL, not a game executable.",
+        )
+    if pe.arch not in ("x86", "x64"):
+        return SystemProxySelection(
+            selected_dll=None,
+            arch=None,
+            imported_candidates=(),
+            collisions=(),
+            reason=pe.error or f"Unsupported PE architecture for '{target.name}'.",
+        )
+
+    static_lower = {dll_name.lower() for dll_name in pe.static_imports.keys()}
+    imported_candidates = tuple(
+        cand for cand in SYSTEM_PROXY_DLL_PRIORITY if cand in static_lower
+    )
+    if not imported_candidates:
+        return SystemProxySelection(
+            selected_dll=None,
+            arch=pe.arch,
+            imported_candidates=(),
+            collisions=(),
+            reason=(
+                f"'{target.name}' ({pe.arch}) does not statically import any supported system "
+                f"proxy DLL ({', '.join(SYSTEM_PROXY_DLL_PRIORITY)})."
+            ),
+        )
+
+    existing_lower: Set[str] = set()
+    if folder.is_dir():
+        try:
+            existing_lower = {entry.name.lower() for entry in folder.iterdir()}
+        except OSError:
+            existing_lower = set()
+
+    selected_dll: Optional[str] = None
+    collisions: List[str] = []
+    for cand in imported_candidates:
+        if cand in existing_lower or (folder / cand).exists():
+            collisions.append(cand)
+            continue
+        if selected_dll is None:
+            selected_dll = cand
+
+    if selected_dll is None:
+        return SystemProxySelection(
+            selected_dll=None,
+            arch=pe.arch,
+            imported_candidates=imported_candidates,
+            collisions=tuple(collisions),
+            reason=(
+                f"All statically imported system proxy DLL candidates "
+                f"({', '.join(imported_candidates)}) already exist in '{folder}'."
+            ),
+        )
+
+    if collisions:
+        reason = (
+            f"Selected '{selected_dll}' ({pe.arch}) from static IAT; "
+            f"recorded existing DLL collision(s): {', '.join(collisions)}."
+        )
+    else:
+        reason = f"Selected '{selected_dll}' ({pe.arch}) from static IAT."
+
+    return SystemProxySelection(
+        selected_dll=selected_dll,
+        arch=pe.arch,
+        imported_candidates=imported_candidates,
+        collisions=tuple(collisions),
+        reason=reason,
+    )
+
 
 def can_sideload_version_iat_hook(exe_path: Path | str) -> Tuple[bool, List[str]]:
     """Return (True, matched_ach_imports) if main EXE statically imports VERSION.dll + UPLAY_ACH_* in its IAT."""

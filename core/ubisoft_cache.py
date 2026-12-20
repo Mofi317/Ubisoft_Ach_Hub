@@ -13,9 +13,11 @@ Security & data-integrity guarantees:
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
+import struct
 import sys
 import zipfile
 from dataclasses import dataclass, field
@@ -128,6 +130,23 @@ _FIELD_THIRD_PARTY_RE = re.compile(r"^\s*third_party_platform:\s*\r?\n\s*name:\s
 _FIELD_BG_IMAGE_RE = re.compile(r"^\s*background_image:\s*([^\r\n]+)", re.MULTILINE)
 _FIELD_LOGO_IMAGE_RE = re.compile(r"^\s*logo_image:\s*([^\r\n]+)", re.MULTILINE)
 _FIELD_ICON_IMAGE_RE = re.compile(r"^\s*icon_image:\s*([^\r\n]+)", re.MULTILINE)
+_FIELD_SPACE_ID_RE = re.compile(r"^[ \t]*space_id:[ \t]*([^\r\n]+)", re.MULTILINE)
+_FIELD_UPLAY_ID_RE = re.compile(
+    r"^[ \t]*(?:uplay_id|product_id|app_id|install_id):[ \t]*(\d+)[ \t]*$",
+    re.MULTILINE,
+)
+_FIELD_EXECUTABLE_RE = re.compile(
+    r"^[ \t]*(?:-[ \t]*)?(?:relative|path|exe|executable):[ \t]*([^\r\n]+?\.exe['\"]?)[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+_HEX32_ASCII_RE = re.compile(rb"^[0-9a-fA-F]{32}$")
+_UUID_TEXT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_LEADING_UPLAY_PREFIX_RE = re.compile(r"^(\d+)_.+$")
+
+UBISOFT_CONFIG_VDAT_ENCRYPTED = "UBISOFT_CONFIG_VDAT_ENCRYPTED"
 
 
 class UbisoftArchiveError(ValueError):
@@ -160,6 +179,20 @@ class UbisoftConfigBlock:
     icon_image: str = ""
     storefronts: Tuple[str, ...] = ()
     title: str = ""
+    uplay_id: str = ""
+    space_id: str = ""
+    executables: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UbisoftConfigurationsStatus:
+    """Read-only inspection status for Ubisoft Connect `configurations` / `configurations.vdat`."""
+
+    path: Optional[Path]
+    format: str  # "legacy" | "vdat_encrypted" | "missing" | "unreadable"
+    diagnostic_code: Optional[str]
+    blocks: Tuple[UbisoftConfigBlock, ...] = ()
+    message: str = ""
 
 
 @dataclass(frozen=True)
@@ -319,8 +352,15 @@ def find_ubisoft_configurations_paths(
     launcher_dirs: Optional[Sequence[Path]] = None,
     registry_reader: Any = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    include_vdat: bool = True,
 ) -> List[Path]:
-    """Return candidate `configurations` file paths prioritizing %LOCALAPPDATA% first."""
+    """Return candidate `configurations` and `configurations.vdat` paths in priority order.
+
+    Readable legacy `configurations` paths (`%LOCALAPPDATA%` -> `<LauncherDir>`) are prioritized
+    ahead of encrypted `configurations.vdat` paths (`%LOCALAPPDATA%` -> `<LauncherDir>`), keeping
+    existing index ordering backward-compatible.
+    """
     environ = env if env is not None else os.environ
     candidates: List[Path] = []
     seen_lower: set[str] = set()
@@ -333,14 +373,18 @@ def find_ubisoft_configurations_paths(
             candidates.append(Path(norm))
 
     local_appdata = environ.get("LOCALAPPDATA", "")
-    if local_appdata:
-        _add(Path(local_appdata) / "Ubisoft Game Launcher" / "cache" / "configuration" / "configurations")
-
-    dirs = list(launcher_dirs) if launcher_dirs is not None else find_ubisoft_launcher_dirs(
-        registry_reader=registry_reader, env=environ
+    dirs = (
+        list(launcher_dirs)
+        if launcher_dirs is not None
+        else find_ubisoft_launcher_dirs(registry_reader=registry_reader, env=environ)
     )
-    for launcher_dir in dirs:
-        _add(Path(launcher_dir) / "cache" / "configuration" / "configurations")
+
+    filenames: Sequence[str] = ("configurations", "configurations.vdat") if include_vdat else ("configurations",)
+    for filename in filenames:
+        if local_appdata:
+            _add(Path(local_appdata) / "Ubisoft Game Launcher" / "cache" / "configuration" / filename)
+        for launcher_dir in dirs:
+            _add(Path(launcher_dir) / "cache" / "configuration" / filename)
 
     return candidates
 
@@ -467,6 +511,16 @@ def merge_config_blocks(blocks: Sequence[UbisoftConfigBlock]) -> Optional[Ubisof
     root_name = _first_usable("root_name")
     title = game_identifier or display_name or root_name
 
+    exe_list: List[str] = []
+    seen_exes: set[str] = set()
+    for blk in items:
+        for exe_item in blk.executables:
+            cleaned_exe = str(exe_item or "").strip()
+            low_exe = cleaned_exe.lower()
+            if cleaned_exe and low_exe not in seen_exes:
+                seen_exes.add(low_exe)
+                exe_list.append(cleaned_exe)
+
     return UbisoftConfigBlock(
         achievements_spec=items[0].achievements_spec,
         normalized_achievements_spec=items[0].normalized_achievements_spec,
@@ -480,14 +534,268 @@ def merge_config_blocks(blocks: Sequence[UbisoftConfigBlock]) -> Optional[Ubisof
         icon_image=_first_raw("icon_image"),
         storefronts=tuple(storefronts_list),
         title=title,
+        uplay_id=_first_raw("uplay_id"),
+        space_id=_first_raw("space_id"),
+        executables=tuple(exe_list),
     )
 
 
-def parse_ubisoft_configurations_bytes(raw_bytes: bytes) -> List[UbisoftConfigBlock]:
-    """Parse binary-framed Ubisoft `configurations` bytes strictly as UTF-8."""
-    if not raw_bytes:
-        return []
-    text = raw_bytes.decode("utf-8", errors="replace").replace("\x00", "")
+def _read_protobuf_varint(buf: bytes, pos: int, limit: int) -> Optional[Tuple[int, int]]:
+    """Decode a base-128 Protobuf varint from `buf[pos:limit]`, returning `(value, next_pos)`."""
+    result = 0
+    shift = 0
+    cur = pos
+    while cur < limit and shift <= 63:
+        byte = buf[cur]
+        cur += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, cur
+        shift += 7
+    return None
+
+
+def _iter_protobuf_fields(
+    buf: bytes,
+    start: int = 0,
+    end: Optional[int] = None,
+    max_fields: int = 16384,
+) -> Optional[List[Tuple[int, int, Any]]]:
+    """Strictly decode a complete Protobuf wire message into `(field_num, wire_type, value)` tuples."""
+    limit = len(buf) if end is None else min(end, len(buf))
+    if start < 0 or start >= limit:
+        return None
+
+    fields: List[Tuple[int, int, Any]] = []
+    pos = start
+    while pos < limit:
+        if len(fields) >= max_fields:
+            return None
+        tag_res = _read_protobuf_varint(buf, pos, limit)
+        if tag_res is None:
+            return None
+        tag, pos = tag_res
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num <= 0:
+            return None
+
+        if wire_type == 0:
+            val_res = _read_protobuf_varint(buf, pos, limit)
+            if val_res is None:
+                return None
+            val, pos = val_res
+            fields.append((field_num, wire_type, val))
+        elif wire_type == 1:
+            if pos + 8 > limit:
+                return None
+            fields.append((field_num, wire_type, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            len_res = _read_protobuf_varint(buf, pos, limit)
+            if len_res is None:
+                return None
+            length, pos = len_res
+            if length < 0 or pos + length > limit:
+                return None
+            fields.append((field_num, wire_type, buf[pos : pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > limit:
+                return None
+            fields.append((field_num, wire_type, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            return None
+
+    return fields if fields else None
+
+
+def _shannon_entropy(sample: bytes) -> float:
+    if not sample:
+        return 0.0
+    total = len(sample)
+    counts = [0] * 256
+    for b in sample:
+        counts[b] += 1
+    entropy = 0.0
+    for count in counts:
+        if count:
+            p = count / total
+            entropy -= p * math.log2(p)
+    return entropy
+
+
+def _is_high_entropy_ciphertext(payload: bytes) -> bool:
+    """Return True if `payload` looks like AEAD ciphertext rather than plaintext YAML/padding."""
+    if len(payload) < 16:
+        return False
+    sample = payload[:65536]
+    if b"version:" in sample and b"root:" in sample:
+        return False
+
+    printable = sum(1 for b in sample if 0x20 <= b <= 0x7E or b in (0x09, 0x0A, 0x0D))
+    if (printable / len(sample)) >= 0.85:
+        return False
+
+    max_possible = min(8.0, math.log2(len(sample)))
+    min_required = min(5.5, 0.75 * max_possible)
+    return _shannon_entropy(sample) >= min_required
+
+
+def _collect_length_delimited_nodes(
+    fields: Sequence[Tuple[int, int, Any]],
+    *,
+    max_depth: int = 4,
+    max_nested_submessage_bytes: int = 8192,
+) -> List[Tuple[bytes, Tuple[int, ...]]]:
+    """Collect `(blob, ancestor_indices)` for `wire_type == 2` payloads up to `max_depth`.
+
+    At `depth == 0`, outer container fields of any size are recursed into; at `depth >= 1`,
+    only submessages with `len <= max_nested_submessage_bytes` (excluding 12/16-byte IV/tag
+    and 32-char hex key IDs) are parsed so large ciphertext blobs are not scanned as submessages.
+    """
+    nodes: List[Tuple[bytes, Tuple[int, ...]]] = []
+
+    def _walk(
+        cur_fields: Sequence[Tuple[int, int, Any]],
+        depth: int,
+        ancestors: Tuple[int, ...],
+    ) -> None:
+        for _fnum, wtype, val in cur_fields:
+            if wtype != 2 or not isinstance(val, bytes):
+                continue
+            my_idx = len(nodes)
+            nodes.append((val, ancestors))
+            if depth >= max_depth:
+                continue
+            if len(val) in (12, 16) or len(val) < 14 or _HEX32_ASCII_RE.match(val):
+                continue
+            if depth >= 1 and len(val) > max_nested_submessage_bytes:
+                continue
+            nested = _iter_protobuf_fields(val)
+            if nested:
+                _walk(nested, depth + 1, (*ancestors, my_idx))
+
+    _walk(fields, 0, ())
+    return nodes
+
+
+def _find_aead_triple(
+    nodes: Sequence[Tuple[bytes, Tuple[int, ...]]],
+) -> Optional[Tuple[int, int, int]]:
+    """Locate distinct `(key_idx, iv_idx, tag_idx)` nodes for a 32-char hex key ID, 12B IV, and 16B tag."""
+    key_idx: Optional[int] = None
+    iv_idx: Optional[int] = None
+    tag_idx: Optional[int] = None
+
+    for idx, (blob, _ancestors) in enumerate(nodes):
+        if key_idx is None and len(blob) == 32 and _HEX32_ASCII_RE.match(blob):
+            key_idx = idx
+        elif iv_idx is None and len(blob) == 12:
+            iv_idx = idx
+        elif tag_idx is None and len(blob) == 16:
+            tag_idx = idx
+
+    if key_idx is None or iv_idx is None or tag_idx is None:
+        return None
+    return key_idx, iv_idx, tag_idx
+
+
+def _has_separate_ciphertext_node(
+    nodes: Sequence[Tuple[bytes, Tuple[int, ...]]],
+    triple: Tuple[int, int, int],
+) -> bool:
+    """Return True if `nodes` contains a high-entropy ciphertext blob distinct from the AEAD header tree."""
+    key_idx, iv_idx, tag_idx = triple
+    excluded = {
+        key_idx,
+        iv_idx,
+        tag_idx,
+        *nodes[key_idx][1],
+        *nodes[iv_idx][1],
+        *nodes[tag_idx][1],
+    }
+    for idx, (blob, _ancestors) in enumerate(nodes):
+        if idx not in excluded and _is_high_entropy_ciphertext(blob):
+            return True
+    return False
+
+
+def is_encrypted_vdat_bytes(raw_bytes: bytes) -> bool:
+    """Return True if `raw_bytes` matches Ubisoft Connect's encrypted `configurations.vdat` AEAD container.
+
+    Supports both:
+    - Layout A (real Ubisoft Connect `.vdat` Protobuf container at offset 0): outer Protobuf
+      message wrapping nested AEAD header/params (32-char ASCII hex key ID, 12-byte IV,
+      16-byte auth tag up to `max_depth=4`) plus a high-entropy ciphertext field (or trailing bytes).
+    - Layout B: 4-byte uint32 header length prefix + Protobuf AEAD header + high-entropy ciphertext.
+    """
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 64:
+        return False
+    buf = bytes(raw_bytes)
+
+    # Layout A1: Complete top-level Protobuf message starting at offset 0
+    top_fields = _iter_protobuf_fields(buf)
+    if top_fields:
+        top_nodes = _collect_length_delimited_nodes(top_fields, max_depth=4)
+        top_triple = _find_aead_triple(top_nodes)
+        if top_triple is not None and _has_separate_ciphertext_node(top_nodes, top_triple):
+            return True
+
+    # Layout A2: Top-level length-delimited Protobuf AEAD header field at offset 0 + raw trailing ciphertext
+    tag_res = _read_protobuf_varint(buf, 0, min(len(buf), 4))
+    if tag_res is not None:
+        tag_val, after_tag = tag_res
+        if (tag_val >> 3) > 0 and (tag_val & 0x07) == 2:
+            len_res = _read_protobuf_varint(buf, after_tag, min(len(buf), after_tag + 5))
+            if len_res is not None:
+                hdr_pb_len, hdr_start = len_res
+                if 40 <= hdr_pb_len <= min(8192, len(buf) - hdr_start) and (hdr_start + hdr_pb_len) < len(buf):
+                    pb_hdr_fields = _iter_protobuf_fields(buf, hdr_start, hdr_start + hdr_pb_len)
+                    if pb_hdr_fields:
+                        pb_nodes = _collect_length_delimited_nodes(pb_hdr_fields, max_depth=4)
+                        if _find_aead_triple(pb_nodes) is not None and _is_high_entropy_ciphertext(
+                            buf[hdr_start + hdr_pb_len :]
+                        ):
+                            return True
+
+    # Layout B: 4-byte uint32 LE/BE header-length prefix + Protobuf AEAD header + trailing/embedded ciphertext
+    le_len = struct.unpack_from("<I", buf, 0)[0]
+    be_len = struct.unpack_from(">I", buf, 0)[0]
+    candidate_lengths: List[int] = []
+    for cand_len in (le_len, be_len):
+        if 40 <= cand_len <= min(8192, len(buf) - 4) and cand_len not in candidate_lengths:
+            candidate_lengths.append(cand_len)
+
+    for hdr_len in candidate_lengths:
+        hdr_fields = _iter_protobuf_fields(buf, 4, 4 + hdr_len)
+        if not hdr_fields:
+            continue
+
+        nodes = _collect_length_delimited_nodes(hdr_fields, max_depth=4)
+        triple = _find_aead_triple(nodes)
+        if triple is None:
+            continue
+
+        trailing_ciphertext = buf[4 + hdr_len :]
+        if trailing_ciphertext:
+            if _is_high_entropy_ciphertext(trailing_ciphertext):
+                return True
+        elif _has_separate_ciphertext_node(nodes, triple):
+            return True
+
+    return False
+
+
+def _parse_yaml_config_blocks(
+    text: str,
+    *,
+    default_uplay_id: str = "",
+    default_space_id: str = "",
+    extra_executables: Sequence[str] = (),
+) -> List[UbisoftConfigBlock]:
+    """Extract `UbisoftConfigBlock` items from decoded YAML configuration text."""
     blocks: List[UbisoftConfigBlock] = []
 
     for match in _CONFIG_BLOCK_RE.finditer(text):
@@ -506,6 +814,28 @@ def parse_ubisoft_configurations_bytes(raw_bytes: bytes) -> List[UbisoftConfigBl
         root_name = _extract(_FIELD_ROOT_NAME_RE)
         sort_string = _extract(_FIELD_SORT_STRING_RE)
         third_party = _extract(_FIELD_THIRD_PARTY_RE)
+        space_id = _extract(_FIELD_SPACE_ID_RE) or default_space_id
+
+        uplay_id = default_uplay_id or _extract(_FIELD_UPLAY_ID_RE)
+        if not uplay_id:
+            ach_base = achievements_spec.replace("\\", "/").rsplit("/", 1)[-1]
+            if ach_base.lower().endswith(".zip"):
+                ach_base = ach_base[:-4]
+            m_uid = _LEADING_UPLAY_PREFIX_RE.match(ach_base)
+            if m_uid:
+                uplay_id = m_uid.group(1)
+
+        exe_list: List[str] = []
+        seen_exes: set[str] = set()
+        for raw_exe in (
+            *(m.group(1) for m in _FIELD_EXECUTABLE_RE.finditer(block_text)),
+            *extra_executables,
+        ):
+            cleaned_exe = normalize_quoted_text(raw_exe)
+            low_exe = cleaned_exe.lower()
+            if cleaned_exe and low_exe.endswith(".exe") and low_exe not in seen_exes:
+                seen_exes.add(low_exe)
+                exe_list.append(cleaned_exe)
 
         storefronts: List[str] = []
         for sf_raw in (root_name, third_party):
@@ -533,10 +863,286 @@ def parse_ubisoft_configurations_bytes(raw_bytes: bytes) -> List[UbisoftConfigBl
                 icon_image=_extract(_FIELD_ICON_IMAGE_RE),
                 storefronts=tuple(storefronts),
                 title=title,
+                uplay_id=uplay_id,
+                space_id=space_id,
+                executables=tuple(exe_list),
             )
         )
 
     return blocks
+
+
+def _extract_protobuf_record_blocks(rec_bytes: bytes) -> List[UbisoftConfigBlock]:
+    """Extract `UbisoftConfigBlock` item(s) from a single wire-level Protobuf configuration record."""
+    rec_fields = _iter_protobuf_fields(rec_bytes)
+    if not rec_fields:
+        try:
+            direct_text = rec_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return []
+        if "version:" in direct_text and "root:" in direct_text:
+            return _parse_yaml_config_blocks(direct_text)
+        return []
+
+    uplay_id = ""
+    space_id = ""
+    executables: List[str] = []
+    seen_exes: set[str] = set()
+    yaml_chunks: List[str] = []
+    other_strings: List[Tuple[int, str]] = []
+
+    def _inspect_fields(fields_seq: Sequence[Tuple[int, int, Any]], depth: int = 0) -> None:
+        nonlocal uplay_id, space_id
+        for fnum, wtype, val in fields_seq:
+            if wtype == 0 and isinstance(val, int) and 0 < val < 100_000_000:
+                if not uplay_id or (depth == 0 and fnum == 1):
+                    uplay_id = str(val)
+            elif wtype == 2 and isinstance(val, bytes) and val:
+                decoded: Optional[str] = None
+                try:
+                    cand_str = val.decode("utf-8")
+                    if "\x00" not in cand_str:
+                        decoded = cand_str
+                except UnicodeDecodeError:
+                    decoded = None
+
+                if decoded is not None and "version:" in decoded and "root:" in decoded:
+                    yaml_chunks.append(decoded)
+                    continue
+
+                if depth < 2:
+                    nested = _iter_protobuf_fields(val)
+                    # Prefer nested submessage recursion if `val` contains control bytes not typical of plain strings
+                    if nested and (
+                        decoded is None
+                        or any(ord(ch) < 0x20 and ch not in "\t\r\n" for ch in decoded)
+                    ):
+                        _inspect_fields(nested, depth=depth + 1)
+                        continue
+
+                if decoded is not None:
+                    stripped = normalize_quoted_text(decoded)
+                    if not stripped:
+                        continue
+                    if not space_id and _UUID_TEXT_RE.match(stripped):
+                        space_id = stripped
+                    elif stripped.lower().endswith(".exe"):
+                        low_exe = stripped.lower()
+                        if low_exe not in seen_exes:
+                            seen_exes.add(low_exe)
+                            executables.append(stripped)
+                    elif not uplay_id and _DIGITS_ONLY_RE.match(stripped):
+                        uplay_id = stripped
+                    else:
+                        other_strings.append((fnum, stripped))
+
+    _inspect_fields(rec_fields)
+
+    blocks: List[UbisoftConfigBlock] = []
+    for chunk in yaml_chunks:
+        blocks.extend(
+            _parse_yaml_config_blocks(
+                chunk,
+                default_uplay_id=uplay_id,
+                default_space_id=space_id,
+                extra_executables=executables,
+            )
+        )
+    if blocks:
+        return blocks
+
+    # Pure-Protobuf fallback record (when achievements spec + metadata are stored directly as Protobuf strings)
+    ach_spec = ""
+    title_candidates: List[str] = []
+    for _fnum, text_val in other_strings:
+        low_val = text_val.lower()
+        if not ach_spec and (
+            "achievements" in low_val
+            or low_val.endswith(".zip")
+            or (_LEADING_UPLAY_PREFIX_RE.match(text_val) is not None)
+        ):
+            ach_spec = text_val
+        else:
+            title_candidates.append(text_val)
+
+    if ach_spec:
+        if not uplay_id:
+            ach_base = ach_spec.replace("\\", "/").rsplit("/", 1)[-1]
+            if ach_base.lower().endswith(".zip"):
+                ach_base = ach_base[:-4]
+            m_uid = _LEADING_UPLAY_PREFIX_RE.match(ach_base)
+            if m_uid:
+                uplay_id = m_uid.group(1)
+        usable_title = ""
+        raw_name = title_candidates[0] if title_candidates else ""
+        for cand_title in title_candidates:
+            cleaned_t = clean_ubisoft_title(cand_title)
+            if cleaned_t:
+                usable_title = cleaned_t
+                break
+        blocks.append(
+            UbisoftConfigBlock(
+                achievements_spec=ach_spec,
+                normalized_achievements_spec=normalize_achievements_spec(ach_spec),
+                game_identifier=usable_title,
+                display_name=raw_name,
+                title=usable_title,
+                uplay_id=uplay_id,
+                space_id=space_id,
+                executables=tuple(executables),
+            )
+        )
+
+    return blocks
+
+
+def _parse_protobuf_framed_configurations(raw_bytes: bytes) -> List[UbisoftConfigBlock]:
+    """Attempt zero-dependency wire-level Protobuf record framing extraction on `configurations` bytes."""
+    candidate_slices: List[bytes] = [raw_bytes]
+    if len(raw_bytes) > 8:
+        for fmt in ("<I", ">I"):
+            pref_len = struct.unpack_from(fmt, raw_bytes, 0)[0]
+            if pref_len == len(raw_bytes) - 4:
+                candidate_slices.append(raw_bytes[4:])
+
+    for buf in candidate_slices:
+        top_fields = _iter_protobuf_fields(buf)
+        if not top_fields:
+            continue
+        blocks: List[UbisoftConfigBlock] = []
+        has_subrecords = any(wtype == 2 and isinstance(val, bytes) for _fnum, wtype, val in top_fields)
+        if has_subrecords:
+            for _fnum, wtype, val in top_fields:
+                if wtype == 2 and isinstance(val, bytes):
+                    blocks.extend(_extract_protobuf_record_blocks(val))
+        if not blocks:
+            blocks.extend(_extract_protobuf_record_blocks(buf))
+        if blocks:
+            return blocks
+
+    # Also support sequential length-prefixed (uint32 LE) Protobuf records stream
+    if len(raw_bytes) >= 8:
+        pos = 0
+        seq_blocks: List[UbisoftConfigBlock] = []
+        valid_stream = True
+        while pos < len(raw_bytes):
+            if pos + 4 > len(raw_bytes):
+                valid_stream = False
+                break
+            rec_len = struct.unpack_from("<I", raw_bytes, pos)[0]
+            pos += 4
+            if rec_len <= 0 or pos + rec_len > len(raw_bytes):
+                valid_stream = False
+                break
+            seq_blocks.extend(_extract_protobuf_record_blocks(raw_bytes[pos : pos + rec_len]))
+            pos += rec_len
+        if valid_stream and seq_blocks:
+            return seq_blocks
+
+    return []
+
+
+def parse_ubisoft_configurations_bytes(raw_bytes: bytes) -> List[UbisoftConfigBlock]:
+    """Parse binary-framed Ubisoft `configurations` bytes strictly as UTF-8 / Protobuf wire records."""
+    if not raw_bytes or is_encrypted_vdat_bytes(raw_bytes):
+        return []
+
+    proto_blocks = _parse_protobuf_framed_configurations(raw_bytes)
+    if proto_blocks:
+        return proto_blocks
+
+    text = raw_bytes.decode("utf-8", errors="replace").replace("\x00", "")
+    return _parse_yaml_config_blocks(text)
+
+
+def inspect_ubisoft_configurations(
+    launcher_dirs: Optional[Sequence[Path]] = None,
+    registry_reader: Any = None,
+    env: Optional[Mapping[str, str]] = None,
+    candidate_paths: Optional[Sequence[Path]] = None,
+) -> UbisoftConfigurationsStatus:
+    """Strictly read-only inspection of Ubisoft Connect `configurations` / `configurations.vdat`."""
+    paths = (
+        [Path(p) for p in candidate_paths]
+        if candidate_paths is not None
+        else find_ubisoft_configurations_paths(
+            launcher_dirs=launcher_dirs,
+            registry_reader=registry_reader,
+            env=env,
+        )
+    )
+
+    first_vdat_path: Optional[Path] = None
+    first_unreadable_path: Optional[Path] = None
+    first_unreadable_reason: str = ""
+    first_empty_path: Optional[Path] = None
+
+    for cand in paths:
+        if not cand.is_file():
+            continue
+        try:
+            raw = cand.read_bytes()
+        except OSError as exc:
+            if first_unreadable_path is None:
+                first_unreadable_path = cand
+                first_unreadable_reason = str(exc)
+            continue
+
+        if is_encrypted_vdat_bytes(raw):
+            if first_vdat_path is None:
+                first_vdat_path = cand
+            continue
+
+        blocks = parse_ubisoft_configurations_bytes(raw)
+        if blocks:
+            return UbisoftConfigurationsStatus(
+                path=cand,
+                format="legacy",
+                diagnostic_code=None,
+                blocks=tuple(blocks),
+                message=f"Parsed {len(blocks)} configuration block(s) from '{cand.name}'.",
+            )
+
+        if first_empty_path is None:
+            first_empty_path = cand
+
+    if first_vdat_path is not None:
+        return UbisoftConfigurationsStatus(
+            path=first_vdat_path,
+            format="vdat_encrypted",
+            diagnostic_code=UBISOFT_CONFIG_VDAT_ENCRYPTED,
+            blocks=(),
+            message=(
+                f"Detected encrypted Ubisoft Connect '{first_vdat_path.name}' AEAD container; "
+                "falling back to direct cache/achievements archive scanning."
+            ),
+        )
+
+    if first_unreadable_path is not None:
+        return UbisoftConfigurationsStatus(
+            path=first_unreadable_path,
+            format="unreadable",
+            diagnostic_code=None,
+            blocks=(),
+            message=f"Unable to read '{first_unreadable_path.name}': {first_unreadable_reason}",
+        )
+
+    if first_empty_path is not None:
+        return UbisoftConfigurationsStatus(
+            path=first_empty_path,
+            format="unreadable",
+            diagnostic_code=None,
+            blocks=(),
+            message=f"No readable configuration blocks found in '{first_empty_path.name}'.",
+        )
+
+    return UbisoftConfigurationsStatus(
+        path=None,
+        format="missing",
+        diagnostic_code=None,
+        blocks=(),
+        message="No Ubisoft Connect configurations or configurations.vdat file found.",
+    )
 
 
 def parse_ubisoft_configurations(configurations_path: Path) -> List[UbisoftConfigBlock]:

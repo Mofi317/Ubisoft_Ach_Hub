@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import platform
 import re
@@ -36,6 +37,7 @@ from core.proxy_deployer import (
     resolve_quick_play_plan,
 )
 from core.runtime_paths import RuntimePaths
+from core.ubisoft_cache import UBISOFT_CONFIG_VDAT_ENCRYPTED, inspect_ubisoft_configurations
 from core.version import __version__
 
 _WIN_USER_PATH_RE = re.compile(r"(?i)([A-Z]:\\{1,2}Users\\{1,2})([^\\/\r\n\"']+)")
@@ -296,6 +298,31 @@ def _extract_last_proxy_session(log_text: str) -> str:
     return log_text[line_start + 1 if line_start != -1 else 0 :]
 
 
+def diagnose_early_exit(
+    session_duration_sec: Optional[float],
+    debug_log_text: str = "",
+) -> Optional[str]:
+    """Return a non-blocking hint if a game exited in < 3.0s before proxy/ach_core DllMain attach."""
+    if session_duration_sec is None or isinstance(session_duration_sec, bool):
+        return None
+    try:
+        duration = float(session_duration_sec)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(duration) or math.isinf(duration) or duration < 0.0 or duration >= 3.0:
+        return None
+
+    last_session = _extract_last_proxy_session(debug_log_text or "")
+    if "DLL loaded:" in last_session:
+        return None
+
+    return (
+        f"EARLY_EXIT_BEFORE_ATTACH: game exited in {duration:.2f}s (< 3.0s) before proxy/ach_core "
+        "DllMain attach (often caused by OS/CPU launch faults such as Intel 13th/14th-gen hybrid "
+        "P/E-core scheduling issues, e.g. Far Cry 6, or missing game runtime dependencies)"
+    )
+
+
 def _is_dir_writable(target_dir: Path) -> bool:
     """Check if `target_dir` (or its nearest existing ancestor) is writable without creating probe files."""
     probe = Path(target_dir)
@@ -339,6 +366,8 @@ def export_diagnostic_bundle(
     *,
     gse_saves_root: Optional[Path | str] = None,
     goldberg_saves_root: Optional[Path | str] = None,
+    last_session_duration_sec: Optional[float] = None,
+    ubisoft_config_paths: Optional[Sequence[Path]] = None,
 ) -> Path:
     """Export a strict PII-scrubbed diagnostic bug-report ZIP bundle.
 
@@ -430,6 +459,27 @@ def export_diagnostic_bundle(
         auto_flags.append(f"SAVE_DIR_NOT_WRITABLE: GSE Saves directory is not writable ({eff_gse_root})")
     if not gb_writable:
         auto_flags.append(f"SAVE_DIR_NOT_WRITABLE: Goldberg directory is not writable ({eff_gb_root})")
+
+    # 5. EARLY_EXIT_BEFORE_ATTACH (non-blocking)
+    early_exit_hint = diagnose_early_exit(last_session_duration_sec, debug_log_raw)
+    if early_exit_hint:
+        auto_flags.append(early_exit_hint)
+
+    # 6. UBISOFT_CONFIG_VDAT_ENCRYPTED (non-blocking)
+    try:
+        cfg_status = inspect_ubisoft_configurations(
+            candidate_paths=[Path(p) for p in ubisoft_config_paths]
+            if ubisoft_config_paths is not None
+            else None
+        )
+        if cfg_status.diagnostic_code == UBISOFT_CONFIG_VDAT_ENCRYPTED:
+            cfg_name = cfg_status.path.name if cfg_status.path is not None else "configurations.vdat"
+            auto_flags.append(
+                f"UBISOFT_CONFIG_VDAT_ENCRYPTED: Ubisoft Connect '{cfg_name}' uses encrypted .vdat "
+                "container; direct cache/achievements archive fallback active"
+            )
+    except Exception:
+        pass
 
     lines: List[str] = [
         "=== AUTO_FLAGS ===",

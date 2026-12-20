@@ -6,16 +6,27 @@ import configparser
 import json
 import os
 import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import winreg  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - non-Windows fallback
+    winreg = None  # type: ignore[assignment]
 
 PE_MACHINE_X86 = 0x014C
 PE_MACHINE_X64 = 0x8664
 IMAGE_FILE_DLL = 0x2000
 
-R1_DLLS = ("uplay_r1_loader.dll", "uplay_r1_loader64.dll")
-R2_DLLS = ("upc_r2_loader.dll", "upc_r2_loader64.dll", "uplay_r2_loader64.dll")
+R1_DLLS = ("uplay_r1_loader.dll", "uplay_r1_loader64.dll", "uplay_r164.dll")
+R2_DLLS = (
+    "upc_r2_loader.dll",
+    "upc_r2_loader64.dll",
+    "uplay_r2_loader64.dll",
+    "uplay_r2_loader.dll",
+)
 ORBIT_DLLS = ("ubiorbitapi_r2_loader.dll",)
 
 # Executables known to enforce strict DLL digital signature checks (AW Next #213).
@@ -362,14 +373,34 @@ def scan_game_folder(game_dir: Path, games_db: Dict[str, Any]) -> DetectionResul
     schema_val = validate_game_schema_json(effective_dir)
     config_present = check_config_files(effective_dir)
     dll_diags: List[DLLDiagnostic] = []
-    if effective_dir.is_dir():
+    files_map: Dict[str, Path] = {}
+    if folder.is_dir():
         try:
-            files_map = {p.name.lower(): p for p in effective_dir.iterdir() if p.is_file()}
+            files_map.update({p.name.lower(): p for p in folder.iterdir() if p.is_file()})
         except OSError:
-            files_map = {}
-        for dll_name, present in dll_status.items():
-            if present and dll_name.lower() in files_map:
-                dll_diags.append(inspect_dll_signature_status(files_map[dll_name.lower()]))
+            pass
+    if effective_dir.is_dir() and effective_dir != folder:
+        try:
+            files_map.update({p.name.lower(): p for p in effective_dir.iterdir() if p.is_file()})
+        except OSError:
+            pass
+    for dll_name, present in dll_status.items():
+        if present and dll_name.lower() in files_map:
+            dll_diags.append(inspect_dll_signature_status(files_map[dll_name.lower()]))
+
+    r1_r2_dlls_lower = {d.lower() for d in (*R1_DLLS, *R2_DLLS)}
+    if arch in ("x86", "x64"):
+        exe_arch_label = matched_exe.name if matched_exe is not None else "executable"
+        for diag in dll_diags:
+            if (
+                diag.filename.lower() in r1_r2_dlls_lower
+                and diag.arch in ("x86", "x64")
+                and diag.arch != arch
+            ):
+                notes.append(
+                    f"PE architecture mismatch: {exe_arch_label} is {arch}, "
+                    f"but loader DLL {diag.filename} is {diag.arch}."
+                )
 
     if uplay_gen == "ORBIT":
         notes.append("Detected legacy ubiorbitapi_r2_loader.dll (unsupported by LumaPlay and Mini_Uplay_API_Emu).")
@@ -551,4 +582,125 @@ def diagnose_aw_compatibility(
         aw_168_lumaplay_enabled=aw168_lp,
         aw_next_lumaplay_enabled=awnext_lp,
         warnings=tuple(warnings),
+    )
+
+
+@dataclass(frozen=True)
+class EmulatorSaveSourcesReport:
+    """Strictly read-only detection summary of local Uplay/Ubisoft emulator save sources."""
+
+    rune_uplay_detected: bool
+    rune_uplay_dir: Path
+    rune_achievements_detected: bool
+    rune_achievements_dir: Path
+    goldberg_uplay_detected: bool
+    goldberg_uplay_dir: Path
+    r1_uplay_detected: bool
+    r1_uplay_dir: Path
+    lumaplay_detected: bool
+    lumaplay_registry_key: str = r"HKCU\Software\LumaPlay"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "rune_uplay": {
+                "detected": self.rune_uplay_detected,
+                "path": str(self.rune_uplay_dir),
+                "achievements_detected": self.rune_achievements_detected,
+                "achievements_path": str(self.rune_achievements_dir),
+            },
+            "goldberg_uplay": {
+                "detected": self.goldberg_uplay_detected,
+                "path": str(self.goldberg_uplay_dir),
+            },
+            "r1_uplay": {
+                "detected": self.r1_uplay_detected,
+                "path": str(self.r1_uplay_dir),
+            },
+            "lumaplay": {
+                "detected": self.lumaplay_detected,
+                "registry_key": self.lumaplay_registry_key,
+            },
+        }
+
+
+def _probe_lumaplay_registry_readonly(registry_reader: Any = None) -> bool:
+    """Check whether `HKCU\\Software\\LumaPlay` exists strictly read-only (`winreg.KEY_READ`)."""
+    subkey = r"Software\LumaPlay"
+    if registry_reader is not None:
+        if hasattr(registry_reader, "key_exists"):
+            try:
+                return bool(registry_reader.key_exists("HKCU", subkey))
+            except TypeError:
+                return bool(registry_reader.key_exists(subkey))
+        if hasattr(registry_reader, "enum_subkeys"):
+            try:
+                parent_subs = registry_reader.enum_subkeys("HKCU", "Software")
+                child_subs = registry_reader.enum_subkeys("HKCU", subkey)
+            except TypeError:
+                parent_subs = registry_reader.enum_subkeys("Software")
+                child_subs = registry_reader.enum_subkeys(subkey)
+            if any(str(s).strip().lower() == "lumaplay" for s in (parent_subs or [])):
+                return True
+            if child_subs:
+                return True
+        if hasattr(registry_reader, "enum_values"):
+            try:
+                vals = registry_reader.enum_values(subkey)
+                if vals:
+                    return True
+            except TypeError:
+                pass
+        return False
+
+    if winreg is None or sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
+
+
+def detect_emulator_save_sources(
+    documents_dir: Optional[Path | str] = None,
+    appdata_root: Optional[Path | str] = None,
+    registry_reader: Any = None,
+) -> EmulatorSaveSourcesReport:
+    """Strictly read-only auto-detection of RUNE, Goldberg UplayEmu, R1 UplayEmu, and LumaPlay save sources."""
+    from adapters.rune_uplay import default_rune_uplay_root, resolve_documents_dir
+
+    if documents_dir is not None:
+        docs_base = Path(documents_dir)
+        rune_uplay_dir = docs_base / "RUNE" / "Ubisoft Connect"
+        rune_achievements_dir = rune_uplay_dir / "achievements"
+    else:
+        docs_base = resolve_documents_dir()
+        rune_achievements_dir = default_rune_uplay_root()
+        rune_uplay_dir = docs_base / "RUNE" / "Ubisoft Connect"
+
+    if appdata_root is not None:
+        appdata_base = Path(appdata_root)
+    else:
+        env_appdata = os.environ.get("APPDATA")
+        appdata_base = Path(env_appdata) if env_appdata else Path.home() / "AppData" / "Roaming"
+
+    goldberg_dir = appdata_base / "Goldberg UplayEmu Saves"
+    r1_dir = appdata_base / "R1 UplayEmu Saves"
+
+    rune_ach_present = rune_achievements_dir.is_dir()
+    rune_present = rune_uplay_dir.is_dir() or rune_ach_present
+    goldberg_present = goldberg_dir.is_dir()
+    r1_present = r1_dir.is_dir()
+    lumaplay_present = _probe_lumaplay_registry_readonly(registry_reader)
+
+    return EmulatorSaveSourcesReport(
+        rune_uplay_detected=rune_present,
+        rune_uplay_dir=rune_uplay_dir,
+        rune_achievements_detected=rune_ach_present,
+        rune_achievements_dir=rune_achievements_dir,
+        goldberg_uplay_detected=goldberg_present,
+        goldberg_uplay_dir=goldberg_dir,
+        r1_uplay_detected=r1_present,
+        r1_uplay_dir=r1_dir,
+        lumaplay_detected=lumaplay_present,
     )
