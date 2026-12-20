@@ -1,0 +1,65 @@
+#include <winver.h>
+
+#ifndef VER_FILEVERSION
+#define VER_FILEVERSION 1,2,0,0
+#endif
+
+#ifndef VER_PRODUCTVERSION
+#define VER_PRODUCTVERSION 1,2,0,0
+#endif
+
+#ifndef VER_COMPANY_NAME
+#define VER_COMPANY_NAME "Ubisoft Achievements Hub"
+#endif
+
+#ifndef VER_FILE_DESCRIPTION
+#define VER_FILE_DESCRIPTION "Universal Ubisoft Achievements R1 Proxy"
+#endif
+
+#ifndef VER_FILE_VERSION_STR
+#define VER_FILE_VERSION_STR "1.2.0.0"
+#endif
+
+#ifndef VER_INTERNAL_NAME
+#define VER_INTERNAL_NAME "uplay_r1_proxy.dll"
+#endif
+
+#ifndef VER_ORIGINAL_FILENAME
+#define VER_ORIGINAL_FILENAME "uplay_r1_proxy.dll"
+#endif
+
+#ifndef VER_PRODUCT_NAME
+#define VER_PRODUCT_NAME "Universal Ubisoft Achievements Hub"
+#endif
+
+#ifndef VER_PRODUCT_VERSION_STR
+#define VER_PRODUCT_VERSION_STR "1.2.0.0"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION VER_FILEVERSION
+PRODUCTVERSION VER_PRODUCTVERSION
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", VER_COMPANY_NAME
+            VALUE "FileDescription", VER_FILE_DESCRIPTION
+            VALUE "FileVersion", VER_FILE_VERSION_STR
+            VALUE "InternalName", VER_INTERNAL_NAME
+            VALUE "OriginalFilename", VER_ORIGINAL_FILENAME
+            VALUE "ProductName", VER_PRODUCT_NAME
+            VALUE "ProductVersion", VER_PRODUCT_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

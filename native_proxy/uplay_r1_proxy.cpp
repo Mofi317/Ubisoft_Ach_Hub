@@ -1,6 +1,14 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <shlobj.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -14,6 +22,28 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _MSC_VER
+#define PROXY_EXPORT
+#define PROXY_NOINLINE __declspec(noinline)
+#define PROXY_NOINLINE_ALIGNED __declspec(noinline)
+#define PROXY_PREVENT_TCO_RETURN(val) \
+    do { \
+        volatile int keep_res_ = (val); \
+        _ReadWriteBarrier(); \
+        return keep_res_; \
+    } while (0)
+#else
+#define PROXY_EXPORT __declspec(dllexport)
+#define PROXY_NOINLINE __attribute__((noinline))
+#define PROXY_NOINLINE_ALIGNED __attribute__((noinline, aligned(16)))
+#define PROXY_PREVENT_TCO_RETURN(val) \
+    do { \
+        int keep_res_ = (val); \
+        __asm__ __volatile__("" : "+r"(keep_res_) : : "memory"); \
+        return keep_res_; \
+    } while (0)
+#endif
 
 #ifdef _WIN64
 static const char* kArchName = "x64";
@@ -473,8 +503,16 @@ static std::wstring GetAppDataPathW() {
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {
         return std::wstring(buf);
     }
-    const wchar_t* env = _wgetenv(L"APPDATA");
-    return env ? std::wstring(env) : L"";
+    DWORD needed = GetEnvironmentVariableW(L"APPDATA", nullptr, 0);
+    if (needed == 0) {
+        return L"";
+    }
+    std::vector<wchar_t> envBuf(static_cast<size_t>(needed), L'\0');
+    DWORD copied = GetEnvironmentVariableW(L"APPDATA", &envBuf[0], needed);
+    if (copied > 0 && copied < needed) {
+        return std::wstring(&envBuf[0], static_cast<size_t>(copied));
+    }
+    return L"";
 }
 
 static std::wstring GetPublicDocsPathW() {
@@ -754,7 +792,7 @@ static int CallOrig_SetActionsCompleted(
 }
 
 // Untouched internal implementations (never exported, protected by thread_local ScopedReentryGuard)
-static __attribute__((noinline)) int __cdecl Internal_UPLAY_Init() {
+static PROXY_NOINLINE int __cdecl Internal_UPLAY_Init() {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_Init(GetInitializedOrigModule());
     }
@@ -772,7 +810,7 @@ static __attribute__((noinline)) int __cdecl Internal_UPLAY_Init() {
     return CallOrig_Init(hOrig);
 }
 
-static __attribute__((noinline)) int __cdecl Internal_UPLAY_Quit() {
+static PROXY_NOINLINE int __cdecl Internal_UPLAY_Quit() {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_Quit(GetInitializedOrigModule());
     }
@@ -790,7 +828,7 @@ static __attribute__((noinline)) int __cdecl Internal_UPLAY_Quit() {
     return CallOrig_Quit(hOrig);
 }
 
-static __attribute__((noinline)) int __cdecl Internal_UPLAY_ACH_EarnAchievement(
+static PROXY_NOINLINE int __cdecl Internal_UPLAY_ACH_EarnAchievement(
     unsigned int aAchievementId,
     void* aOverlapped
 ) {
@@ -811,7 +849,7 @@ static __attribute__((noinline)) int __cdecl Internal_UPLAY_ACH_EarnAchievement(
     return CallOrig_EarnAchievement(hOrig, aAchievementId, aOverlapped);
 }
 
-static __attribute__((noinline)) int __cdecl Internal_UPLAY_ACH_Write(unsigned int aAchievementId) {
+static PROXY_NOINLINE int __cdecl Internal_UPLAY_ACH_Write(unsigned int aAchievementId) {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_AchWrite(GetInitializedOrigModule(), aAchievementId);
     }
@@ -829,7 +867,7 @@ static __attribute__((noinline)) int __cdecl Internal_UPLAY_ACH_Write(unsigned i
     return CallOrig_AchWrite(hOrig, aAchievementId);
 }
 
-static __attribute__((noinline)) int __cdecl Internal_UPLAY_WIN_SetActionsCompleted(
+static PROXY_NOINLINE int __cdecl Internal_UPLAY_WIN_SetActionsCompleted(
     const char** aActionIdsUtf8,
     unsigned int aActionIdsCount,
     void* aOverlapped
@@ -866,29 +904,27 @@ static __attribute__((noinline)) int __cdecl Internal_UPLAY_WIN_SetActionsComple
 
 extern "C" {
 
-__declspec(dllexport) int __cdecl UPLAY_PROXY_IsUniversalBridge() {
+PROXY_EXPORT int __cdecl UPLAY_PROXY_IsUniversalBridge() {
     return 1;
 }
 
-__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_Init() {
+PROXY_EXPORT PROXY_NOINLINE_ALIGNED int __cdecl UPLAY_Init() {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_Init(GetInitializedOrigModule());
     }
     int res = Internal_UPLAY_Init();
-    __asm__ __volatile__("" : "+r"(res) : : "memory");
-    return res;
+    PROXY_PREVENT_TCO_RETURN(res);
 }
 
-__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_Quit() {
+PROXY_EXPORT PROXY_NOINLINE_ALIGNED int __cdecl UPLAY_Quit() {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_Quit(GetInitializedOrigModule());
     }
     int res = Internal_UPLAY_Quit();
-    __asm__ __volatile__("" : "+r"(res) : : "memory");
-    return res;
+    PROXY_PREVENT_TCO_RETURN(res);
 }
 
-__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_ACH_EarnAchievement(
+PROXY_EXPORT PROXY_NOINLINE_ALIGNED int __cdecl UPLAY_ACH_EarnAchievement(
     unsigned int aAchievementId,
     void* aOverlapped
 ) {
@@ -896,20 +932,18 @@ __declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_A
         return CallOrig_EarnAchievement(GetInitializedOrigModule(), aAchievementId, aOverlapped);
     }
     int res = Internal_UPLAY_ACH_EarnAchievement(aAchievementId, aOverlapped);
-    __asm__ __volatile__("" : "+r"(res) : : "memory");
-    return res;
+    PROXY_PREVENT_TCO_RETURN(res);
 }
 
-__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_ACH_Write(unsigned int aAchievementId) {
+PROXY_EXPORT PROXY_NOINLINE_ALIGNED int __cdecl UPLAY_ACH_Write(unsigned int aAchievementId) {
     if (g_tlsReentryDepth > 0) {
         return CallOrig_AchWrite(GetInitializedOrigModule(), aAchievementId);
     }
     int res = Internal_UPLAY_ACH_Write(aAchievementId);
-    __asm__ __volatile__("" : "+r"(res) : : "memory");
-    return res;
+    PROXY_PREVENT_TCO_RETURN(res);
 }
 
-__declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_WIN_SetActionsCompleted(
+PROXY_EXPORT PROXY_NOINLINE_ALIGNED int __cdecl UPLAY_WIN_SetActionsCompleted(
     const char** aActionIdsUtf8,
     unsigned int aActionIdsCount,
     void* aOverlapped
@@ -918,8 +952,7 @@ __declspec(dllexport) __attribute__((noinline, aligned(16))) int __cdecl UPLAY_W
         return CallOrig_SetActionsCompleted(GetInitializedOrigModule(), aActionIdsUtf8, aActionIdsCount, aOverlapped);
     }
     int res = Internal_UPLAY_WIN_SetActionsCompleted(aActionIdsUtf8, aActionIdsCount, aOverlapped);
-    __asm__ __volatile__("" : "+r"(res) : : "memory");
-    return res;
+    PROXY_PREVENT_TCO_RETURN(res);
 }
 
 } // extern "C"
