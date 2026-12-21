@@ -24,12 +24,15 @@ external dependencies:
 
 from __future__ import annotations
 
+import hashlib
 import mmap
 import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from core.runtime_paths import resolve_runtime_root
 
 # PE constants
 PE_MACHINE_X86 = 0x014C
@@ -1504,3 +1507,200 @@ def inspect_game_folder(
         warnings=warnings,
         side_loaded_detours=side_loaded_detours,
     )
+
+
+# --- ach_core Universal Engine PE Architecture & Ownership Helpers ---
+
+ACH_CORE_MARKER_EXPORT = "ACH_CORE_IsUniversalEngine"
+ACH_CORE_DIAGNOSTIC_EXPORTS: frozenset[str] = frozenset(
+    {
+        "ACH_CORE_IsUniversalEngine",
+        "ACH_CORE_GetCapturedCount",
+        "ACH_CORE_GetRuntimeProductId",
+        "ACH_CORE_DrainNotifications",
+        "InitializeASI",
+    }
+)
+ACH_CORE_DLL_BY_MACHINE: Dict[int, str] = {
+    PE_MACHINE_X86: "ach_core32.dll",
+    PE_MACHINE_X64: "ach_core64.dll",
+}
+ACH_CORE_DLL_BY_ARCH: Dict[str, str] = {
+    "x86": "ach_core32.dll",
+    "x64": "ach_core64.dll",
+}
+
+
+def _sha256_file(path: Path) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class AchCoreMatchResult:
+    """Architecture match mapping a target game `.exe` to `ach_core32.dll` or `ach_core64.dll`."""
+
+    ok: bool
+    exe_path: Path
+    machine: Optional[int]
+    arch: Optional[str]
+    dll_name: Optional[str]
+    source_path: Optional[Path]
+    reason: str = ""
+
+
+def match_ach_core_for_exe(
+    exe_path: Path | str,
+    proxy_dir: Optional[Path | str] = None,
+) -> AchCoreMatchResult:
+    """Match target game `.exe` PE Machine header (`0x014C` -> `ach_core32.dll`, `0x8664` -> `ach_core64.dll`)."""
+    target = Path(exe_path)
+    pe = parse_pe(target)
+    if not pe.is_pe:
+        return AchCoreMatchResult(
+            ok=False,
+            exe_path=target,
+            machine=None,
+            arch=None,
+            dll_name=None,
+            source_path=None,
+            reason=pe.error or f"'{target.name}' is not a valid PE executable.",
+        )
+    if pe.is_dll:
+        return AchCoreMatchResult(
+            ok=False,
+            exe_path=target,
+            machine=pe.machine,
+            arch=pe.arch if pe.arch in ("x86", "x64") else None,
+            dll_name=None,
+            source_path=None,
+            reason=f"'{target.name}' is a PE DLL, not a game executable.",
+        )
+
+    dll_name = ACH_CORE_DLL_BY_MACHINE.get(pe.machine or -1)
+    if dll_name is None or pe.arch not in ("x86", "x64"):
+        return AchCoreMatchResult(
+            ok=False,
+            exe_path=target,
+            machine=pe.machine,
+            arch=None,
+            dll_name=None,
+            source_path=None,
+            reason=f"Unsupported PE Machine type ({hex(pe.machine) if pe.machine else 'unknown'}) for '{target.name}'.",
+        )
+
+    eff_proxy_dir = (
+        Path(proxy_dir)
+        if proxy_dir is not None
+        else (resolve_runtime_root() / "runtime" / "proxy")
+    )
+    src_path = eff_proxy_dir / dll_name
+    return AchCoreMatchResult(
+        ok=True,
+        exe_path=target,
+        machine=pe.machine,
+        arch=pe.arch,
+        dll_name=dll_name,
+        source_path=src_path,
+        reason=f"Matched '{target.name}' ({pe.arch}, machine={hex(pe.machine or 0)}) -> '{dll_name}'.",
+    )
+
+
+@dataclass(frozen=True)
+class AchCoreOwnershipResult:
+    """Result of verifying whether an existing carrier DLL/ASI belongs to `ach_core`."""
+
+    is_ach_core: bool
+    path: Path
+    arch: Optional[str] = None
+    machine: Optional[int] = None
+    has_marker_export: bool = False
+    sha256_matched: bool = False
+    matched_bundled_name: Optional[str] = None
+    sha256: Optional[str] = None
+    reason: str = ""
+
+
+def inspect_ach_core_ownership(
+    binary_path: Path | str,
+    *,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> AchCoreOwnershipResult:
+    """Identify whether `binary_path` (`version.dll` / `dinput8.dll` / `.asi`) is an `ach_core` binary.
+
+    Checks both:
+      1. PE export directory for `ACH_CORE_IsUniversalEngine`.
+      2. SHA-256 hash match against bundled `ach_core32.dll` / `ach_core64.dll`.
+    """
+    target = Path(binary_path)
+    if not target.is_file():
+        return AchCoreOwnershipResult(
+            is_ach_core=False,
+            path=target,
+            reason="File does not exist.",
+        )
+
+    file_sha = _sha256_file(target)
+    eff_proxy_dir = (
+        Path(bundled_proxy_dir)
+        if bundled_proxy_dir is not None
+        else (resolve_runtime_root() / "runtime" / "proxy")
+    )
+    matched_bundled: Optional[str] = None
+    if file_sha and eff_proxy_dir.is_dir():
+        for cand_name in ("ach_core32.dll", "ach_core64.dll"):
+            cand_path = eff_proxy_dir / cand_name
+            if cand_path.is_file() and _sha256_file(cand_path) == file_sha:
+                matched_bundled = cand_name
+                break
+
+    pe = parse_pe(target)
+    has_marker = bool(pe.is_pe and ACH_CORE_MARKER_EXPORT in set(pe.export_names))
+    sha_matched = matched_bundled is not None
+    arch = pe.arch if (pe.is_pe and pe.arch in ("x86", "x64")) else None
+    if arch is None and matched_bundled is not None:
+        arch = "x64" if matched_bundled == "ach_core64.dll" else "x86"
+
+    is_owned = bool(has_marker or sha_matched)
+    if is_owned:
+        methods: List[str] = []
+        if has_marker:
+            methods.append(f"export '{ACH_CORE_MARKER_EXPORT}'")
+        if sha_matched and matched_bundled:
+            methods.append(f"SHA-256 match with '{matched_bundled}'")
+        reason = f"Verified ach_core binary via {' + '.join(methods)}."
+    else:
+        reason = (
+            f"'{target.name}' is not an ach_core binary "
+            f"(missing '{ACH_CORE_MARKER_EXPORT}' export and no bundled SHA-256 match)."
+        )
+
+    return AchCoreOwnershipResult(
+        is_ach_core=is_owned,
+        path=target,
+        arch=arch,
+        machine=pe.machine if pe.is_pe else None,
+        has_marker_export=has_marker,
+        sha256_matched=sha_matched,
+        matched_bundled_name=matched_bundled,
+        sha256=file_sha,
+        reason=reason,
+    )
+
+
+def is_ach_core_binary(
+    binary_path: Path | str,
+    *,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> bool:
+    """Return True if `binary_path` is owned by `ach_core` (PE export and/or bundled SHA-256 match)."""
+    return inspect_ach_core_ownership(binary_path, bundled_proxy_dir=bundled_proxy_dir).is_ach_core

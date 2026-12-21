@@ -61,10 +61,10 @@ def normalize_numeric_id(raw_id: Union[int, str], key_prefix: str = "") -> Optio
 
 
 def load_ini_mapping(path: Path) -> Dict[int, str]:
-    """Load numeric-ID -> Steam/GSE API name mappings from a uplay_ach_map.ini file."""
-    parser = configparser.ConfigParser()
+    """Load numeric-ID -> Steam/GSE API name mappings from ach_core.ini / uplay_ach_map.ini."""
+    parser = configparser.ConfigParser(interpolation=None)
     parser.optionxform = str
-    parser.read(path, encoding="utf-8")
+    parser.read(path, encoding="utf-8-sig")
 
     mapping: Dict[int, str] = {}
     for section in parser.sections():
@@ -86,11 +86,13 @@ def load_custom_mappings_for_game(game: Dict[str, Any], mappings_dir: Optional[P
     merged: Dict[int, str] = {}
     slug = str(game.get("slug", "")).strip()
     steam_appid = str(game.get("steam_appid", "")).strip()
+    # Apply global defaults first, then per-appid / per-slug overrides
     candidates = [
-        mappings_dir / f"{slug}.json",
-        mappings_dir / f"{slug}.ini",
-        mappings_dir / f"{steam_appid}.ini",
         mappings_dir / "uplay_ach_map.ini",
+        mappings_dir / "ach_core.ini",
+        mappings_dir / f"{steam_appid}.ini",
+        mappings_dir / f"{slug}.ini",
+        mappings_dir / f"{slug}.json",
     ]
     for path in candidates:
         if not path.is_file():
@@ -160,16 +162,118 @@ def map_achievement_id(
 
 def get_achievement_metadata(raw_id: Union[int, str], game: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
     """Return (name, desc) from game['achievements'] if available."""
+    explicit = game.get("achievements")
+    if isinstance(explicit, dict):
+        if isinstance(raw_id, str) and raw_id.strip() in explicit:
+            exact_entry = explicit[raw_id.strip()]
+            if isinstance(exact_entry, dict):
+                return exact_entry.get("name"), exact_entry.get("desc")
     key_prefix = str(game.get("key_prefix", ""))
     num = normalize_numeric_id(raw_id, key_prefix=key_prefix)
     if num is None:
         return None, None
-    explicit = game.get("achievements")
     if isinstance(explicit, dict):
         entry = explicit.get(str(num))
         if isinstance(entry, dict):
             return entry.get("name"), entry.get("desc")
     return None, None
+
+
+def resolve_ach_core_unlock(
+    raw_id: Optional[Union[int, str]],
+    game: Dict[str, Any],
+    *,
+    mapped_id: Optional[Union[int, str]] = None,
+    record_api_key: str = "",
+    custom_map: Optional[Dict[int, str]] = None,
+    ini_map: Optional[Dict[int, str]] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Collision-safe mapping from an `ach_core_events.jsonl` unlock record to `(api_key, name, desc)`.
+
+    - Rejects Club Action (`Action_<N>`) and exit-report (`ACH_<N>_Report`) keys.
+    - Detects leading-zero collisions in `game['achievements']` (e.g. `'01'` vs `'1'`) so
+      ambiguous canonical buckets are never guessed silently.
+    - Prefers `mapped_id` (which already incorporates `IdOffset` from `ach_core.ini`),
+      falling back to `raw_id`, then non-placeholder `record_api_key`.
+    """
+    rec_key = str(record_api_key or "").strip()
+    if rec_key and (_LUMAPLAY_REPORT_RE.match(rec_key) or _LUMAPLAY_ACTION_RE.match(rec_key)):
+        return None, None, None
+
+    eff_id: Optional[Union[int, str]] = mapped_id if (mapped_id is not None and not isinstance(mapped_id, bool)) else raw_id
+    if eff_id is not None and not isinstance(eff_id, bool):
+        eff_str = str(eff_id).strip()
+        if _LUMAPLAY_REPORT_RE.match(eff_str) or _LUMAPLAY_ACTION_RE.match(eff_str):
+            return None, None, None
+
+    key_prefix = str(game.get("key_prefix", ""))
+    num = normalize_numeric_id(eff_id, key_prefix=key_prefix) if (eff_id is not None and not isinstance(eff_id, bool)) else None
+
+    if num is not None and custom_map and num in custom_map:
+        name, desc = get_achievement_metadata(num, game)
+        return custom_map[num], name, desc
+
+    explicit = game.get("achievements")
+    if isinstance(explicit, dict) and explicit:
+        # Build collision-checked canonical integer table across explicit entries
+        canonical_api: Dict[int, Optional[str]] = {}
+        canonical_meta: Dict[int, Tuple[Optional[str], Optional[str]]] = {}
+        exact_api: Dict[str, str] = {}
+        exact_meta: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+        for k_raw, meta_val in explicit.items():
+            k_str = str(k_raw).strip()
+            if isinstance(meta_val, dict):
+                api_val = str(meta_val.get("api") or "").strip()
+                nm_val = meta_val.get("name")
+                ds_val = meta_val.get("desc")
+            elif isinstance(meta_val, str):
+                api_val = meta_val.strip()
+                nm_val, ds_val = None, None
+            else:
+                continue
+            if not api_val:
+                continue
+            exact_api[k_str] = api_val
+            exact_meta[k_str] = (nm_val, ds_val)
+            k_num = normalize_numeric_id(k_str, key_prefix=key_prefix)
+            if k_num is not None:
+                if k_num not in canonical_api:
+                    canonical_api[k_num] = api_val
+                    canonical_meta[k_num] = (nm_val, ds_val)
+                elif canonical_api[k_num] != api_val:
+                    # Poison ambiguous canonical bucket on collision (e.g., '01' vs '1' with distinct APIs)
+                    canonical_api[k_num] = None
+
+        if isinstance(eff_id, str) and eff_id.strip() in exact_api:
+            raw_exact = eff_id.strip()
+            nm, ds = exact_meta.get(raw_exact, (None, None))
+            return exact_api[raw_exact], nm, ds
+
+        if num is not None and num in canonical_api:
+            resolved_explicit = canonical_api[num]
+            if resolved_explicit is None:
+                # Ambiguous collision on canonical integer without exact string disambiguation
+                return None, None, None
+            nm, ds = canonical_meta.get(num, (None, None))
+            return resolved_explicit, nm, ds
+
+    if num is not None and ini_map and num in ini_map:
+        name, desc = get_achievement_metadata(num, game)
+        return ini_map[num], name, desc
+
+    if rec_key:
+        is_cpp_placeholder = num is not None and rec_key == f"Achievement_{num}"
+        if not is_cpp_placeholder:
+            name, desc = (get_achievement_metadata(num, game) if num is not None else (None, None))
+            return rec_key, name, desc
+
+    if eff_id is not None and not isinstance(eff_id, bool):
+        mapped_key = map_achievement_id(eff_id, game, custom_map=custom_map)
+        if mapped_key:
+            name, desc = get_achievement_metadata(eff_id, game)
+            return mapped_key, name, desc
+
+    return None, None, None
 
 
 def generate_achievements_schema_json(

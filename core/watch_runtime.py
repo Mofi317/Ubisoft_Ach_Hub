@@ -446,3 +446,66 @@ class ChangeCoalescer:
     def is_active(self, key: str) -> bool:
         with self._lock:
             return str(key) in self._running
+
+
+class AchCoreEventWatchPipeline:
+    """Coalesced runtime pipeline connecting `ach_core_events.jsonl` -> UnlockEventGuard -> GSESavesWriter."""
+
+    def __init__(
+        self,
+        game: Dict[str, object],
+        writer: object,
+        *,
+        game_dir: Optional[Path] = None,
+        events_path: Optional[Path] = None,
+        mappings_dir: Optional[Path] = None,
+        baseline_cache: Optional[BaselineCache] = None,
+        duplicate_window_ms: int = DUPLICATE_UNLOCK_MS,
+        reset_confirm_ms: int = RESET_CONFIRM_MS,
+        stability_check: bool = False,
+        on_log: Optional[Callable[[str], None]] = None,
+        on_product_id: Optional[Callable[[str, object], None]] = None,
+    ) -> None:
+        from adapters.ach_core_events import AchCoreEventsAdapter
+
+        self.game = game
+        self.writer = writer
+        self.game_dir = Path(game_dir) if game_dir is not None else None
+        self.guard = UnlockEventGuard(
+            baseline_cache=baseline_cache,
+            copied_in_threshold=1_000_000,
+            reset_confirm_ms=reset_confirm_ms,
+            duplicate_window_ms=duplicate_window_ms,
+        )
+        self.adapter = AchCoreEventsAdapter(
+            events_path=events_path,
+            mappings_dir=mappings_dir,
+            on_log=on_log,
+            on_product_id=on_product_id,
+            event_guard=self.guard,
+            stability_check=stability_check,
+        )
+        self.coalescer = ChangeCoalescer()
+        self._results_lock = threading.Lock()
+        self._recent_results: List[object] = []
+
+    def poll_once(self) -> List[object]:
+        """Run a synchronous poll pass through the guarded `AchCoreEventsAdapter`."""
+        from core.gse_writer import GSESavesWriter
+
+        assert isinstance(self.writer, GSESavesWriter)
+        res = self.adapter.poll_once(self.game, self.writer, game_dir=self.game_dir)  # type: ignore[arg-type]
+        if res:
+            with self._results_lock:
+                self._recent_results.extend(res)
+        return list(res)
+
+    def trigger_coalesced(self, scope_key: str = "ach_core_events") -> bool:
+        """Submit a coalesced background poll pass so rapid file-change bursts never overlap."""
+        return self.coalescer.submit(scope_key, lambda: self.poll_once())
+
+    def drain_results(self) -> List[object]:
+        with self._results_lock:
+            out = list(self._recent_results)
+            self._recent_results.clear()
+            return out

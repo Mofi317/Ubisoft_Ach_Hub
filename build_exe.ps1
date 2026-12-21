@@ -54,6 +54,11 @@ foreach ($m in $modesToBuild) {
     $dstRuntime = Join-Path $outDir "runtime"
     New-Item -ItemType Directory -Path $dstRuntime -Force | Out-Null
 
+    # Verify pre-compiled MSVC /MT ach_core universal hook DLLs are present in runtime/proxy/
+    $achCoreDlls = @(
+        "ach_core32.dll",
+        "ach_core64.dll"
+    )
     # Auto-build open-source proxy & version.dll side-load DLLs if missing and MSYS2 is available
     $openSourceProxyDlls = @(
         "uplay_r1_proxy32.dll",
@@ -64,6 +69,12 @@ foreach ($m in $modesToBuild) {
         "uplay_r1_sideload64.dll"
     )
     $srcProxyDir = Join-Path $srcRuntime "proxy"
+    foreach ($achDll in $achCoreDlls) {
+        $achPath = Join-Path $srcProxyDir $achDll
+        if (-not (Test-Path $achPath)) {
+            throw "Missing required compiled ach_core binary: $achPath (run ach_core\build_ach_core.ps1 first)."
+        }
+    }
     $missingOpenSrc = $openSourceProxyDlls | Where-Object { -not (Test-Path (Join-Path $srcProxyDir $_)) }
     if ($missingOpenSrc -and (Test-Path "C:\msys64\mingw32\bin\g++.exe")) {
         Write-Host "Building missing open-source proxy/sideload DLLs via native_proxy\build_proxies.ps1..." -ForegroundColor Yellow
@@ -78,7 +89,11 @@ foreach ($m in $modesToBuild) {
                 throw "Missing required compiled proxy/sideload binary: $reqPath (run native_proxy\build_proxies.ps1 first)."
             }
         }
-        $srcFiles = Get-ChildItem -Path $srcRuntime -Recurse -File | Where-Object { $_.Name -ne ".gitkeep" }
+        $srcFiles = Get-ChildItem -Path $srcRuntime -Recurse -File | Where-Object {
+            $_.Name -ne ".gitkeep" -and
+            $_.Extension -notin @(".pdb", ".exp", ".lib", ".obj", ".ilk") -and
+            $_.FullName -notmatch '\\(build|tests)\\'
+        }
         foreach ($f in $srcFiles) {
             $rel = $f.FullName.Substring($srcRuntime.Length).TrimStart("\")
             $target = Join-Path $dstRuntime $rel
@@ -118,6 +133,10 @@ System & Side-load Notes:
         $srcProxy = Join-Path $srcRuntime "proxy"
         $dstProxy = Join-Path $dstRuntime "proxy"
         New-Item -ItemType Directory -Path $dstProxy -Force | Out-Null
+        foreach ($achDll in $achCoreDlls) {
+            $achSrcPath = Join-Path $srcProxy $achDll
+            Copy-Item -Path $achSrcPath -Destination (Join-Path $dstProxy $achDll) -Force
+        }
         foreach ($openSrcDll in $openSourceProxyDlls) {
             $dllSrcPath = Join-Path $srcProxy $openSrcDll
             if (Test-Path $dllSrcPath) {

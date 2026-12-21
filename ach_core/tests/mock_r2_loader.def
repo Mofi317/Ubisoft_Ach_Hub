@@ -1,0 +1,6 @@
+EXPORTS
+    ; Stage 2 / Stage 3 Unpadded 3-byte short stub (no 0x90/0xCC padding before entry)
+    UPC_Init = Unpadded_UPC_Init
+
+    ; Stage 1A + R2 Loader -> Core forwarding
+    UPC_AchievementUnlock = Loader_UPC_AchievementUnlock

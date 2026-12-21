@@ -6,16 +6,61 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from core.atomic_io import atomic_write_json, quarantine_corrupt_file
-from core.runtime_paths import RUNTIME_DIR as DEFAULT_RUNTIME_DIR
+from core.runtime_paths import RUNTIME_DIR as DEFAULT_RUNTIME_DIR  # noqa: F401
 
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
 
 DEFAULT_UBISOFT_CACHE_PATH = Path(
     r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\cache\achievements"
 )
+
+VALID_CAPTURE_ENGINES: tuple[str, ...] = ("auto", "ach_core", "legacy_r1_proxy")
+VALID_ACH_CORE_CARRIERS: tuple[str, ...] = ("auto", "version.dll", "dinput8.dll", "asi")
+DEFAULT_CAPTURE_ENGINE = "auto"
+DEFAULT_ACH_CORE_CARRIER = "auto"
+
+_KNOWN_HUB_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "steam_api_key",
+        "ubisoft_cache_path",
+        "mirror_goldberg",
+        "tray_autowatch_enabled",
+        "capture_engine",
+        "ach_core_carrier",
+        "registered_games",
+    }
+)
+
+
+def normalize_capture_engine(value: Any) -> str:
+    """Normalize `capture_engine` config field with safe fallback to `'auto'`."""
+    if not isinstance(value, str):
+        return DEFAULT_CAPTURE_ENGINE
+    norm = value.strip().lower()
+    if norm in VALID_CAPTURE_ENGINES:
+        return norm
+    if norm in ("legacy", "r1_proxy", "proxy"):
+        return "legacy_r1_proxy"
+    return DEFAULT_CAPTURE_ENGINE
+
+
+def normalize_ach_core_carrier(value: Any) -> str:
+    """Normalize `ach_core_carrier` config field with safe fallback to `'auto'`."""
+    if not isinstance(value, str):
+        return DEFAULT_ACH_CORE_CARRIER
+    norm = value.strip().lower()
+    if norm in VALID_ACH_CORE_CARRIERS:
+        return norm
+    if norm == "version":
+        return "version.dll"
+    if norm == "dinput8":
+        return "dinput8.dll"
+    if norm in (".asi", "ach_core.asi"):
+        return "asi"
+    return DEFAULT_ACH_CORE_CARRIER
 
 
 @dataclass
@@ -47,20 +92,29 @@ class HubConfig:
     ubisoft_cache_path: str = ""
     mirror_goldberg: bool = True
     tray_autowatch_enabled: bool = False
+    capture_engine: str = DEFAULT_CAPTURE_ENGINE
+    ach_core_carrier: str = DEFAULT_ACH_CORE_CARRIER
     registered_games: List[RegisteredGameProfile] = field(default_factory=list)
+    extra_fields: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def effective_ubisoft_cache_path(self) -> Path:
         override = self.ubisoft_cache_path.strip()
         return Path(override) if override else DEFAULT_UBISOFT_CACHE_PATH
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "steam_api_key": self.steam_api_key,
-            "ubisoft_cache_path": self.ubisoft_cache_path,
-            "mirror_goldberg": bool(self.mirror_goldberg),
-            "tray_autowatch_enabled": bool(self.tray_autowatch_enabled),
-            "registered_games": [asdict(g) for g in self.registered_games],
-        }
+        payload: Dict[str, Any] = dict(self.extra_fields)
+        payload.update(
+            {
+                "steam_api_key": self.steam_api_key,
+                "ubisoft_cache_path": self.ubisoft_cache_path,
+                "mirror_goldberg": bool(self.mirror_goldberg),
+                "tray_autowatch_enabled": bool(self.tray_autowatch_enabled),
+                "capture_engine": normalize_capture_engine(self.capture_engine),
+                "ach_core_carrier": normalize_ach_core_carrier(self.ach_core_carrier),
+                "registered_games": [asdict(g) for g in self.registered_games],
+            }
+        )
+        return payload
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HubConfig":
@@ -72,12 +126,16 @@ class HubConfig:
                     profiles.append(RegisteredGameProfile.from_dict(entry))
         raw_mirror = data.get("mirror_goldberg", True)
         mirror_goldberg = raw_mirror if isinstance(raw_mirror, bool) else True
+        extra = {k: v for k, v in data.items() if k not in _KNOWN_HUB_CONFIG_KEYS}
         return cls(
             steam_api_key=str(data.get("steam_api_key", "") or ""),
             ubisoft_cache_path=str(data.get("ubisoft_cache_path", "") or ""),
             mirror_goldberg=mirror_goldberg,
             tray_autowatch_enabled=bool(data.get("tray_autowatch_enabled", False)),
+            capture_engine=normalize_capture_engine(data.get("capture_engine")),
+            ach_core_carrier=normalize_ach_core_carrier(data.get("ach_core_carrier")),
             registered_games=profiles,
+            extra_fields=extra,
         )
 
 

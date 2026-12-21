@@ -7,7 +7,8 @@
     "loaders_r1_x86": "runtime/loaders/r1_x86",
     "loaders_r1_x64": "runtime/loaders/r1_x64",
     "loaders_r2_x86": "runtime/loaders/r2_x86",
-    "loaders_r2_x64": "runtime/loaders/r2_x64"
+    "loaders_r2_x64": "runtime/loaders/r2_x64",
+    "proxy": "runtime/proxy"
   },
   "assets": [
     {
@@ -118,6 +119,44 @@
       "relative_path": "runtime/loaders/r2_x64/upc_r2_loader64.dll",
       "optional": true,
       "notes": "Optional genuine Ubisoft-signed 64-bit R2 loader (modern Ubisoft Connect R2 titles)."
+    },
+    {
+      "key": "ach_core32_x86",
+      "category": "proxy",
+      "arch": "x86",
+      "relative_path": "runtime/proxy/ach_core32.dll",
+      "expected_exports": 27,
+      "marker_export": "ACH_CORE_IsUniversalEngine",
+      "optional": false,
+      "notes": "32-bit Universal Ubisoft R1/R2 achievement capture engine (version.dll / dinput8.dll / ASI)."
+    },
+    {
+      "key": "ach_core64_x64",
+      "category": "proxy",
+      "arch": "x64",
+      "relative_path": "runtime/proxy/ach_core64.dll",
+      "expected_exports": 27,
+      "marker_export": "ACH_CORE_IsUniversalEngine",
+      "optional": false,
+      "notes": "64-bit Universal Ubisoft R1/R2 achievement capture engine (version.dll / dinput8.dll / ASI)."
+    },
+    {
+      "key": "uplay_r1_proxy32_x86",
+      "category": "proxy",
+      "arch": "x86",
+      "relative_path": "runtime/proxy/uplay_r1_proxy32.dll",
+      "marker_export": "UPLAY_PROXY_IsUniversalBridge",
+      "optional": true,
+      "notes": "32-bit legacy Uplay R1 loader proxy DLL."
+    },
+    {
+      "key": "uplay_r1_proxy64_x64",
+      "category": "proxy",
+      "arch": "x64",
+      "relative_path": "runtime/proxy/uplay_r1_proxy64.dll",
+      "marker_export": "UPLAY_PROXY_IsUniversalBridge",
+      "optional": true,
+      "notes": "64-bit legacy Uplay R1 loader proxy DLL."
     }
   ]
 }

@@ -1,0 +1,947 @@
+#include "ach_core_persistence.h"
+#include <shlobj.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace ach_core {
+
+namespace {
+
+std::mutex g_persistMtx;
+bool g_persistInitialized = false;
+
+std::wstring g_dllDirW;
+std::wstring g_exeDirW;
+std::string  g_dllNameUtf8;
+std::string  g_exeNameUtf8;
+
+std::wstring g_debugLogPathW;
+std::wstring g_eventsJsonlPathW;
+std::wstring g_actionsJsonlPathW;
+
+std::string  g_steamAppId;
+std::string  g_configuredProductId;
+std::string  g_keyPrefix;
+std::wstring g_customJsonDirW;
+std::wstring g_gamesDbPathW;
+int          g_idOffset      = 0;
+bool         g_writeGSE      = true;
+bool         g_writeGoldberg = false; // OFF by default per Save Isolation spec
+bool         g_writeCodex    = false;
+bool         g_enableLog     = true;
+
+std::map<long long, std::string>   g_achMap;
+std::map<std::string, std::string> g_actionMap;
+std::unordered_set<uint64_t>       g_sessionUnlockedIds;
+std::unordered_set<std::string>    g_sessionCompletedActions;
+
+std::atomic<uint32_t> g_capturedUnlockCount{0};
+std::atomic<uint32_t> g_runtimeProductId{0};
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return "";
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) {
+        needed = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (needed <= 0) return L"";
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), &out[0], needed);
+        return out;
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), &out[0], needed);
+    return out;
+}
+
+void StripUtf8Bom(std::string& s) {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        s.erase(0, 3);
+    }
+}
+
+std::string Trim(const std::string& s) {
+    const size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return "";
+    const size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+std::string JsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+bool ParseBool(const std::string& val) {
+    return (val == "1" || val == "true" || val == "True" || val == "TRUE" || val == "yes" || val == "YES");
+}
+
+std::wstring GetEnvVarW(const wchar_t* name) {
+    DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed == 0) return L"";
+    std::wstring buf(static_cast<size_t>(needed), L'\0');
+    DWORD written = GetEnvironmentVariableW(name, &buf[0], needed);
+    if (written == 0 || written >= needed) return L"";
+    buf.resize(written);
+    return buf;
+}
+
+bool FileExistsW(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+void EnsureDirectoriesW(const std::wstring& path) {
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i] == L'\\' || path[i] == L'/') {
+            if (i > 2) {
+                std::wstring sub = path.substr(0, i);
+                CreateDirectoryW(sub.c_str(), nullptr);
+            }
+        }
+    }
+    CreateDirectoryW(path.c_str(), nullptr);
+}
+
+std::wstring GetAppDataPathW() {
+    std::wstring envOverride = GetEnvVarW(L"APPDATA");
+    if (!envOverride.empty()) {
+        return envOverride;
+    }
+    wchar_t buf[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {
+        return std::wstring(buf);
+    }
+    return L"";
+}
+
+std::wstring GetPublicDocsPathW() {
+    wchar_t buf[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DOCUMENTS, nullptr, 0, buf))) {
+        return std::wstring(buf);
+    }
+    return L"C:\\Users\\Public\\Documents";
+}
+
+void WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line, bool flushBuffers) {
+    if (filePath.empty()) return;
+    HANDLE hFile = CreateFileW(
+        filePath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    if (flushBuffers) {
+        FlushFileBuffers(hFile);
+    }
+    CloseHandle(hFile);
+}
+
+void WriteDebugLogRaw(const std::string& msg) {
+    if (!g_enableLog || g_debugLogPathW.empty()) return;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char tsBuf[64] = {0};
+    std::snprintf(
+        tsBuf,
+        sizeof(tsBuf),
+        "[%04u-%02u-%02u %02u:%02u:%02u][%s] ",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond),
+        kArchName
+    );
+    std::string line = std::string(tsBuf) + msg + "\r\n";
+    WriteAppendLineImmediateW(g_debugLogPathW, line, false);
+}
+
+bool LoadAchCoreIniFromPath(const std::wstring& cfgPath) {
+    std::ifstream f(cfgPath.c_str());
+    if (!f.is_open()) return false;
+
+    std::string line;
+    std::string section;
+    bool firstLine = true;
+    while (std::getline(f, line)) {
+        if (firstLine) {
+            firstLine = false;
+            StripUtf8Bom(line);
+        }
+        line = Trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = Trim(line.substr(1, line.size() - 2));
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = Trim(line.substr(0, eq));
+        const std::string val = Trim(line.substr(eq + 1));
+
+        if (section == "Settings" || section == "AchCore" || section.empty()) {
+            if (key == "SteamAppId" && !val.empty()) g_steamAppId = val;
+            else if ((key == "ProductId" || key == "UplayId") && !val.empty()) g_configuredProductId = val;
+            else if (key == "KeyPrefix") g_keyPrefix = val;
+            else if (key == "WriteGSE") g_writeGSE = ParseBool(val);
+            else if (key == "WriteGoldberg") g_writeGoldberg = ParseBool(val);
+            else if (key == "WriteCodex") g_writeCodex = ParseBool(val);
+            else if (key == "CustomJsonDir" && !val.empty()) g_customJsonDirW = Utf8ToWide(val);
+            else if (key == "GamesDbPath" && !val.empty()) g_gamesDbPathW = Utf8ToWide(val);
+            else if (key == "DebugLog") g_enableLog = ParseBool(val);
+            else if (key == "IdOffset") {
+                try { g_idOffset = std::stoi(val); } catch (...) {}
+            }
+        } else if (section == "Map" || section == "Achievements") {
+            try {
+                const long long id = std::stoll(key);
+                if (!val.empty()) g_achMap[id] = val;
+            } catch (...) {}
+        } else if (section == "ActionMap") {
+            if (!key.empty() && !val.empty()) {
+                g_actionMap[key] = val;
+            }
+        }
+    }
+    return true;
+}
+
+// Strictly read-only ProductId fallback scan of existing scene/emulator INIs (never modifies user files!)
+void TryReadSceneIniProductIdReadOnly(const std::wstring& folderW) {
+    if (!g_configuredProductId.empty() || folderW.empty()) return;
+
+    const wchar_t* const kReadOnlyCandidates[] = {
+        L"\\orbit_api.ini",
+        L"\\uplay_r2.ini",
+        L"\\uplay.ini",
+        L"\\3DMGAME.ini",
+        L"\\ALI213.ini"
+    };
+
+    for (const wchar_t* rel : kReadOnlyCandidates) {
+        const std::wstring p = folderW + rel;
+        if (!FileExistsW(p)) continue;
+        std::ifstream f(p.c_str());
+        if (!f.is_open()) continue;
+        std::string line;
+        while (std::getline(f, line)) {
+            line = Trim(line);
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = Trim(line.substr(0, eq));
+            const std::string val = Trim(line.substr(eq + 1));
+            if (val.empty()) continue;
+            if (_stricmp(key.c_str(), "GameId") == 0 ||
+                _stricmp(key.c_str(), "ProductId") == 0 ||
+                _stricmp(key.c_str(), "UplayId") == 0 ||
+                _stricmp(key.c_str(), "app_id") == 0 ||
+                _stricmp(key.c_str(), "AppId") == 0) {
+                bool allDigits = true;
+                for (char ch : val) {
+                    if (ch < '0' || ch > '9') { allDigits = false; break; }
+                }
+                if (allDigits) {
+                    g_configuredProductId = val;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// Lightweight read-only games_db.json fallback matcher by executable basename or uplay_id
+void TryResolveFromGamesDbLocked() {
+    if (!g_steamAppId.empty() && !g_configuredProductId.empty()) return;
+
+    std::vector<std::wstring> dbCandidates;
+    if (!g_gamesDbPathW.empty()) dbCandidates.push_back(g_gamesDbPathW);
+    if (!g_dllDirW.empty()) {
+        dbCandidates.push_back(g_dllDirW + L"\\games_db.json");
+        dbCandidates.push_back(g_dllDirW + L"\\..\\games_db.json");
+    }
+    if (!g_exeDirW.empty() && g_exeDirW != g_dllDirW) {
+        dbCandidates.push_back(g_exeDirW + L"\\games_db.json");
+        dbCandidates.push_back(g_exeDirW + L"\\..\\games_db.json");
+    }
+
+    std::string rawJson;
+    for (const auto& cand : dbCandidates) {
+        if (!FileExistsW(cand)) continue;
+        std::ifstream f(cand.c_str(), std::ios::binary);
+        if (!f.is_open()) continue;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        rawJson = ss.str();
+        if (!rawJson.empty()) break;
+    }
+    if (rawJson.empty() || g_exeNameUtf8.empty()) return;
+
+    // Case-insensitive search for `"exe"` / executable basename inside a game object block
+    std::string needle = g_exeNameUtf8;
+    size_t hit = std::string::npos;
+    for (size_t i = 0; i + needle.size() <= rawJson.size(); ++i) {
+        if (_strnicmp(rawJson.c_str() + i, needle.c_str(), needle.size()) == 0) {
+            const char prev = (i > 0) ? rawJson[i - 1] : '\0';
+            const char next = (i + needle.size() < rawJson.size()) ? rawJson[i + needle.size()] : '\0';
+            if ((prev == '"' || prev == '/' || prev == '\\') && next == '"') {
+                hit = i;
+                break;
+            }
+        }
+    }
+    if (hit == std::string::npos) return;
+
+    // Locate enclosing shallow properties near `hit` ("steam_appid", "key_prefix", "uplay_ids")
+    const size_t windowStart = (hit > 4096) ? (hit - 4096) : 0;
+    const size_t windowEnd = (hit + 4096 < rawJson.size()) ? (hit + 4096) : rawJson.size();
+    const std::string slice = rawJson.substr(windowStart, windowEnd - windowStart);
+
+    auto extractQuotedAfter = [&](const char* fieldKey) -> std::string {
+        const size_t kpos = slice.find(fieldKey);
+        if (kpos == std::string::npos) return "";
+        const size_t colon = slice.find(':', kpos);
+        if (colon == std::string::npos) return "";
+        const size_t q1 = slice.find('"', colon + 1);
+        if (q1 == std::string::npos) return "";
+        const size_t q2 = slice.find('"', q1 + 1);
+        if (q2 == std::string::npos) return "";
+        return slice.substr(q1 + 1, q2 - q1 - 1);
+    };
+
+    if (g_steamAppId.empty()) {
+        std::string appId = extractQuotedAfter("\"steam_appid\"");
+        if (!appId.empty()) g_steamAppId = appId;
+    }
+    if (g_keyPrefix.empty()) {
+        std::string kp = extractQuotedAfter("\"key_prefix\"");
+        if (!kp.empty()) g_keyPrefix = kp;
+    }
+    if (g_configuredProductId.empty()) {
+        std::string uid = extractQuotedAfter("\"uplay_ids\"");
+        if (!uid.empty()) g_configuredProductId = uid;
+    }
+}
+
+struct ExistingAchEntry {
+    bool        earned     = false;
+    long long   earnedTime = 0;
+    std::string rawExtraFields; // Preserves displayName / description if present
+};
+
+bool ReadGoldbergJsonExisting(const std::wstring& filePath, std::map<std::string, ExistingAchEntry>& outMap) {
+    outMap.clear();
+    if (!FileExistsW(filePath)) return true;
+
+    std::ifstream f(filePath.c_str(), std::ios::binary);
+    if (!f.is_open()) return true;
+
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string raw = ss.str();
+    StripUtf8Bom(raw);
+    const std::string content = Trim(raw);
+    if (content.empty()) return true;
+    if (content.front() != '{' || content.back() != '}') {
+        return false; // Corrupt JSON envelope
+    }
+
+    size_t pos = 1;
+    while (pos < content.size()) {
+        const size_t q1 = content.find('"', pos);
+        if (q1 == std::string::npos) break;
+        size_t q2 = q1 + 1;
+        while (q2 < content.size()) {
+            if (content[q2] == '\\') { q2 += 2; continue; }
+            if (content[q2] == '"') break;
+            ++q2;
+        }
+        if (q2 >= content.size()) return false;
+        const std::string key = content.substr(q1 + 1, q2 - q1 - 1);
+
+        const size_t colon = content.find(':', q2 + 1);
+        const size_t braceOpen = content.find('{', q2 + 1);
+        if (colon == std::string::npos || braceOpen == std::string::npos || colon > braceOpen) {
+            pos = q2 + 1;
+            continue;
+        }
+
+        // Match closing '}' ignoring braces inside quoted strings
+        int depth = 0;
+        bool inStr = false;
+        size_t braceClose = std::string::npos;
+        for (size_t k = braceOpen; k < content.size(); ++k) {
+            const char ch = content[k];
+            if (inStr) {
+                if (ch == '\\') { ++k; continue; }
+                if (ch == '"') inStr = false;
+            } else {
+                if (ch == '"') inStr = true;
+                else if (ch == '{') ++depth;
+                else if (ch == '}') {
+                    --depth;
+                    if (depth == 0) {
+                        braceClose = k;
+                        break;
+                    }
+                }
+            }
+        }
+        if (braceClose == std::string::npos) return false;
+
+        const std::string block = content.substr(braceOpen + 1, braceClose - braceOpen - 1);
+        ExistingAchEntry entry{};
+        const size_t earnedPos = block.find("\"earned\"");
+        if (earnedPos != std::string::npos) {
+            const size_t ec = block.find(':', earnedPos);
+            if (ec != std::string::npos) {
+                const std::string tail = Trim(block.substr(ec + 1));
+                if (tail.compare(0, 4, "true") == 0 || tail.compare(0, 1, "1") == 0) {
+                    entry.earned = true;
+                }
+            }
+        }
+        const size_t etPos = block.find("\"earned_time\"");
+        if (etPos != std::string::npos) {
+            const size_t tc = block.find(':', etPos);
+            if (tc != std::string::npos) {
+                try {
+                    entry.earnedTime = std::stoll(Trim(block.substr(tc + 1)));
+                } catch (...) {}
+            }
+        }
+        outMap[key] = entry;
+        pos = braceClose + 1;
+    }
+    return true;
+}
+
+bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPath) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
+            return false;
+        }
+        Sleep(static_cast<DWORD>(10 * (attempt + 1)));
+    }
+    return false;
+}
+
+bool WriteAllAndFlushTempFileW(const std::wstring& tmpPath, const std::string& payload) {
+    HANDLE hFile = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD totalWritten = 0;
+    const DWORD toWrite = static_cast<DWORD>(payload.size());
+    bool ok = true;
+    while (totalWritten < toWrite) {
+        DWORD chunkWritten = 0;
+        if (!WriteFile(hFile, payload.data() + totalWritten, toWrite - totalWritten, &chunkWritten, nullptr) ||
+            chunkWritten == 0) {
+            ok = false;
+            break;
+        }
+        totalWritten += chunkWritten;
+    }
+    if (ok && !FlushFileBuffers(hFile)) {
+        ok = false;
+    }
+    CloseHandle(hFile);
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+    }
+    return ok;
+}
+
+enum class SaveStatus {
+    Wrote,
+    AlreadyEarned,
+    Failed
+};
+
+SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string& apiKey, long long unlockTs) {
+    EnsureDirectoriesW(dir);
+    const std::wstring filePath = dir + L"\\achievements.json";
+    wchar_t tmpSuffix[64] = {0};
+    std::swprintf(
+        tmpSuffix,
+        64,
+        L"\\.ach_core_%lu_%lu.tmp",
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long>(GetCurrentThreadId())
+    );
+    const std::wstring tmpPath = dir + tmpSuffix;
+
+    std::map<std::string, ExistingAchEntry> entries;
+    if (!ReadGoldbergJsonExisting(filePath, entries)) {
+        std::wstring quarantinePath = filePath + L".corrupt-" + std::to_wstring(unlockTs);
+        if (FileExistsW(quarantinePath)) {
+            quarantinePath += L"-" + std::to_wstring(GetTickCount64());
+        }
+        if (!AtomicMoveWithRetryW(filePath, quarantinePath)) {
+            WriteDebugLogRaw("ERROR: Corrupt achievements.json could not be quarantined (" +
+                             WideToUtf8(quarantinePath) + "); refusing destructive overwrite.");
+            return SaveStatus::Failed;
+        }
+        WriteDebugLogRaw("WARNING: Quarantined corrupt achievements.json to " + WideToUtf8(quarantinePath));
+        entries.clear();
+    }
+
+    auto it = entries.find(apiKey);
+    if (it != entries.end() && it->second.earned) {
+        return SaveStatus::AlreadyEarned;
+    }
+
+    ExistingAchEntry updated{};
+    updated.earned = true;
+    updated.earnedTime = unlockTs;
+    entries[apiKey] = updated;
+
+    std::ostringstream out;
+    out << "{\n";
+    size_t idx = 0;
+    for (const auto& kv : entries) {
+        out << "  \"" << JsonEscape(kv.first) << "\": {\n";
+        out << "    \"earned\": " << (kv.second.earned ? "true" : "false") << ",\n";
+        out << "    \"earned_time\": " << kv.second.earnedTime << "\n";
+        out << "  }" << (++idx < entries.size() ? "," : "") << "\n";
+    }
+    out << "}\n";
+
+    if (!WriteAllAndFlushTempFileW(tmpPath, out.str())) {
+        return SaveStatus::Failed;
+    }
+    if (!AtomicMoveWithRetryW(tmpPath, filePath)) {
+        if (CopyFileW(tmpPath.c_str(), filePath.c_str(), FALSE)) {
+            DeleteFileW(tmpPath.c_str());
+            return SaveStatus::Wrote;
+        }
+        DeleteFileW(tmpPath.c_str());
+        return SaveStatus::Failed;
+    }
+    return SaveStatus::Wrote;
+}
+
+void SaveCodexIniImmediate(const std::string& apiKey, long long unlockTs) {
+    if (g_steamAppId.empty()) return;
+    const std::wstring dir = GetPublicDocsPathW() + L"\\Steam\\CODEX\\" + Utf8ToWide(g_steamAppId);
+    EnsureDirectoriesW(dir);
+    const std::wstring filePath = dir + L"\\achievements.ini";
+
+    std::ifstream in(filePath.c_str());
+    std::string existing;
+    if (in.is_open()) {
+        std::stringstream ss;
+        ss << in.rdbuf();
+        existing = ss.str();
+    }
+    const std::string header = "[" + apiKey + "]";
+    if (existing.find(header) != std::string::npos) return;
+
+    std::ostringstream block;
+    block << header << "\r\n"
+          << "Achieved=1\r\n"
+          << "CurProgress=0\r\n"
+          << "MaxProgress=0\r\n"
+          << "UnlockTime=" << unlockTs << "\r\n\r\n";
+    WriteAppendLineImmediateW(filePath, block.str(), true);
+}
+
+std::string EffectiveProductIdStringLocked() {
+    const uint32_t rt = g_runtimeProductId.load(std::memory_order_acquire);
+    if (rt != 0) {
+        return std::to_string(rt);
+    }
+    return g_configuredProductId;
+}
+
+void FlushAchievementKeyTargetsLocked(
+    const std::string& apiKey,
+    long long unlockTs,
+    std::string& outPrimaryStatus
+) {
+    outPrimaryStatus = "journal_only";
+
+    if (!g_customJsonDirW.empty()) {
+        const SaveStatus st = SaveGoldbergJsonImmediateW(g_customJsonDirW, apiKey, unlockTs);
+        outPrimaryStatus = (st == SaveStatus::Wrote) ? "written"
+                         : (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed";
+        WriteDebugLogRaw(std::string("CustomJsonDir [") + outPrimaryStatus + "] -> " +
+                         WideToUtf8(g_customJsonDirW) + "\\achievements.json (" + apiKey + ")");
+    }
+
+    if (!g_steamAppId.empty()) {
+        const std::wstring appIdW = Utf8ToWide(g_steamAppId);
+        const std::wstring appDataW = GetAppDataPathW();
+        if (g_writeGSE && !appDataW.empty()) {
+            const std::wstring gseDir = appDataW + L"\\GSE Saves\\" + appIdW;
+            const SaveStatus st = SaveGoldbergJsonImmediateW(gseDir, apiKey, unlockTs);
+            outPrimaryStatus = (st == SaveStatus::Wrote) ? "written"
+                             : (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed";
+            WriteDebugLogRaw(std::string("GSE Saves [") + outPrimaryStatus + "] -> " +
+                             WideToUtf8(gseDir) + "\\achievements.json (" + apiKey + ")");
+        }
+        if (g_writeGoldberg && !appDataW.empty()) {
+            const std::wstring gbDir = appDataW + L"\\Goldberg SteamEmu Saves\\" + appIdW;
+            const SaveStatus st = SaveGoldbergJsonImmediateW(gbDir, apiKey, unlockTs);
+            WriteDebugLogRaw(std::string("Goldberg Saves [") +
+                             ((st == SaveStatus::Wrote) ? "written" :
+                              (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed") +
+                             "] -> " + WideToUtf8(gbDir) + "\\achievements.json (" + apiKey + ")");
+        }
+        if (g_writeCodex) {
+            SaveCodexIniImmediate(apiKey, unlockTs);
+        }
+    } else if (g_customJsonDirW.empty()) {
+        WriteDebugLogRaw("NOTICE: SteamAppId not configured; achievement persisted synchronously to ach_core_events.jsonl (" + apiKey + ").");
+    }
+}
+
+void EnsureInitializedLocked(HMODULE hSelf) {
+    if (g_persistInitialized) return;
+    g_persistInitialized = true;
+
+    std::vector<wchar_t> modBuf(4096, L'\0');
+    const DWORD mn = GetModuleFileNameW(hSelf, modBuf.data(), static_cast<DWORD>(modBuf.size() - 1));
+    if (mn > 0) {
+        const std::wstring full(modBuf.data(), mn);
+        const size_t slash = full.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            g_dllDirW = full.substr(0, slash);
+            g_dllNameUtf8 = WideToUtf8(full.substr(slash + 1));
+        } else {
+            g_dllNameUtf8 = WideToUtf8(full);
+        }
+    }
+
+    std::vector<wchar_t> exeBuf(4096, L'\0');
+    const DWORD en = GetModuleFileNameW(nullptr, exeBuf.data(), static_cast<DWORD>(exeBuf.size() - 1));
+    if (en > 0) {
+        const std::wstring fullExe(exeBuf.data(), en);
+        const size_t slash = fullExe.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            g_exeDirW = fullExe.substr(0, slash);
+            g_exeNameUtf8 = WideToUtf8(fullExe.substr(slash + 1));
+        } else {
+            g_exeNameUtf8 = WideToUtf8(fullExe);
+        }
+    }
+
+    const std::wstring baseDirW = !g_dllDirW.empty() ? g_dllDirW : g_exeDirW;
+
+    // Load config INI (check DLL directory first, then EXE directory if ASI is in scripts/ or plugins/)
+    const wchar_t* const kIniNames[] = {
+        L"\\ach_core.ini",
+        L"\\uplay_ach_map.ini",
+        L"\\fc3_ach_map.ini"
+    };
+    bool iniLoaded = false;
+    for (const wchar_t* iniRel : kIniNames) {
+        if (!g_dllDirW.empty() && LoadAchCoreIniFromPath(g_dllDirW + iniRel)) {
+            iniLoaded = true;
+            break;
+        }
+        if (!g_exeDirW.empty() && g_exeDirW != g_dllDirW && LoadAchCoreIniFromPath(g_exeDirW + iniRel)) {
+            iniLoaded = true;
+            break;
+        }
+    }
+    (void)iniLoaded;
+
+    // Environment overrides (ProductId fallback tier 2 + harness isolation overrides)
+    const std::wstring envProd = GetEnvVarW(L"UBI_ACH_PRODUCT_ID");
+    if (!envProd.empty()) {
+        g_configuredProductId = WideToUtf8(envProd);
+    }
+    const std::wstring envAppId = GetEnvVarW(L"UBI_ACH_STEAM_APPID");
+    if (!envAppId.empty()) {
+        g_steamAppId = WideToUtf8(envAppId);
+    }
+    const std::wstring envCustomDir = GetEnvVarW(L"UBI_ACH_CUSTOM_JSON_DIR");
+    if (!envCustomDir.empty()) {
+        g_customJsonDirW = envCustomDir;
+    }
+    const std::wstring envWriteGse = GetEnvVarW(L"UBI_ACH_WRITE_GSE");
+    if (!envWriteGse.empty()) {
+        g_writeGSE = ParseBool(WideToUtf8(envWriteGse));
+    }
+
+    // Read-only scene INI fallback (orbit_api.ini / uplay_r2.ini) + games_db.json EXE fallback
+    TryReadSceneIniProductIdReadOnly(g_exeDirW);
+    TryReadSceneIniProductIdReadOnly(g_dllDirW);
+    TryResolveFromGamesDbLocked();
+
+    if (!g_configuredProductId.empty() && g_runtimeProductId.load(std::memory_order_relaxed) == 0) {
+        try {
+            unsigned long parsed = std::stoul(g_configuredProductId);
+            if (parsed > 0) {
+                g_runtimeProductId.store(static_cast<uint32_t>(parsed), std::memory_order_release);
+            }
+        } catch (...) {}
+    }
+
+    const std::wstring envLogPath = GetEnvVarW(L"UBI_ACH_LOG_PATH");
+    g_debugLogPathW = !envLogPath.empty() ? envLogPath : (baseDirW + L"\\uplay_ach_debug.log");
+
+    const std::wstring envEventsPath = GetEnvVarW(L"UBI_ACH_EVENTS_PATH");
+    g_eventsJsonlPathW = !envEventsPath.empty() ? envEventsPath : (baseDirW + L"\\ach_core_events.jsonl");
+    g_actionsJsonlPathW = baseDirW + L"\\ach_core_actions.jsonl";
+
+    WriteDebugLogRaw(
+        "DLL loaded: Self=" + g_dllNameUtf8 +
+        " | Base=0x" + ([&]() {
+            char b[32];
+            std::snprintf(b, sizeof(b), "%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hSelf)));
+            return std::string(b);
+        })() +
+        " | Orig=ach_core_dynamic (LAZY)" +
+        " | SteamAppId=" + (g_steamAppId.empty() ? "(not set)" : g_steamAppId) +
+        " | WriteGSE=" + (g_writeGSE ? "1" : "0") +
+        " | WriteGoldberg=" + (g_writeGoldberg ? "1" : "0") +
+        " | MapEntries=" + std::to_string(g_achMap.size()) +
+        " | IdOffset=" + std::to_string(g_idOffset) +
+        " | ProductId=" + (EffectiveProductIdStringLocked().empty() ? "(auto)" : EffectiveProductIdStringLocked()) +
+        " | Exe=" + g_exeNameUtf8
+    );
+}
+
+} // namespace
+
+void InitPersistenceEngine(HMODULE hSelf) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(hSelf);
+    } catch (...) {}
+}
+
+void LogDebug(const std::string& msg) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(GetSelfModule());
+        WriteDebugLogRaw(msg);
+    } catch (...) {}
+}
+
+void RecordRuntimeProductId(uint32_t productId, UbiGeneration gen, const char* sourceFn, const char* moduleName) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(GetSelfModule());
+        if (productId > 0) {
+            g_runtimeProductId.store(productId, std::memory_order_release);
+        }
+        const long long ts = static_cast<long long>(std::time(nullptr));
+        const char* genStr = (gen == UbiGeneration::R2) ? "R2" : "R1";
+        const std::string fnStr = sourceFn ? sourceFn : "Init";
+        const std::string modStr = moduleName ? moduleName : "";
+
+        if (gen == UbiGeneration::R2) {
+            WriteDebugLogRaw("UPC_Init called -> Version=1 | ProductId=" + std::to_string(productId) +
+                             " | Module=" + modStr);
+        } else {
+            WriteDebugLogRaw(fnStr + " called -> UplayId=" + std::to_string(productId) +
+                             " | Module=" + modStr);
+        }
+
+        std::ostringstream jl;
+        jl << "{\"event\":\"product_id\",\"gen\":\"" << genStr
+           << "\",\"source_fn\":\"" << JsonEscape(fnStr)
+           << "\",\"module\":\"" << JsonEscape(modStr)
+           << "\",\"product_id\":" << productId
+           << ",\"timestamp\":" << ts << "}\n";
+        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), true);
+    } catch (...) {}
+}
+
+void RecordAchievementUnlockImmediate(
+    uint32_t rawAchId,
+    UbiGeneration gen,
+    const char* sourceFn,
+    const char* moduleName
+) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(GetSelfModule());
+
+        // Per-session deduplication across loader -> core or game-loop spam
+        const uint64_t dedupKey = (static_cast<uint64_t>(static_cast<uint32_t>(gen)) << 32) | static_cast<uint64_t>(rawAchId);
+        if (g_sessionUnlockedIds.find(dedupKey) != g_sessionUnlockedIds.end()) {
+            return;
+        }
+        g_sessionUnlockedIds.insert(dedupKey);
+        g_capturedUnlockCount.fetch_add(1, std::memory_order_acq_rel);
+
+        const long long mappedId = static_cast<long long>(rawAchId) + g_idOffset;
+        std::string apiKey;
+        auto it = g_achMap.find(mappedId);
+        if (it != g_achMap.end()) {
+            apiKey = it->second;
+        } else if (!g_keyPrefix.empty()) {
+            apiKey = g_keyPrefix + std::to_string(mappedId);
+        } else {
+            apiKey = "Achievement_" + std::to_string(mappedId);
+        }
+
+        const long long nowTs = static_cast<long long>(std::time(nullptr));
+        const std::string fnStr = sourceFn ? sourceFn : "AchievementUnlock";
+        const std::string modStr = moduleName ? moduleName : "";
+        const char* genStr = (gen == UbiGeneration::R2) ? "R2" : "R1";
+
+        WriteDebugLogRaw(fnStr + " -> RawID=" + std::to_string(rawAchId) +
+                         " | MappedID=" + std::to_string(mappedId) +
+                         " -> Key=" + apiKey +
+                         " | Module=" + modStr);
+
+        std::string writeStatus;
+        FlushAchievementKeyTargetsLocked(apiKey, nowTs, writeStatus);
+
+        const std::string prodStr = EffectiveProductIdStringLocked();
+        std::ostringstream jl;
+        jl << "{\"event\":\"achievement_unlock\",\"gen\":\"" << genStr
+           << "\",\"source_fn\":\"" << JsonEscape(fnStr)
+           << "\",\"module\":\"" << JsonEscape(modStr)
+           << "\",\"product_id\":\"" << JsonEscape(prodStr)
+           << "\",\"steam_appid\":\"" << JsonEscape(g_steamAppId)
+           << "\",\"raw_id\":" << rawAchId
+           << ",\"mapped_id\":" << mappedId
+           << ",\"api_key\":\"" << JsonEscape(apiKey)
+           << "\",\"status\":\"" << JsonEscape(writeStatus)
+           << "\",\"earned_time\":" << nowTs << "}\n";
+        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), true);
+    } catch (...) {}
+}
+
+void RecordActionsCompletedImmediate(
+    const char** actionIdsUtf8,
+    uint32_t actionCount,
+    const char* moduleName
+) noexcept {
+    if (!actionIdsUtf8 || actionCount == 0) return;
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(GetSelfModule());
+
+        const uint32_t clampedCount = (actionCount > 256) ? 256 : actionCount;
+        const long long nowTs = static_cast<long long>(std::time(nullptr));
+        const std::string modStr = moduleName ? moduleName : "";
+        const std::string prodStr = EffectiveProductIdStringLocked();
+
+        std::string joined;
+        for (uint32_t i = 0; i < clampedCount; ++i) {
+            const char* rawPtr = actionIdsUtf8[i];
+            if (!rawPtr) continue;
+            // Safe bounded string read
+            size_t len = 0;
+            while (len < 256 && rawPtr[len] != '\0') ++len;
+            const std::string actName(rawPtr, len);
+            if (actName.empty()) continue;
+
+            if (!joined.empty()) joined += ", ";
+            joined += actName;
+
+            if (g_sessionCompletedActions.insert(actName).second) {
+                std::ostringstream al;
+                al << "{\"event\":\"action_completed\",\"gen\":\"R1\",\"module\":\"" << JsonEscape(modStr)
+                   << "\",\"product_id\":\"" << JsonEscape(prodStr)
+                   << "\",\"action_id\":\"" << JsonEscape(actName)
+                   << "\",\"timestamp\":" << nowTs << "}\n";
+                WriteAppendLineImmediateW(g_actionsJsonlPathW, al.str(), true);
+
+                // If [ActionMap] explicitly maps this Club Action to a Steam/GSE achievement key, persist it
+                auto mapIt = g_actionMap.find(actName);
+                if (mapIt != g_actionMap.end() && !mapIt->second.empty()) {
+                    std::string st;
+                    FlushAchievementKeyTargetsLocked(mapIt->second, nowTs, st);
+                    WriteDebugLogRaw("ActionMap match: " + actName + " -> " + mapIt->second + " (" + st + ")");
+                }
+            }
+        }
+        if (!joined.empty()) {
+            WriteDebugLogRaw("UPLAY_WIN_SetActionsCompleted -> " + joined + " | Module=" + modStr);
+        }
+    } catch (...) {}
+}
+
+void RecordSessionInit(UbiGeneration gen, const char* sourceFn, const char* moduleName) noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(g_persistMtx);
+        EnsureInitializedLocked(GetSelfModule());
+        const std::string fnStr = sourceFn ? sourceFn : "Init";
+        const std::string modStr = moduleName ? moduleName : "";
+        const char* genStr = (gen == UbiGeneration::R2) ? "R2" : "R1";
+        WriteDebugLogRaw(fnStr + " called | Gen=" + genStr + " | Module=" + modStr);
+    } catch (...) {}
+}
+
+uint32_t GetCapturedUnlockCount() noexcept {
+    return g_capturedUnlockCount.load(std::memory_order_acquire);
+}
+
+uint32_t GetResolvedProductId() noexcept {
+    return g_runtimeProductId.load(std::memory_order_acquire);
+}
+
+} // namespace ach_core

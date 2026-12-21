@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -28,7 +29,7 @@ from core.atomic_io import replace_with_retry
 from core.detector import STRICT_DLL_SIGNATURE_EXES
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
-from core.pe_detector import inspect_game_folder
+from core.pe_detector import inspect_game_folder, is_ach_core_binary
 from core.proxy_deployer import (
     canonical_game_dir_key,
     get_default_deployment_manifest_path,
@@ -323,6 +324,226 @@ def diagnose_early_exit(
     )
 
 
+@dataclass
+class AchCoreDebugLogSummary:
+    """Lightweight read-only summary parsed from `uplay_ach_debug.log`."""
+
+    log_path: Optional[Path]
+    exists: bool
+    engine: str = "unknown"  # "ach_core" | "legacy_r1_proxy" | "legacy_r2_proxy" | "unknown"
+    engine_version: str = "unknown"
+    arch: Optional[str] = None
+    carrier_dll: Optional[str] = None
+    exe_name: Optional[str] = None
+    steam_appid: Optional[str] = None
+    product_id: Optional[str] = None
+    write_gse: Optional[bool] = None
+    write_goldberg: Optional[bool] = None
+    hooked_modules: List[str] = field(default_factory=list)
+    captured_unlock_count: int = 0
+    unlocked_keys: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    healthy: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "log_path": str(self.log_path) if self.log_path is not None else None,
+            "exists": self.exists,
+            "engine": self.engine,
+            "engine_version": self.engine_version,
+            "arch": self.arch,
+            "carrier_dll": self.carrier_dll,
+            "exe_name": self.exe_name,
+            "steam_appid": self.steam_appid,
+            "product_id": self.product_id,
+            "write_gse": self.write_gse,
+            "write_goldberg": self.write_goldberg,
+            "hooked_modules": list(self.hooked_modules),
+            "captured_unlock_count": self.captured_unlock_count,
+            "unlocked_keys": list(self.unlocked_keys),
+            "warnings": list(self.warnings),
+            "errors": list(self.errors),
+            "healthy": self.healthy,
+        }
+
+
+_DBG_TAG_RE = re.compile(r"\[(?P<tag>R2-x64|R2-x86|x64|x86)\]\s+(?P<body>.+)$")
+_DBG_VERSION_TOKEN_RE = re.compile(r"(?i)\bach_core(?:\s+v?|[/_-])(\d+\.\d+(?:\.\d+){0,2})\b")
+_DBG_DLL_LOADED_RE = re.compile(
+    r"DLL loaded:\s*Self=(?P<self>[^\s|]+)\s*\|\s*Base=0x[0-9a-fA-F]+\s*\|\s*"
+    r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LAZY|LOADED|MISSING)\)\s*\|\s*"
+    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
+    r"WriteGoldberg=(?P<gb>[01])\s*\|\s*MapEntries=\d+\s*\|\s*IdOffset=-?\d+"
+    r"(?:\s*\|\s*ProductId=(?P<pid>[^\s|]+))?(?:\s*\|\s*Exe=(?P<exe>[^\r\n|]+))?"
+)
+_DBG_LEGACY_INIT_RE = re.compile(
+    r"Universal(?:\s+R2)?\s+Proxy initialized\.\s+Self=(?P<self>[^\s|]+)\s*\|\s*"
+    r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LOADED|MISSING)\)\s*\|\s*"
+    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
+    r"WriteGoldberg=(?P<gb>[01])"
+)
+_DBG_HOOKED_EXPORT_RE = re.compile(r"\bHooked\s+(?P<mod>[^!\s|]+)!(?P<fn>[^\s|]+)")
+_DBG_HOOK_SUMMARY_RE = re.compile(r"\bHookEngine summary for\s+(?P<mod>[^\s(]+)")
+_DBG_STAGE3_PATCH_RE = re.compile(r"\bStage3 IAT/DelayLoad patched on\s+(?P<mod>[^\s:|]+)")
+_DBG_MODULE_KV_RE = re.compile(r"\bModule=(?P<mod>[^\s|]+)")
+_DBG_UNLOCK_LINE_RE = re.compile(
+    r"(?:UPLAY_ACH_EarnAchievement|UPLAY_ACH_Write|UPC_AchievementUnlock)\s*->\s*"
+    r"RawID=(?P<raw>\d+)\s*\|\s*MappedID=(?P<mapped>-?\d+)\s*->\s*Key=(?P<key>[^\s|]+)"
+)
+_DBG_ACTION_MAP_MATCH_RE = re.compile(r"\bActionMap match:\s*(?P<act>[^\s]+)\s*->\s*(?P<key>[^\s(]+)")
+
+
+def parse_uplay_ach_debug_log(
+    log_source: Path | str,
+    *,
+    last_session_only: bool = True,
+    max_bytes: int = 512 * 1024,
+) -> AchCoreDebugLogSummary:
+    """Read-only parser for `uplay_ach_debug.log` summarizing engine, hooks, unlocks, and warnings/errors."""
+    cand_path = Path(log_source) if isinstance(log_source, Path) else None
+    if cand_path is None and isinstance(log_source, str) and "\n" not in log_source and len(log_source) < 1024:
+        probe = Path(log_source)
+        if probe.suffix.lower() == ".log" or probe.exists():
+            cand_path = probe
+
+    if cand_path is not None:
+        summary = AchCoreDebugLogSummary(log_path=cand_path, exists=cand_path.is_file())
+        if not summary.exists:
+            return summary
+        try:
+            raw_text = _read_tail_utf8(cand_path, max_bytes)
+        except OSError as exc:
+            summary.errors.append(f"Failed to read debug log: {exc}")
+            return summary
+    else:
+        raw_text = str(log_source or "")
+        summary = AchCoreDebugLogSummary(log_path=None, exists=bool(raw_text.strip()))
+        if not summary.exists:
+            return summary
+
+    session_text = _extract_last_proxy_session(raw_text) if last_session_only else raw_text
+    hooked_seen: List[str] = []
+
+    def _add_module(mod_name: str) -> None:
+        clean = mod_name.strip()
+        if not clean or clean.lower() in ("(none)", "unknown", "module"):
+            return
+        if all(existing.lower() != clean.lower() for existing in hooked_seen):
+            hooked_seen.append(clean)
+
+    for raw_ln in session_text.splitlines():
+        line = raw_ln.strip()
+        if not line or line.startswith("[TRUNCATED TO LAST "):
+            continue
+
+        body = line
+        m_tag = _DBG_TAG_RE.search(line)
+        if m_tag:
+            tag = m_tag.group("tag")
+            summary.arch = "x64" if "x64" in tag else "x86"
+            if tag.startswith("R2-") and summary.engine == "unknown":
+                summary.engine = "legacy_r2_proxy"
+            body = m_tag.group("body").strip()
+
+        m_ver = _DBG_VERSION_TOKEN_RE.search(body)
+        if m_ver:
+            summary.engine = "ach_core"
+            summary.engine_version = m_ver.group(1)
+
+        m_loaded = _DBG_DLL_LOADED_RE.search(body)
+        if m_loaded:
+            summary.carrier_dll = m_loaded.group("self").strip()
+            orig_val = m_loaded.group("orig").strip()
+            if orig_val == "ach_core_dynamic":
+                summary.engine = "ach_core"
+                if summary.engine_version == "unknown":
+                    summary.engine_version = "2.0"
+            elif summary.engine == "unknown":
+                summary.engine = "legacy_r1_proxy"
+                summary.engine_version = "1.x"
+            appid = m_loaded.group("appid").strip()
+            summary.steam_appid = None if appid == "(not set)" else appid
+            summary.write_gse = m_loaded.group("gse") == "1"
+            summary.write_goldberg = m_loaded.group("gb") == "1"
+            pid = (m_loaded.group("pid") or "").strip()
+            if pid and pid != "(auto)":
+                summary.product_id = pid
+            exe_val = (m_loaded.group("exe") or "").strip()
+            if exe_val:
+                summary.exe_name = exe_val
+            if m_loaded.group("orig_state") == "MISSING":
+                summary.errors.append(f"Original loader '{orig_val}' reported MISSING during load.")
+            continue
+
+        m_legacy = _DBG_LEGACY_INIT_RE.search(body)
+        if m_legacy:
+            summary.carrier_dll = m_legacy.group("self").strip()
+            if summary.engine == "unknown":
+                summary.engine = "legacy_r1_proxy"
+            if summary.engine_version == "unknown":
+                summary.engine_version = "1.x"
+            appid = m_legacy.group("appid").strip()
+            summary.steam_appid = None if appid == "(not set)" else appid
+            summary.write_gse = m_legacy.group("gse") == "1"
+            summary.write_goldberg = m_legacy.group("gb") == "1"
+            if m_legacy.group("orig_state") == "MISSING":
+                summary.errors.append(
+                    f"Original loader '{m_legacy.group('orig').strip()}' reported MISSING."
+                )
+            continue
+
+        for m_exp in _DBG_HOOKED_EXPORT_RE.finditer(body):
+            _add_module(m_exp.group("mod"))
+        m_sum = _DBG_HOOK_SUMMARY_RE.search(body)
+        if m_sum:
+            _add_module(m_sum.group("mod"))
+        m_st3 = _DBG_STAGE3_PATCH_RE.search(body)
+        if m_st3:
+            _add_module(m_st3.group("mod"))
+
+        m_mod_kv = _DBG_MODULE_KV_RE.search(body)
+        if m_mod_kv:
+            _add_module(m_mod_kv.group("mod"))
+
+        m_r1_id = _R1_UPLAY_ID_RE.search(body)
+        if m_r1_id:
+            summary.product_id = m_r1_id.group(1)
+        m_r2_id = _R2_PRODUCT_ID_RE.search(body)
+        if m_r2_id:
+            summary.product_id = m_r2_id.group(1)
+
+        m_unl = _DBG_UNLOCK_LINE_RE.search(body)
+        if m_unl:
+            summary.captured_unlock_count += 1
+            key = m_unl.group("key").strip()
+            if key and key not in summary.unlocked_keys:
+                summary.unlocked_keys.append(key)
+            continue
+
+        m_act_unl = _DBG_ACTION_MAP_MATCH_RE.search(body)
+        if m_act_unl:
+            summary.captured_unlock_count += 1
+            key = m_act_unl.group("key").strip()
+            if key and key not in summary.unlocked_keys:
+                summary.unlocked_keys.append(key)
+            continue
+
+        upper_body = body.upper()
+        if upper_body.startswith("ERROR:") or " [FAILED] " in upper_body or "[FAILED]" in upper_body:
+            summary.errors.append(body)
+        elif (
+            upper_body.startswith("WARNING:")
+            or upper_body.startswith("NOTICE:")
+            or "HAS NO EXPORT DIRECTORY" in upper_body
+        ):
+            summary.warnings.append(body)
+
+    summary.hooked_modules = hooked_seen
+    summary.healthy = bool(summary.exists and summary.carrier_dll and not summary.errors)
+    return summary
+
+
 def _is_dir_writable(target_dir: Path) -> bool:
     """Check if `target_dir` (or its nearest existing ancestor) is writable without creating probe files."""
     probe = Path(target_dir)
@@ -434,19 +655,27 @@ def export_diagnostic_bundle(
     # 2. FOREIGN_VERSION_DLL
     if exe_dir is not None and exe_dir.is_dir():
         ver_dll = exe_dir / "version.dll"
-        if ver_dll.is_file() and not is_universal_sideload_dll(ver_dll):
+        if (
+            ver_dll.is_file()
+            and not is_universal_sideload_dll(ver_dll)
+            and not is_ach_core_binary(ver_dll)
+        ):
             auto_flags.append(
-                f"FOREIGN_VERSION_DLL: '{ver_dll.name}' exists in game folder and is NOT our Side-load DLL"
+                f"FOREIGN_VERSION_DLL: '{ver_dll.name}' exists in game folder and is NOT our Side-load/ach_core DLL"
             )
 
     # 3. AV_QUARANTINE_SUSPECT
     manifest_entry: Optional[Dict[str, Any]] = None
     if gdir is not None:
         manifest_entry, _ = get_deployment_manifest_entry(gdir, allow_last_fallback=False, manifest_path=eff_manifest)
-        if manifest_entry and str(manifest_entry.get("mode") or "") in ("light_proxy", "sideload_version_iat"):
+        if manifest_entry and str(manifest_entry.get("mode") or "") in (
+            "ach_core",
+            "light_proxy",
+            "sideload_version_iat",
+        ):
             for dep_raw in manifest_entry.get("deployed_files") or []:
                 dep_p = Path(str(dep_raw))
-                if dep_p.suffix.lower() == ".dll" and not dep_p.is_file():
+                if dep_p.suffix.lower() in (".dll", ".asi") and not dep_p.is_file():
                     auto_flags.append(
                         f"AV_QUARANTINE_SUSPECT: manifest records active deployment of '{dep_p.name}', "
                         "but DLL is missing on disk"
@@ -553,6 +782,10 @@ def export_diagnostic_bundle(
                 "upc_r2_loader.dll",
                 "ubiorbitapi_r2_loader.dll",
                 "version.dll",
+                "dinput8.dll",
+                "ach_core.asi",
+                "scripts/ach_core.asi",
+                "plugins/ach_core.asi",
             )
             for dn in dll_names:
                 dp = hash_dir / dn

@@ -1,0 +1,16 @@
+EXPORTS
+    ; Stage 0 COMDAT-aliased exports (identical RVA in AddressOfFunctions!)
+    UPLAY_ACH_EarnAchievement = SharedComdatCrackZeroStub
+    UPLAY_ACH_GetAchievementImage = SharedComdatCrackZeroStub
+
+    ; Stage 1B Hotpatch Above (3-byte stub with 5x 0xCC preceding padding)
+    UPLAY_ACH_Write = Hotpatch_UPLAY_ACH_Write
+
+    ; Stage 1A Standard >= 5-byte prologues + Loader -> Core forwarding
+    UPLAY_Start = Loader_UPLAY_Start
+    UPLAY_Startup = Loader_UPLAY_Startup
+    UPLAY_Init = Loader_UPLAY_Init
+    UPLAY_WIN_SetActionsCompleted = Loader_UPLAY_WIN_SetActionsCompleted
+
+    ; Test helpers
+    MOCK_R1_TriggerForwardedCoreEarn

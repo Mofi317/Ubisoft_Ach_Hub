@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, Optional
 
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
@@ -17,6 +19,36 @@ from core.atomic_io import (
 )
 
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _canonical_lock_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    key = _canonical_lock_key(path)
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _locked_target_paths(*paths: Optional[Path]) -> Iterator[None]:
+    """Acquire per-file re-entrant locks in deterministic path order to prevent write races."""
+    unique_keys = sorted({_canonical_lock_key(p): p for p in paths if p is not None}.items())
+    locks = [_get_path_lock(p) for _k, p in unique_keys]
+    for lk in locks:
+        lk.acquire()
+    try:
+        yield
+    finally:
+        for lk in reversed(locks):
+            lk.release()
 
 
 class CorruptAchievementsError(ValueError):
@@ -245,32 +277,32 @@ class GSESavesWriter:
 
         ts = normalize_unix_timestamp(earned_time, fallback=int(time.time()))
         target = self.target_path_for(appid)
+        mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
 
-        # If mirroring is enabled and not forcing, check whether mirror already has a preserved
-        # earned_time when primary does not, so both roots always converge on the exact same timestamp.
-        effective_ts = ts
-        if self.mirror_goldberg_steam and not force:
-            mirror_target_pre = self.mirror_path_for(appid)
-            primary_existing = self._read_existing(target).get(key)
-            if not self._is_earned(primary_existing):
-                mirror_existing = self._read_existing(mirror_target_pre).get(key)
-                if self._is_earned(mirror_existing):
-                    raw_m_ts = mirror_existing.get("earned_time")
-                    norm_m_ts = normalize_unix_timestamp(raw_m_ts, fallback=0)
-                    if norm_m_ts > 0:
-                        effective_ts = norm_m_ts
+        with _locked_target_paths(target, mirror_opt):
+            # If mirroring is enabled and not forcing, check whether mirror already has a preserved
+            # earned_time when primary does not, so both roots always converge on the exact same timestamp.
+            effective_ts = ts
+            if self.mirror_goldberg_steam and not force and mirror_opt is not None:
+                primary_existing = self._read_existing(target).get(key)
+                if not self._is_earned(primary_existing):
+                    mirror_existing = self._read_existing(mirror_opt).get(key)
+                    if self._is_earned(mirror_existing):
+                        raw_m_ts = mirror_existing.get("earned_time")
+                        norm_m_ts = normalize_unix_timestamp(raw_m_ts, fallback=0)
+                        if norm_m_ts > 0:
+                            effective_ts = norm_m_ts
 
-        status, final_ts = self._write_single_target(
-            target, key, effective_ts, display_name, description, force=force
-        )
-
-        mirrored: Optional[Path] = None
-        if self.mirror_goldberg_steam:
-            mirror_target = self.mirror_path_for(appid)
-            self._write_single_target(
-                mirror_target, key, final_ts, display_name, description, force=force
+            status, final_ts = self._write_single_target(
+                target, key, effective_ts, display_name, description, force=force
             )
-            mirrored = mirror_target
+
+            mirrored: Optional[Path] = None
+            if self.mirror_goldberg_steam and mirror_opt is not None:
+                self._write_single_target(
+                    mirror_opt, key, final_ts, display_name, description, force=force
+                )
+                mirrored = mirror_opt
 
         return WriteResult(
             steam_appid=appid,
@@ -334,12 +366,13 @@ class GSESavesWriter:
             return "relocked"
 
         target = self.target_path_for(appid)
-        status = _apply(target)
-        mirrored: Optional[Path] = None
-        if self.mirror_goldberg_steam:
-            mirror_target = self.mirror_path_for(appid)
-            _apply(mirror_target)
-            mirrored = mirror_target
+        mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
+        with _locked_target_paths(target, mirror_opt):
+            status = _apply(target)
+            mirrored: Optional[Path] = None
+            if self.mirror_goldberg_steam and mirror_opt is not None:
+                _apply(mirror_opt)
+                mirrored = mirror_opt
 
         return WriteResult(
             steam_appid=appid,
@@ -384,9 +417,11 @@ class GSESavesWriter:
             return count
 
         target = self.target_path_for(appid)
-        affected = _reset_target(target)
-        if self.mirror_goldberg_steam:
-            _reset_target(self.mirror_path_for(appid))
+        mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
+        with _locked_target_paths(target, mirror_opt):
+            affected = _reset_target(target)
+            if self.mirror_goldberg_steam and mirror_opt is not None:
+                _reset_target(mirror_opt)
         return affected
 
     def write_raw_achievements(
@@ -399,8 +434,10 @@ class GSESavesWriter:
         if not isinstance(payload, dict):
             raise ValueError("achievements payload must be a JSON object")
         target = self.target_path_for(appid)
+        mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
         if not self.dry_run:
-            self._atomic_write_json(target, payload)
-            if self.mirror_goldberg_steam:
-                self._atomic_write_json(self.mirror_path_for(appid), payload)
+            with _locked_target_paths(target, mirror_opt):
+                self._atomic_write_json(target, payload)
+                if self.mirror_goldberg_steam and mirror_opt is not None:
+                    self._atomic_write_json(mirror_opt, payload)
         return target

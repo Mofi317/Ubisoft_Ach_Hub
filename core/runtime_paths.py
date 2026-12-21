@@ -144,6 +144,23 @@ UPLAY_R1_LOADER64_DLL = LOADERS_R1_X64_DIR / "uplay_r1_loader64.dll"
 UPC_R2_LOADER_X86_DLL = LOADERS_R2_X86_DIR / "upc_r2_loader.dll"
 UPC_R2_LOADER64_DLL = LOADERS_R2_X64_DIR / "upc_r2_loader64.dll"
 
+# Universal ach_core & legacy proxy paths
+PROXY_DIR = RUNTIME_DIR / "proxy"
+ACH_CORE32_DLL = PROXY_DIR / "ach_core32.dll"
+ACH_CORE64_DLL = PROXY_DIR / "ach_core64.dll"
+UPLAY_R1_PROXY32_DLL = PROXY_DIR / "uplay_r1_proxy32.dll"
+UPLAY_R1_PROXY64_DLL = PROXY_DIR / "uplay_r1_proxy64.dll"
+
+ACH_CORE_VARIANTS: Dict[str, str] = {
+    "x86": "ach_core32.dll",
+    "x64": "ach_core64.dll",
+}
+
+LEGACY_R1_PROXY_VARIANTS: Dict[str, str] = {
+    "x86": "uplay_r1_proxy32.dll",
+    "x64": "uplay_r1_proxy64.dll",
+}
+
 R1_X86_VARIANTS: Dict[str, str] = {
     "2011": "uplay_r1_loader_2011.dll",
     "2013": "uplay_r1_loader_2013.dll",
@@ -269,6 +286,42 @@ RUNTIME_ASSET_SPECS: Tuple[RuntimeAssetSpec, ...] = (
         optional=True,
         notes="Optional signed 64-bit Ubisoft Connect R2 loader.",
     ),
+    RuntimeAssetSpec(
+        key="ach_core32_x86",
+        category="proxy",
+        arch="x86",
+        relative_path="runtime/proxy/ach_core32.dll",
+        expected_exports=27,
+        marker_export="ACH_CORE_IsUniversalEngine",
+        notes="32-bit Universal Ubisoft R1/R2 achievement capture engine (version.dll / dinput8.dll / ASI).",
+    ),
+    RuntimeAssetSpec(
+        key="ach_core64_x64",
+        category="proxy",
+        arch="x64",
+        relative_path="runtime/proxy/ach_core64.dll",
+        expected_exports=27,
+        marker_export="ACH_CORE_IsUniversalEngine",
+        notes="64-bit Universal Ubisoft R1/R2 achievement capture engine (version.dll / dinput8.dll / ASI).",
+    ),
+    RuntimeAssetSpec(
+        key="uplay_r1_proxy32_x86",
+        category="proxy",
+        arch="x86",
+        relative_path="runtime/proxy/uplay_r1_proxy32.dll",
+        marker_export="UPLAY_PROXY_IsUniversalBridge",
+        optional=True,
+        notes="32-bit legacy Uplay R1 loader proxy DLL.",
+    ),
+    RuntimeAssetSpec(
+        key="uplay_r1_proxy64_x64",
+        category="proxy",
+        arch="x64",
+        relative_path="runtime/proxy/uplay_r1_proxy64.dll",
+        marker_export="UPLAY_PROXY_IsUniversalBridge",
+        optional=True,
+        notes="64-bit legacy Uplay R1 loader proxy DLL.",
+    ),
 )
 
 
@@ -317,6 +370,26 @@ class RuntimePaths:
     @property
     def loaders_r2_x64_dir(self) -> Path:
         return self.runtime_dir / "loaders" / "r2_x64"
+
+    @property
+    def proxy_dir(self) -> Path:
+        return self.runtime_dir / "proxy"
+
+    @property
+    def ach_core32_dll(self) -> Path:
+        return self.proxy_dir / "ach_core32.dll"
+
+    @property
+    def ach_core64_dll(self) -> Path:
+        return self.proxy_dir / "ach_core64.dll"
+
+    @property
+    def uplay_r1_proxy32_dll(self) -> Path:
+        return self.proxy_dir / "uplay_r1_proxy32.dll"
+
+    @property
+    def uplay_r1_proxy64_dll(self) -> Path:
+        return self.proxy_dir / "uplay_r1_proxy64.dll"
 
     def all_directories(self) -> Tuple[Path, ...]:
         return (
@@ -380,6 +453,22 @@ class RuntimePaths:
     def resolve_spec(self, spec: RuntimeAssetSpec) -> Path:
         return self.root_dir / Path(spec.relative_path)
 
+    def ach_core_dll(self, arch: str) -> Path:
+        """Resolve `ach_core32.dll` (x86) or `ach_core64.dll` (x64) inside `runtime/proxy/`."""
+        norm = arch.strip().lower()
+        filename = ACH_CORE_VARIANTS.get(norm)
+        if not filename:
+            raise ValueError(f"Unsupported architecture '{arch}'. Expected 'x86' or 'x64'.")
+        return self.proxy_dir / filename
+
+    def uplay_r1_proxy_dll(self, arch: str) -> Path:
+        """Resolve `uplay_r1_proxy32.dll` (x86) or `uplay_r1_proxy64.dll` (x64) inside `runtime/proxy/`."""
+        norm = arch.strip().lower()
+        filename = LEGACY_R1_PROXY_VARIANTS.get(norm)
+        if not filename:
+            raise ValueError(f"Unsupported architecture '{arch}'. Expected 'x86' or 'x64'.")
+        return self.proxy_dir / filename
+
     def check_presence(self) -> Dict[str, Dict[str, Any]]:
         """Read-only inventory of which expected runtime binaries are currently present."""
         inventory: Dict[str, Dict[str, Any]] = {}
@@ -408,3 +497,15 @@ class RuntimePaths:
             return data if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
+
+
+def resolve_ach_core_dll(arch: str, root_dir: Optional[Path | str] = None) -> Path:
+    """Resolve `runtime/proxy/ach_core32.dll` or `ach_core64.dll` across dev and frozen PyInstaller layouts."""
+    effective_root = Path(root_dir).resolve() if root_dir is not None else resolve_runtime_root()
+    return RuntimePaths.from_root(effective_root).ach_core_dll(arch)
+
+
+def resolve_uplay_r1_proxy_dll(arch: str, root_dir: Optional[Path | str] = None) -> Path:
+    """Resolve `runtime/proxy/uplay_r1_proxy32.dll` or `uplay_r1_proxy64.dll` across dev and frozen layouts."""
+    effective_root = Path(root_dir).resolve() if root_dir is not None else resolve_runtime_root()
+    return RuntimePaths.from_root(effective_root).uplay_r1_proxy_dll(arch)

@@ -55,7 +55,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "unittest"],
+    excludes=["pytest", "unittest", "tests"],
     noarchive=False,
 )
 

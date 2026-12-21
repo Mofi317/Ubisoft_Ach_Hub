@@ -30,6 +30,7 @@ from core.atomic_io import (
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
 from core.mapper import map_achievement_id
 from core.pe_detector import (
+    ACH_CORE_MARKER_EXPORT,
     PROFILE_NONE,
     PROFILE_ORBIT_ONLY,
     PROFILE_R1_2011_ORBIT,
@@ -37,9 +38,12 @@ from core.pe_detector import (
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
     can_sideload_version_iat_hook,
+    inspect_ach_core_ownership,
     inspect_game_folder,
+    is_ach_core_binary,
     is_ali213_emulator_dll,
     is_ali213_emulator_pe,
+    match_ach_core_for_exe,
     parse_pe,
 )
 from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
@@ -48,9 +52,13 @@ LogCallback = Callable[[str], None]
 
 PROXY_MARKER_EXPORT = "UPLAY_PROXY_IsUniversalBridge"
 SIDELOAD_MARKER_EXPORT = "UPLAY_SIDELOAD_IsUniversalBridge"
+VALID_DEPLOY_MODES = ("auto", "ach_core", "legacy_r1_proxy")
+VALID_CARRIER_CHOICES = ("auto", "version.dll", "dinput8.dll", "asi")
+ASI_LOADER_DIRS = ("scripts", "plugins")
 DEFAULT_PROXY_RUNTIME_DIR = resolve_runtime_root() / "runtime" / "proxy"
 DEFAULT_CODEX_FALLBACK_DIR = resolve_runtime_root() / "runtime" / "codex_fallback"
 DEFAULT_PROXY_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "r1_proxy"
+DEFAULT_ACH_CORE_BACKUP_DIR = DATA_ROOT / "deploy_backups" / "ach_core"
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
 
 
@@ -212,6 +220,10 @@ class ProxyDeploymentReport:
     deployment_mode: str = "proxy"
     had_foreign_version: bool = False
     manifest_path: Optional[Path] = None
+    engine: str = "legacy_r1_proxy"
+    carrier: str = ""
+    conflicts: List[str] = field(default_factory=list)
+    deployed_artifacts: List[Dict[str, str]] = field(default_factory=list)
 
 
 def is_universal_proxy_dll(dll_path: Path) -> bool:
@@ -228,6 +240,112 @@ def is_universal_sideload_dll(dll_path: Path) -> bool:
         return False
     pe = parse_pe(dll_path)
     return bool(pe.is_pe and SIDELOAD_MARKER_EXPORT in set(pe.export_names))
+
+
+def is_ach_core_dll(
+    dll_path: Path | str,
+    *,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> bool:
+    """Return True if `dll_path` is owned by `ach_core` (`ACH_CORE_IsUniversalEngine` and/or SHA-256)."""
+    _ = ACH_CORE_MARKER_EXPORT  # contract export marker constant re-exported via pe_detector
+    return is_ach_core_binary(dll_path, bundled_proxy_dir=bundled_proxy_dir)
+
+
+def generate_ach_core_ini(
+    game: Dict[str, Any],
+    *,
+    product_id: Optional[str] = None,
+    write_gse: bool = False,
+    write_goldberg: bool = False,
+    write_codex: bool = False,
+    custom_json_dir: str = "",
+    games_db_path: str = "",
+    debug_log: bool = True,
+    id_offset: int = 0,
+    custom_map: Optional[Dict[int, str]] = None,
+    action_map: Optional[Dict[str, str]] = None,
+) -> str:
+    """Generate `ach_core.ini` matching the `ach_core/ach_core_persistence.cpp` runtime contract.
+
+    Defaults to `WriteGSE = 0` and `WriteGoldberg = 0` so Python's locked `GSESavesWriter`
+    remains the single writer to `achievements.json` while the Hub watcher is active.
+    Enable `write_gse=True` / `write_goldberg=True` only for standalone/headless mode.
+    """
+    steam_appid = str(game.get("steam_appid", "") or "").strip()
+    resolved_pid = str(product_id or "").strip()
+    if not resolved_pid:
+        uplay_ids = game.get("uplay_ids")
+        if isinstance(uplay_ids, (list, tuple)):
+            for uid in uplay_ids:
+                cand = str(uid or "").strip()
+                if cand:
+                    resolved_pid = cand
+                    break
+    if not resolved_pid:
+        resolved_pid = str(game.get("product_id") or game.get("uplay_id") or "").strip()
+
+    key_prefix = str(game.get("key_prefix", "") or "").strip()
+
+    lines: List[str] = [
+        "[Settings]",
+        f"SteamAppId = {steam_appid}",
+        f"ProductId = {resolved_pid}",
+        f"KeyPrefix = {key_prefix}",
+        f"WriteGSE = {1 if write_gse else 0}",
+        f"WriteGoldberg = {1 if write_goldberg else 0}",
+        f"WriteCodex = {1 if write_codex else 0}",
+        f"CustomJsonDir = {custom_json_dir.strip()}",
+        f"GamesDbPath = {games_db_path.strip()}",
+        f"DebugLog = {1 if debug_log else 0}",
+        f"IdOffset = {int(id_offset)}",
+        "",
+        "[Map]",
+    ]
+
+    merged_map: Dict[int, str] = {}
+    raw_achs = game.get("achievements", {})
+    if isinstance(raw_achs, dict):
+        sortable = sorted(
+            raw_achs.items(),
+            key=lambda kv: (0, int(kv[0])) if str(kv[0]).isdigit() else (1, str(kv[0])),
+        )
+        for raw_key, _meta in sortable:
+            digits = "".join(ch for ch in str(raw_key) if ch.isdigit())
+            if not digits:
+                continue
+            api_key = map_achievement_id(digits, game, custom_map=custom_map)
+            if api_key:
+                merged_map[int(digits)] = api_key
+
+    if custom_map:
+        for num_id, api_val in custom_map.items():
+            clean_val = str(api_val or "").strip()
+            if clean_val:
+                merged_map[int(num_id)] = clean_val
+
+    for num_id in sorted(merged_map):
+        lines.append(f"{num_id} = {merged_map[num_id]}")
+
+    lines.extend(["", "[ActionMap]"])
+    eff_actions: Dict[str, str] = {}
+    raw_game_actions = game.get("action_map")
+    if isinstance(raw_game_actions, dict):
+        for act_k, act_v in raw_game_actions.items():
+            ck = str(act_k or "").strip()
+            cv = str(act_v or "").strip()
+            if ck and cv:
+                eff_actions[ck] = cv
+    if action_map:
+        for act_k, act_v in action_map.items():
+            ck = str(act_k or "").strip()
+            cv = str(act_v or "").strip()
+            if ck and cv:
+                eff_actions[ck] = cv
+    for act_k in sorted(eff_actions):
+        lines.append(f"{act_k} = {eff_actions[act_k]}")
+
+    return "\n".join(lines) + "\n"
 
 
 def generate_proxy_map_ini(
@@ -837,6 +955,11 @@ def rollback_r1_proxy(
 
     for created in reversed(report.created_files):
         if created.exists():
+            if not _can_safely_unlink_created_file(
+                created,
+                deployed_artifacts=report.deployed_artifacts,
+            ):
+                continue
             try:
                 os.chmod(created, stat.S_IWRITE | stat.S_IREAD)
                 created.unlink()
@@ -847,6 +970,508 @@ def rollback_r1_proxy(
         remove_deployment_manifest_entry(report.game_dir, manifest_path=report.manifest_path)
 
     return errors
+
+
+def _normalize_carrier_choice(carrier: str) -> str:
+    raw = str(carrier or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw in ("version.dll", "version"):
+        return "version.dll"
+    if raw in ("dinput8.dll", "dinput8"):
+        return "dinput8.dll"
+    if raw in ("asi", ".asi", "ach_core.asi"):
+        return "asi"
+    raise ValueError(
+        f"Unsupported ach_core carrier '{carrier}'. Expected one of: {', '.join(VALID_CARRIER_CHOICES)}."
+    )
+
+
+def _normalize_deploy_mode(mode: str) -> str:
+    raw = str(mode or "auto").strip().lower()
+    if raw in ("", "auto"):
+        return "auto"
+    if raw == "ach_core":
+        return "ach_core"
+    if raw in ("legacy_r1_proxy", "legacy", "r1_proxy", "proxy"):
+        return "legacy_r1_proxy"
+    raise ValueError(
+        f"Unsupported deployment mode '{mode}'. Expected one of: {', '.join(VALID_DEPLOY_MODES)}."
+    )
+
+
+def _is_protected_carrier_filename(path: Path) -> bool:
+    name_low = path.name.lower()
+    if name_low in ("version.dll", "dinput8.dll"):
+        return True
+    if path.suffix.lower() == ".asi":
+        return True
+    return False
+
+
+def _can_safely_unlink_created_file(
+    target: Path,
+    *,
+    deployed_artifacts: Optional[Sequence[Dict[str, str]]] = None,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> bool:
+    """Verify Hub ownership before deleting a carrier DLL/ASI on rollback."""
+    if not _is_protected_carrier_filename(target):
+        return True
+    if is_ach_core_binary(target, bundled_proxy_dir=bundled_proxy_dir):
+        return True
+    if is_universal_sideload_dll(target) or is_universal_proxy_dll(target):
+        return True
+    if deployed_artifacts:
+        target_key = _path_key(target)
+        for item in deployed_artifacts:
+            if not isinstance(item, dict):
+                continue
+            rec_path = str(item.get("path") or "").strip()
+            rec_sha = str(item.get("sha256") or "").strip().lower()
+            if rec_path and rec_sha and _path_key(rec_path) == target_key:
+                try:
+                    if compute_sha256(target).lower() == rec_sha:
+                        return True
+                except OSError:
+                    return False
+    return False
+
+
+def find_installed_ach_core_carrier(
+    exe_dir: Path,
+    *,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> Optional[Tuple[str, Path]]:
+    """Return `(carrier_label, carrier_path)` if `ach_core` is currently deployed in `exe_dir`."""
+    candidates: List[Tuple[str, Path]] = [
+        ("version.dll", exe_dir / "version.dll"),
+        ("dinput8.dll", exe_dir / "dinput8.dll"),
+    ]
+    for sub in ASI_LOADER_DIRS:
+        candidates.append((f"{sub}/ach_core.asi", exe_dir / sub / "ach_core.asi"))
+    candidates.append(("ach_core.asi", exe_dir / "ach_core.asi"))
+
+    for label, cand in candidates:
+        if cand.is_file() and is_ach_core_binary(cand, bundled_proxy_dir=bundled_proxy_dir):
+            return label, cand
+    return None
+
+
+def select_ach_core_carrier(
+    exe_dir: Path,
+    carrier: str = "auto",
+    *,
+    bundled_proxy_dir: Optional[Path | str] = None,
+) -> Tuple[Optional[str], Optional[Path], bool, List[str]]:
+    """Select a conflict-safe carrier path for `ach_core` without overwriting third-party DLLs.
+
+    Returns `(carrier_label, carrier_path, already_ach_core, conflict_messages)`.
+    """
+    norm = _normalize_carrier_choice(carrier)
+    candidates: List[Tuple[str, Path]] = []
+    if norm == "auto":
+        candidates.append(("version.dll", exe_dir / "version.dll"))
+        candidates.append(("dinput8.dll", exe_dir / "dinput8.dll"))
+        for sub in ASI_LOADER_DIRS:
+            sub_dir = exe_dir / sub
+            if sub_dir.is_dir():
+                candidates.append((f"{sub}/ach_core.asi", sub_dir / "ach_core.asi"))
+    elif norm == "version.dll":
+        candidates.append(("version.dll", exe_dir / "version.dll"))
+    elif norm == "dinput8.dll":
+        candidates.append(("dinput8.dll", exe_dir / "dinput8.dll"))
+    elif norm == "asi":
+        placed = False
+        for sub in ASI_LOADER_DIRS:
+            sub_dir = exe_dir / sub
+            if sub_dir.is_dir():
+                candidates.append((f"{sub}/ach_core.asi", sub_dir / "ach_core.asi"))
+                placed = True
+                break
+        if not placed:
+            candidates.append(("ach_core.asi", exe_dir / "ach_core.asi"))
+
+    conflicts: List[str] = []
+    for label, cand_path in candidates:
+        if not cand_path.exists():
+            return label, cand_path, False, conflicts
+        ownership = inspect_ach_core_ownership(cand_path, bundled_proxy_dir=bundled_proxy_dir)
+        if ownership.is_ach_core:
+            return label, cand_path, True, conflicts
+        conflicts.append(
+            f"Third-party '{label}' already exists at '{cand_path}' ({ownership.reason}); preserved untouched."
+        )
+
+    return None, None, False, conflicts
+
+
+def deploy_ach_core(
+    game: Dict[str, Any],
+    game_dir: Path | str,
+    *,
+    carrier: str = "auto",
+    proxy_runtime_dir: Optional[Path | str] = None,
+    backup_root: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    main_exe: Optional[Path | str] = None,
+    product_id: Optional[str] = None,
+    standalone: bool = False,
+    write_gse: Optional[bool] = None,
+    write_goldberg: Optional[bool] = None,
+    write_codex: bool = False,
+    custom_json_dir: str = "",
+    games_db_path: str = "",
+    id_offset: int = 0,
+    debug_log: bool = True,
+    custom_map: Optional[Dict[int, str]] = None,
+    action_map: Optional[Dict[str, str]] = None,
+    dry_run: bool = False,
+    on_log: Optional[LogCallback] = None,
+) -> ProxyDeploymentReport:
+    """Deploy `ach_core32.dll` / `ach_core64.dll` via a conflict-safe carrier + `ach_core.ini`.
+
+    - Never overwrites third-party `version.dll` / `dinput8.dll` / `.asi` binaries.
+    - Updates existing `ach_core`-owned carrier binaries idempotently.
+    - Defaults to `WriteGSE=0` and `WriteGoldberg=0` when `standalone=False` so Python's
+      locked `GSESavesWriter` remains the single writer to `achievements.json`.
+    - Records every deployed artifact (`carrier` + `ach_core.ini` + SHA-256 + `engine="ach_core"`)
+      in `deploy_backups/deployment_manifest.json` for clean rollback.
+    """
+    folder = Path(game_dir)
+    proxy_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
+    bkp_root = (
+        Path(backup_root)
+        if backup_root is not None
+        else (get_writable_data_dir() / "deploy_backups" / "ach_core")
+    )
+    eff_manifest_path = (
+        Path(manifest_path) if manifest_path is not None else get_default_deployment_manifest_path()
+    )
+
+    inspection = inspect_game_folder(folder, main_exe=main_exe)
+    report = ProxyDeploymentReport(
+        ok=False,
+        game_dir=folder,
+        exe_dir=inspection.main_exe.parent if inspection.main_exe else None,
+        game_exe=inspection.main_exe,
+        inspection=inspection,
+        arch=inspection.arch,
+        backup_root=bkp_root,
+        dry_run=dry_run,
+        deployment_mode="ach_core",
+        manifest_path=eff_manifest_path,
+        engine="ach_core",
+    )
+
+    if inspection.main_exe is None or inspection.exe_report is None or not inspection.exe_report.is_valid_pe:
+        report.errors.append("Cannot deploy ach_core: no valid game executable found.")
+        return report
+
+    match = match_ach_core_for_exe(inspection.main_exe, proxy_dir=proxy_dir)
+    if not match.ok or match.source_path is None or match.arch not in ("x86", "x64"):
+        report.errors.append(match.reason or "Unsupported game executable architecture for ach_core.")
+        return report
+
+    report.arch = match.arch
+    ach_src = match.source_path
+    report.proxy_source = ach_src
+    if not ach_src.is_file():
+        report.errors.append(f"Compiled ach_core binary not found: {ach_src}")
+        return report
+
+    exe_dir = inspection.main_exe.parent
+    report.exe_dir = exe_dir
+    try:
+        carrier_label, carrier_path, already_ach_core, conflicts = select_ach_core_carrier(
+            exe_dir,
+            carrier=carrier,
+            bundled_proxy_dir=proxy_dir,
+        )
+    except ValueError as exc:
+        report.errors.append(str(exc))
+        return report
+
+    report.conflicts.extend(conflicts)
+    for c_msg in conflicts:
+        report.warnings.append(c_msg)
+        if on_log:
+            on_log(f"[ach_core Carrier Guard] {c_msg}")
+
+    if any("version.dll" in c.lower() for c in conflicts):
+        report.had_foreign_version = True
+
+    if carrier_path is None or carrier_label is None:
+        conflict_detail = "; ".join(conflicts) if conflicts else "no eligible carrier slot available"
+        err_msg = (
+            f"Cannot deploy ach_core into '{exe_dir}': all candidate carriers conflicted with "
+            f"existing third-party files ({conflict_detail}). Third-party files were left untouched."
+        )
+        report.errors.append(err_msg)
+        if on_log:
+            on_log(f"[ach_core Deploy] BLOCKED: {err_msg}")
+        return report
+
+    eff_write_gse = (True if standalone else False) if write_gse is None else bool(write_gse)
+    eff_write_goldberg = False if write_goldberg is None else bool(write_goldberg)
+
+    ini_target = exe_dir / "ach_core.ini"
+    ini_text = generate_ach_core_ini(
+        game,
+        product_id=product_id,
+        write_gse=eff_write_gse,
+        write_goldberg=eff_write_goldberg,
+        write_codex=write_codex,
+        custom_json_dir=custom_json_dir,
+        games_db_path=games_db_path,
+        debug_log=debug_log,
+        id_offset=id_offset,
+        custom_map=custom_map,
+        action_map=action_map,
+    )
+
+    report.carrier = carrier_label
+    report.target_loader_path = carrier_path
+    report.ini_path = ini_target
+
+    deployer = FileDeployer(
+        backup_root=bkp_root,
+        enforce_restrictions=False,
+        on_log=on_log,
+    )
+
+    src_sha = compute_sha256(ach_src)
+    if already_ach_core:
+        # Double-verify ownership right before touching an existing file
+        if not is_ach_core_binary(carrier_path, bundled_proxy_dir=proxy_dir):
+            report.errors.append(
+                f"Refusing to overwrite non-ach_core carrier '{carrier_path}'."
+            )
+            return report
+        cur_sha = compute_sha256(carrier_path)
+        if cur_sha == src_sha:
+            report.deployments.append(
+                DeploymentResult(
+                    action="update",
+                    status="skipped",
+                    source_path=ach_src,
+                    dest_path=carrier_path,
+                    source_sha256=src_sha,
+                    dest_sha256=cur_sha,
+                    dry_run=dry_run,
+                    message=f"ach_core carrier '{carrier_label}' already installed with matching SHA-256.",
+                )
+            )
+            report.warnings.append(
+                f"ach_core carrier '{carrier_label}' already up to date (SHA-256 match); skipped overwrite."
+            )
+        else:
+            res = deployer.deploy_file(
+                ach_src,
+                carrier_path,
+                mode="replace",
+                create_backup=False,
+                verify_hash=True,
+                dry_run=dry_run,
+                confirmed=True,
+            )
+            report.deployments.append(res)
+            if res.status not in ("completed", "skipped", "dry_run"):
+                report.errors.append(f"Failed to update ach_core carrier '{carrier_label}': {res.message}")
+                return report
+        if not dry_run and not _has_backup_for_path(deployer, carrier_path):
+            if carrier_path not in report.created_files:
+                report.created_files.append(carrier_path)
+    else:
+        if carrier_path.exists():
+            report.errors.append(
+                f"Refusing to overwrite existing third-party file '{carrier_path}'."
+            )
+            return report
+        res = deployer.deploy_file(
+            ach_src,
+            carrier_path,
+            mode="copy",
+            create_backup=False,
+            verify_hash=True,
+            dry_run=dry_run,
+            confirmed=True,
+        )
+        report.deployments.append(res)
+        if res.status not in ("completed", "skipped", "dry_run"):
+            report.errors.append(f"Failed to deploy ach_core carrier '{carrier_label}': {res.message}")
+            return report
+        if not dry_run and res.status == "completed":
+            report.created_files.append(carrier_path)
+
+    if not dry_run:
+        ini_existed = ini_target.exists()
+        ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
+        same_ini = False
+        if ini_existed:
+            try:
+                same_ini = ini_target.read_text(encoding="utf-8", errors="replace") == ini_text
+            except OSError:
+                same_ini = False
+
+        if not same_ini:
+            if ini_existed and not already_ach_core:
+                bkp = deployer.backup_file(
+                    ini_target,
+                    operation="ach_core_ini",
+                    note=f"Pre-overwrite ach_core.ini backup for {game.get('slug', 'game')}",
+                )
+                if bkp is not None:
+                    report.backups.append(bkp)
+            _atomic_write_text(ini_target, ini_text)
+
+        if not ini_existed or (already_ach_core and not ini_had_prior_backup):
+            if ini_target not in report.created_files:
+                report.created_files.append(ini_target)
+        else:
+            prior_ini_bkp = next(
+                (
+                    entry
+                    for entry in reversed(deployer.list_backups())
+                    if _path_key(entry.original_path) == _path_key(ini_target)
+                    and Path(entry.backup_path).is_file()
+                ),
+                None,
+            )
+            if prior_ini_bkp is not None and all(
+                b.backup_id != prior_ini_bkp.backup_id for b in report.backups
+            ):
+                report.backups.append(prior_ini_bkp)
+
+        carrier_sha = compute_sha256(carrier_path)
+        ini_sha = compute_sha256(ini_target)
+        report.deployed_artifacts = [
+            {
+                "path": str(carrier_path),
+                "sha256": carrier_sha,
+                "role": "carrier",
+                "carrier": carrier_label,
+                "engine": "ach_core",
+            },
+            {
+                "path": str(ini_target),
+                "sha256": ini_sha,
+                "role": "config",
+                "engine": "ach_core",
+            },
+        ]
+
+        record_deployment_in_manifest(
+            game_dir=folder,
+            exe_dir=exe_dir,
+            game_id=str(game.get("steam_appid") or game.get("slug") or ""),
+            mode="ach_core",
+            deployed_files=[carrier_path, ini_target],
+            renamed_originals=[],
+            backups=report.backups,
+            created_files=report.created_files,
+            backup_root=bkp_root,
+            had_foreign_version=report.had_foreign_version,
+            manifest_path=eff_manifest_path,
+            engine="ach_core",
+            carrier=carrier_label,
+            deployed_artifacts=report.deployed_artifacts,
+        )
+
+    if on_log:
+        on_log(
+            f"[ach_core] Installed {ach_src.name} -> {carrier_label} "
+            f"(SteamAppId={game.get('steam_appid', '')}, WriteGSE={int(eff_write_gse)}, "
+            f"WriteGoldberg={int(eff_write_goldberg)})."
+        )
+
+    report.ok = True
+    return report
+
+
+def deploy_capture_engine(
+    game: Dict[str, Any],
+    game_dir: Path | str,
+    *,
+    mode: str = "auto",
+    carrier: str = "auto",
+    proxy_runtime_dir: Optional[Path | str] = None,
+    codex_fallback_dir: Optional[Path | str] = None,
+    allow_codex_fallback: bool = True,
+    backup_root: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    main_exe: Optional[Path | str] = None,
+    product_id: Optional[str] = None,
+    standalone: bool = False,
+    write_gse: Optional[bool] = None,
+    write_goldberg: Optional[bool] = None,
+    custom_json_dir: str = "",
+    games_db_path: str = "",
+    id_offset: int = 0,
+    dry_run: bool = False,
+    on_log: Optional[LogCallback] = None,
+) -> ProxyDeploymentReport:
+    """Unified deployment dispatcher supporting `auto` (prefers `ach_core`), `ach_core`, and `legacy_r1_proxy`."""
+    norm_mode = _normalize_deploy_mode(mode)
+    proxy_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
+
+    if norm_mode == "auto":
+        insp = inspect_game_folder(Path(game_dir), main_exe=main_exe)
+        ach_available = False
+        if insp.main_exe is not None:
+            m = match_ach_core_for_exe(insp.main_exe, proxy_dir=proxy_dir)
+            ach_available = bool(m.ok and m.source_path is not None and m.source_path.is_file())
+        else:
+            ach_available = (proxy_dir / "ach_core32.dll").is_file() or (proxy_dir / "ach_core64.dll").is_file()
+        norm_mode = "ach_core" if ach_available else "legacy_r1_proxy"
+
+    if norm_mode == "ach_core":
+        return deploy_ach_core(
+            game=game,
+            game_dir=game_dir,
+            carrier=carrier,
+            proxy_runtime_dir=proxy_dir,
+            backup_root=backup_root,
+            manifest_path=manifest_path,
+            main_exe=main_exe,
+            product_id=product_id,
+            standalone=standalone,
+            write_gse=write_gse,
+            write_goldberg=write_goldberg,
+            custom_json_dir=custom_json_dir,
+            games_db_path=games_db_path,
+            id_offset=id_offset,
+            dry_run=dry_run,
+            on_log=on_log,
+        )
+
+    eff_legacy_gse = True if write_gse is None else bool(write_gse)
+    eff_legacy_gb = False if write_goldberg is None else bool(write_goldberg)
+    return deploy_r1_proxy(
+        game=game,
+        game_dir=game_dir,
+        proxy_runtime_dir=proxy_dir,
+        codex_fallback_dir=codex_fallback_dir,
+        allow_codex_fallback=allow_codex_fallback,
+        backup_root=backup_root,
+        manifest_path=manifest_path,
+        main_exe=main_exe,
+        write_gse=eff_legacy_gse,
+        write_goldberg=eff_legacy_gb,
+        custom_json_dir=custom_json_dir,
+        id_offset=id_offset,
+        dry_run=dry_run,
+        on_log=on_log,
+    )
+
+
+def rollback_ach_core(
+    report: ProxyDeploymentReport,
+    *,
+    on_log: Optional[LogCallback] = None,
+) -> List[str]:
+    """Roll back an `ach_core` session deployment report cleanly without touching third-party files."""
+    return rollback_r1_proxy(report, on_log=on_log)
 
 
 # --- Persistent Deployment Manifest & 3-Tier / On-Disk Smart Rollback ---
@@ -913,20 +1538,27 @@ def record_deployment_in_manifest(
     backup_root: Optional[Path | str],
     had_foreign_version: bool = False,
     manifest_path: Optional[Path | str] = None,
+    engine: str = "",
+    carrier: str = "",
+    deployed_artifacts: Optional[Sequence[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
-    """Record a successful setup (Proxy / Side-load / LumaPlay) in deployment_manifest.json."""
+    """Record a successful setup (ach_core / Proxy / Side-load / LumaPlay) in deployment_manifest.json."""
     key = canonical_game_dir_key(game_dir)
     if not key:
         return {}
     manifest = load_deployment_manifest(manifest_path)
-    entry = {
+    eff_engine = str(engine or ("ach_core" if mode == "ach_core" else ("lumaplay" if mode == "lumaplay" else "legacy_r1_proxy")))
+    entry: Dict[str, Any] = {
         "game_dir": str(Path(game_dir).resolve()),
         "canonical_key": key,
         "exe_dir": str(Path(exe_dir).resolve()) if exe_dir else str(Path(game_dir).resolve()),
         "game_id": str(game_id or ""),
         "mode": str(mode),
+        "engine": eff_engine,
+        "carrier": str(carrier or ""),
         "timestamp": _utc_iso_now(),
         "deployed_files": [str(p) for p in deployed_files],
+        "deployed_artifacts": [dict(a) for a in (deployed_artifacts or [])],
         "renamed_originals": [dict(r) for r in renamed_originals],
         "backups": [asdict(b) for b in backups],
         "created_files": [str(p) for p in created_files],
@@ -1068,9 +1700,12 @@ def rollback_from_manifest_entry(
         return errors
 
     mode = str(entry.get("mode") or "")
-    default_bkp = (
-        get_writable_data_dir() / "deploy_backups" / ("lumaplay" if mode == "lumaplay" else "r1_proxy")
+    default_bkp_sub = (
+        "lumaplay"
+        if mode == "lumaplay"
+        else ("ach_core" if mode == "ach_core" else "r1_proxy")
     )
+    default_bkp = get_writable_data_dir() / "deploy_backups" / default_bkp_sub
     bkp_root_raw = str(entry.get("backup_root") or "").strip()
     try:
         bkp_root = (Path(bkp_root_raw) if bkp_root_raw else default_bkp).resolve()
@@ -1150,7 +1785,9 @@ def rollback_from_manifest_entry(
             bak_check_path = bak_resolved
 
         if mode != "lumaplay" and bak_check_path.is_file() and (
-            is_universal_proxy_dll(bak_check_path) or is_universal_sideload_dll(bak_check_path)
+            is_universal_proxy_dll(bak_check_path)
+            or is_universal_sideload_dll(bak_check_path)
+            or is_ach_core_binary(bak_check_path)
         ):
             continue
         try:
@@ -1207,6 +1844,8 @@ def rollback_from_manifest_entry(
             if res.status != "completed":
                 errors.append(f"Fallback restore failed for {orig_p}: {res.message}")
 
+    manifest_artifacts = entry.get("deployed_artifacts")
+    artifact_list = manifest_artifacts if isinstance(manifest_artifacts, list) else []
     for created_raw in reversed(entry.get("created_files") or []):
         safe_cp, cp_err = _resolve_contained_game_path(
             str(created_raw), game_dir=game_dir, exe_dir=exe_dir
@@ -1215,8 +1854,8 @@ def rollback_from_manifest_entry(
             _warn_reject(f"Blocked out-of-bounds created_files deletion '{created_raw}': {cp_err}")
             continue
         if safe_cp.exists():
-            # Safety invariant: never unlink version.dll unless it is ours
-            if safe_cp.name.lower() == "version.dll" and not is_universal_sideload_dll(safe_cp):
+            # Safety invariant: never unlink version.dll / dinput8.dll / .asi unless Hub-owned
+            if not _can_safely_unlink_created_file(safe_cp, deployed_artifacts=artifact_list):
                 continue
             try:
                 os.chmod(safe_cp, stat.S_IWRITE | stat.S_IREAD)
@@ -1287,6 +1926,17 @@ def plan_ondisk_smart_rollback(
             "such as ASI Loader / ReShade will NOT be restored automatically; check deploy_backups/r1_proxy if you had one)"
         )
 
+    ach_carrier = find_installed_ach_core_carrier(exe_dir)
+    if ach_carrier is not None:
+        ach_label, ach_path = ach_carrier
+        if ach_path not in delete_files:
+            delete_files.append(ach_path)
+            descriptions.append(f"Remove Hub-owned ach_core carrier ({ach_label})")
+        ach_ini = exe_dir / "ach_core.ini"
+        if ach_ini.is_file() and ach_ini not in delete_files:
+            delete_files.append(ach_ini)
+            descriptions.append("Remove ach_core.ini")
+
     if not restore_pairs and not delete_files:
         return None
 
@@ -1339,7 +1989,7 @@ def execute_ondisk_smart_rollback(
     if not errors:
         for del_p in plan.delete_files:
             if del_p.exists():
-                if del_p.name.lower() == "version.dll" and not is_universal_sideload_dll(del_p):
+                if not _can_safely_unlink_created_file(del_p):
                     continue
                 try:
                     os.chmod(del_p, stat.S_IWRITE | stat.S_IREAD)
@@ -1457,6 +2107,8 @@ class QuickPlayPlan:
     cta_text: str
     proxy_ready: bool = False
     sideload_ready: bool = False
+    ach_core_ready: bool = False
+    ach_core_carrier: Optional[str] = None
     luma_ready: bool = False
     ali213_hit: Optional[Tuple[str, List[str]]] = None
     codex_fallback: Optional[Tuple[Path, Optional[Path]]] = None
@@ -1469,11 +2121,62 @@ def resolve_quick_play_plan(
     luma_ready: bool = False,
     proxy_runtime_dir: Optional[Path | str] = None,
     codex_fallback_dir: Optional[Path | str] = None,
+    capture_engine: str = "legacy_r1_proxy",
+    ach_core_carrier: str = "auto",
 ) -> QuickPlayPlan:
     """Single source of truth for Quick Play mode selection and status-bar display."""
     exe_dir = insp.main_exe.parent if insp.main_exe else insp.game_dir
     arch = insp.arch or "?"
     profile = insp.profile or "?"
+    p_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
+
+    installed_ach = find_installed_ach_core_carrier(exe_dir, bundled_proxy_dir=p_dir)
+    ach_core_ready = installed_ach is not None and (exe_dir / "ach_core.ini").is_file()
+    if ach_core_ready and installed_ach is not None:
+        return QuickPlayPlan(
+            action="launch_ach_core",
+            status_line=(
+                f"Mode: ach_core ({installed_ach[0]}) installed -> streams JSONL unlocks to Hub GSE Saves"
+            ),
+            badge_text="  READY • ACH_CORE  ",
+            badge_tone="emerald",
+            cta_text="▶   Play Now (ach_core Ready)",
+            ach_core_ready=True,
+            ach_core_carrier=installed_ach[0],
+            luma_ready=luma_ready,
+        )
+
+    eff_engine = str(capture_engine or "legacy_r1_proxy").strip().lower()
+    if eff_engine in ("auto", "ach_core") and not strict_sig and insp.main_exe is not None:
+        m_ach = match_ach_core_for_exe(insp.main_exe, proxy_dir=p_dir)
+        ach_bin_ok = bool(m_ach.ok and m_ach.source_path is not None and m_ach.source_path.is_file())
+        if ach_bin_ok or eff_engine == "ach_core":
+            try:
+                sel_lbl, _sel_p, _already, conflicts = select_ach_core_carrier(
+                    exe_dir, carrier=ach_core_carrier, bundled_proxy_dir=p_dir
+                )
+            except ValueError:
+                sel_lbl, conflicts = None, ["Invalid carrier setting"]
+            if sel_lbl is not None and ach_bin_ok:
+                return QuickPlayPlan(
+                    action="setup_ach_core",
+                    status_line=(
+                        f"Auto Plan: Will install ach_core via '{sel_lbl}' + live JSONL watcher to GSE Saves"
+                    ),
+                    badge_text="  NEEDS SETUP  ",
+                    badge_tone="sky",
+                    cta_text="▶   Setup & Play Now (Auto)",
+                    ach_core_carrier=sel_lbl,
+                )
+            if eff_engine == "ach_core":
+                detail = "; ".join(conflicts) if conflicts else "missing ach_core binary or carrier conflict"
+                return QuickPlayPlan(
+                    action="block_ach_core_conflict",
+                    status_line=f"BLOCKED: ach_core cannot deploy safely ({detail})",
+                    badge_text="  WARNING • CARRIER CONFLICT  ",
+                    badge_tone="amber",
+                    cta_text="▶   Carrier Conflict",
+                )
 
     loader_candidates = (
         ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")

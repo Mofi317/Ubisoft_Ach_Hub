@@ -1,0 +1,446 @@
+<#
+.SYNOPSIS
+    Clean, reproducible MSVC 2022 (/MT) build and dumpbin verification script for ach_core32.dll and ach_core64.dll.
+
+.DESCRIPTION
+    Compiles x86 (`ach_core32.dll`) and x64 (`ach_core64.dll`) Universal Ubisoft R1 + R2 Achievement Capture Engine DLLs
+    using static C/C++ runtime linking (`/MT`), embeds `VERSIONINFO` metadata via `rc.exe`, keeps all intermediate
+    build outputs strictly under `build\ach_core_obj\<arch>\`, and verifies PE headers, zero external CRT dependencies,
+    and exact `.def` export parity (0 `@` decorated names) via `dumpbin`.
+
+.PARAMETER OutDir
+    Destination directory for compiled `ach_core32.dll` and `ach_core64.dll` (defaults to `..\runtime\proxy`).
+
+.PARAMETER VerifyOnly
+    Skip compilation and run `dumpbin /headers /dependents /exports` verification on existing DLLs.
+#>
+param(
+    [string]$OutDir = "..\runtime\proxy",
+    [switch]$VerifyOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$ScriptDir = $PSScriptRoot
+if (-not $ScriptDir) {
+    $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+}
+$RepoRoot = Split-Path -Parent $ScriptDir
+
+if (-not $PSBoundParameters.ContainsKey("OutDir") -or [string]::IsNullOrWhiteSpace($OutDir)) {
+    $ResolvedOutDir = [System.IO.Path]::GetFullPath((Join-Path $ScriptDir "..\runtime\proxy"))
+} elseif ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $ResolvedOutDir = [System.IO.Path]::GetFullPath($OutDir)
+} else {
+    $ResolvedOutDir = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $OutDir))
+}
+
+function Resolve-VcVarsAll {
+    $vswhereCandidates = @()
+    if (${env:ProgramFiles(x86)}) {
+        $vswhereCandidates += (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe")
+    }
+    if ($env:ProgramFiles) {
+        $vswhereCandidates += (Join-Path $env:ProgramFiles "Microsoft Visual Studio\Installer\vswhere.exe")
+    }
+
+    $installPath = $null
+    foreach ($vw in $vswhereCandidates) {
+        if (Test-Path -LiteralPath $vw) {
+            $detected = & $vw -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($LASTEXITCODE -eq 0 -and $detected) {
+                $first = ($detected | Select-Object -First 1).ToString().Trim()
+                if ($first -and (Test-Path -LiteralPath $first)) {
+                    $installPath = $first
+                    break
+                }
+            }
+        }
+    }
+
+    if (-not $installPath) {
+        $fallback = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+        if (Test-Path -LiteralPath $fallback) {
+            $installPath = $fallback
+        }
+    }
+    if (-not $installPath) {
+        throw "MSVC 2022 Build Tools / Visual Studio with VC.Tools.x86.x64 not found."
+    }
+
+    $vcvars = Join-Path $installPath "VC\Auxiliary\Build\vcvarsall.bat"
+    if (-not (Test-Path -LiteralPath $vcvars)) {
+        throw "vcvarsall.bat not found at: $vcvars"
+    }
+    return $vcvars
+}
+
+function Invoke-IsolatedVcCmd {
+    param(
+        [Parameter(Mandatory = $true)][string]$VcVarsAll,
+        [Parameter(Mandatory = $true)][string]$VcArch,
+        [Parameter(Mandatory = $true)][string]$WorkDir,
+        [Parameter(Mandatory = $true)][string]$TempBatchDir,
+        [Parameter(Mandatory = $true)][string]$StepLabel,
+        [Parameter(Mandatory = $true)][string[]]$Commands
+    )
+
+    New-Item -ItemType Directory -Path $TempBatchDir -Force | Out-Null
+    $batchFile = Join-Path $TempBatchDir ("_run_{0}_{1}.cmd" -f ($StepLabel -replace '[^A-Za-z0-9_]', '_'), $VcArch)
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("@echo off")
+    $lines.Add("setlocal")
+    $lines.Add(("call ""{0}"" {1} >nul" -f $VcVarsAll, $VcArch))
+    $lines.Add("if errorlevel 1 exit /b %errorlevel%")
+    $lines.Add(("cd /d ""{0}""" -f $WorkDir))
+    $lines.Add("if errorlevel 1 exit /b %errorlevel%")
+    foreach ($cmd in $Commands) {
+        $lines.Add($cmd)
+        $lines.Add("if errorlevel 1 exit /b %errorlevel%")
+    }
+    $lines.Add("exit /b 0")
+
+    [System.IO.File]::WriteAllLines($batchFile, $lines, [System.Text.Encoding]::ASCII)
+    try {
+        $output = & cmd.exe /d /c $batchFile 2>&1
+        $exitCode = $LASTEXITCODE
+        return [PSCustomObject]@{
+            ExitCode = $exitCode
+            Output   = @($output | ForEach-Object { $_.ToString() })
+        }
+    } finally {
+        if (Test-Path -LiteralPath $batchFile) {
+            Remove-Item -LiteralPath $batchFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Read-DefExports {
+    param([Parameter(Mandatory = $true)][string]$DefPath)
+
+    if (-not (Test-Path -LiteralPath $DefPath)) {
+        throw ".def file not found: $DefPath"
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($rawLine in [System.IO.File]::ReadAllLines($DefPath)) {
+        $line = $rawLine.Trim()
+        if (-not $line -or $line.StartsWith(";")) { continue }
+        if ($line -match '^(?i)(EXPORTS|LIBRARY\b)') { continue }
+        $semi = $line.IndexOf(';')
+        if ($semi -ge 0) {
+            $line = $line.Substring(0, $semi).Trim()
+        }
+        if (-not $line) { continue }
+        # Support `ExportName` or `ExportName PRIVATE`
+        if ($line -match '^([A-Za-z0-9_?@$]+)(?:\s+PRIVATE)?$') {
+            $list.Add($Matches[1])
+        } else {
+            throw "Unrecognized line in ${DefPath}: '$rawLine'"
+        }
+    }
+    return @($list)
+}
+
+function Parse-DumpbinDependents {
+    param([string[]]$Lines)
+
+    $deps = New-Object System.Collections.Generic.List[string]
+    $inSection = $false
+    foreach ($raw in $Lines) {
+        $trimmed = $raw.Trim()
+        if ($trimmed -match '^Image has the following (?:delay load )?dependencies:$') {
+            $inSection = $true
+            continue
+        }
+        if ($inSection) {
+            if ($trimmed -match '^Summary$' -or $trimmed -match '^Image has the following ') {
+                if ($trimmed -match '^Summary$') {
+                    $inSection = $false
+                }
+                continue
+            }
+            if (-not $trimmed) { continue }
+            $deps.Add($trimmed)
+        }
+    }
+    return @($deps)
+}
+
+function Parse-DumpbinExports {
+    param([string[]]$Lines)
+
+    $exports = New-Object System.Collections.Generic.List[string]
+    $inTable = $false
+    foreach ($raw in $Lines) {
+        $trimmed = $raw.Trim()
+        if (-not $inTable) {
+            if ($trimmed -match '^ordinal\s+hint\s+RVA\s+name$') {
+                $inTable = $true
+            }
+            continue
+        }
+        if (-not $trimmed) { continue }
+        if ($trimmed -match '^Summary$') {
+            break
+        }
+        if ($raw -match '^\s*(\d+)\s+([0-9A-Fa-f]+)\s+([0-9A-Fa-f]{8})\s+(\S+)\s*$') {
+            $exports.Add($Matches[4])
+        } else {
+            throw "Unexpected line in dumpbin /exports table: '$raw'"
+        }
+    }
+    return @($exports)
+}
+
+function Split-MarkedSections {
+    param([string[]]$Lines)
+
+    $sections = @{}
+    $current = ""
+    foreach ($ln in $Lines) {
+        if ($ln -match '^===SECTION:([A-Z_]+)===$') {
+            $current = $Matches[1]
+            $sections[$current] = New-Object System.Collections.Generic.List[string]
+            continue
+        }
+        if ($current -and $sections.ContainsKey($current)) {
+            $sections[$current].Add($ln)
+        }
+    }
+    return $sections
+}
+
+function Assert-NoStrayIntermediates {
+    param([string[]]$ProtectedDirs)
+
+    $forbiddenExts = @(".obj", ".res", ".lib", ".exp", ".pdb", ".ilk")
+    foreach ($dir in $ProtectedDirs) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $strays = @(
+            Get-ChildItem -LiteralPath $dir -File |
+                Where-Object { $forbiddenExts -contains $_.Extension.ToLowerInvariant() }
+        )
+        if ($strays.Count -gt 0) {
+            $names = ($strays | ForEach-Object { $_.FullName }) -join ", "
+            throw "Stray intermediate artifact(s) detected outside build\ach_core_obj: $names"
+        }
+    }
+}
+
+$BuildMatrix = @(
+    [PSCustomObject]@{
+        Arch            = "x86"
+        VcArch          = "x86"
+        ExpectedMachine = "14C"
+        DefRel          = "ach_core\ach_core32.def"
+        DllName         = "ach_core32.dll"
+        LibName         = "ach_core32.lib"
+        FileDescription = "Universal Ubisoft R1/R2 Achievement Capture Engine (x86)"
+        ExtraLinkFlags  = "/SAFESEH"
+        AllowedOsDlls   = @("KERNEL32.dll", "SHELL32.dll")
+    },
+    [PSCustomObject]@{
+        Arch            = "x64"
+        VcArch          = "x64"
+        ExpectedMachine = "8664"
+        DefRel          = "ach_core\ach_core64.def"
+        DllName         = "ach_core64.dll"
+        LibName         = "ach_core64.lib"
+        FileDescription = "Universal Ubisoft R1/R2 Achievement Capture Engine (x64)"
+        ExtraLinkFlags  = "/HIGHENTROPYVA"
+        AllowedOsDlls   = @("KERNEL32.dll", "SHELL32.dll")
+    }
+)
+
+$Sources = @(
+    "ach_core\ach_core_persistence.cpp",
+    "ach_core\ach_core_hooks.cpp",
+    "ach_core\ach_core_main.cpp"
+)
+
+$DisallowedDepRegex = '^(?i)(vcruntime|msvcp|msvcr|ucrtbase|api-ms-win-crt-|libgcc|libstdc\+\+|libwinpthread)'
+
+$VcVarsAll = Resolve-VcVarsAll
+Write-Host "MSVC environment : $VcVarsAll" -ForegroundColor Cyan
+Write-Host "Repository root  : $RepoRoot" -ForegroundColor Cyan
+Write-Host "Output directory : $ResolvedOutDir" -ForegroundColor Cyan
+
+New-Item -ItemType Directory -Path $ResolvedOutDir -Force | Out-Null
+$SummaryRows = New-Object System.Collections.Generic.List[object]
+
+foreach ($item in $BuildMatrix) {
+    $objDir = Join-Path $RepoRoot ("build\ach_core_obj\{0}" -f $item.Arch)
+    New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+
+    $outDll = Join-Path $ResolvedOutDir $item.DllName
+    $resPath = Join-Path $objDir "ach_core_version.res"
+    $libPath = Join-Path $objDir $item.LibName
+    $defFull = Join-Path $RepoRoot $item.DefRel
+    $expectedExports = Read-DefExports -DefPath $defFull
+
+    if (-not $VerifyOnly) {
+        Write-Host ("`n=== Building {0} ({1}) ===" -f $item.DllName, $item.Arch) -ForegroundColor Cyan
+
+        $rcCmd = (
+            'rc.exe /nologo "/DVER_FILE_DESCRIPTION=\"{0}\"" "/DVER_INTERNAL_NAME=\"{1}\"" "/DVER_ORIGINAL_FILENAME=\"{1}\"" /fo "{2}" "ach_core\ach_core_version.rc"' -f
+            $item.FileDescription,
+            $item.DllName,
+            $resPath
+        )
+
+        $clCommands = New-Object System.Collections.Generic.List[string]
+        $objFilesQuoted = New-Object System.Collections.Generic.List[string]
+        foreach ($srcRel in $Sources) {
+            $baseName = [System.IO.Path]::GetFileNameWithoutExtension($srcRel)
+            $objFile = Join-Path $objDir ("{0}.obj" -f $baseName)
+            $clCommands.Add((
+                'cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/Iach_core" "/Fo{0}" "{1}"' -f
+                $objFile,
+                $srcRel
+            ))
+            $objFilesQuoted.Add(('"{0}"' -f $objFile))
+        }
+
+        $extraFlags = if ($item.ExtraLinkFlags) { " " + $item.ExtraLinkFlags } else { "" }
+        $linkCmd = (
+            'link.exe /nologo /DLL "/DEF:{0}" /OPT:REF /OPT:NOICF /DYNAMICBASE /NXCOMPAT{1} "/IMPLIB:{2}" "/OUT:{3}" {4} "{5}" kernel32.lib shell32.lib' -f
+            $item.DefRel,
+            $extraFlags,
+            $libPath,
+            $outDll,
+            ($objFilesQuoted -join " "),
+            $resPath
+        )
+
+        $allCmds = @($rcCmd) + @($clCommands) + @($linkCmd)
+        $buildRes = Invoke-IsolatedVcCmd `
+            -VcVarsAll $VcVarsAll `
+            -VcArch $item.VcArch `
+            -WorkDir $RepoRoot `
+            -TempBatchDir $objDir `
+            -StepLabel ("build_ach_core_{0}" -f $item.Arch) `
+            -Commands $allCmds
+
+        foreach ($ln in $buildRes.Output) {
+            if ($ln.Trim()) {
+                Write-Host ("  " + $ln)
+            }
+        }
+        if ($buildRes.ExitCode -ne 0) {
+            throw ("MSVC build failed for {0} (exit code {1})." -f $item.DllName, $buildRes.ExitCode)
+        }
+        $lnk4197 = @($buildRes.Output | Where-Object { $_ -match 'LNK4197' })
+        if ($lnk4197.Count -gt 0) {
+            throw ("LNK4197 duplicate export warning detected while linking {0}." -f $item.DllName)
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $outDll)) {
+        throw ("Expected output DLL does not exist: {0}" -f $outDll)
+    }
+
+    Write-Host ("`n=== Verifying {0} ({1}) via dumpbin ===" -f $item.DllName, $item.Arch) -ForegroundColor Cyan
+
+    $verifyCmds = @(
+        "echo ===SECTION:HEADERS===",
+        ('dumpbin.exe /nologo /headers "{0}"' -f $outDll),
+        "echo ===SECTION:DEPENDENTS===",
+        ('dumpbin.exe /nologo /dependents "{0}"' -f $outDll),
+        "echo ===SECTION:EXPORTS===",
+        ('dumpbin.exe /nologo /exports "{0}"' -f $outDll)
+    )
+    $verifyRes = Invoke-IsolatedVcCmd `
+        -VcVarsAll $VcVarsAll `
+        -VcArch $item.VcArch `
+        -WorkDir $RepoRoot `
+        -TempBatchDir $objDir `
+        -StepLabel ("verify_ach_core_{0}" -f $item.Arch) `
+        -Commands $verifyCmds
+    if ($verifyRes.ExitCode -ne 0) {
+        throw ("dumpbin verification failed for {0} (exit code {1})." -f $item.DllName, $verifyRes.ExitCode)
+    }
+
+    $sections = Split-MarkedSections -Lines $verifyRes.Output
+    $hdrJoined = (@($sections["HEADERS"]) -join "`n")
+    if ($hdrJoined -notmatch ("(?mi)^\s*{0}\s+machine\b" -f [regex]::Escape($item.ExpectedMachine))) {
+        throw ("Machine architecture mismatch in {0}: expected {1}." -f $item.DllName, $item.ExpectedMachine)
+    }
+    if ($hdrJoined -notmatch '(?mi)^\s*DLL\s*$') {
+        throw ("PE header characteristics for {0} missing DLL flag." -f $item.DllName)
+    }
+    if ($item.Arch -eq "x64" -and $hdrJoined -notmatch '(?mi)High Entropy Virtual Addresses') {
+        throw ("x64 DLL {0} missing /HIGHENTROPYVA characteristic." -f $item.DllName)
+    }
+
+    $dependents = Parse-DumpbinDependents -Lines @($sections["DEPENDENTS"])
+    if ($dependents.Count -eq 0) {
+        throw ("Failed to parse any dependents from dumpbin /dependents for {0}." -f $item.DllName)
+    }
+    $allowedLower = @($item.AllowedOsDlls | ForEach-Object { $_.ToLowerInvariant() })
+    foreach ($dep in $dependents) {
+        if ($dep -match $DisallowedDepRegex) {
+            throw ("Disallowed CRT dependency '{0}' found in {1}!" -f $dep, $item.DllName)
+        }
+        if ($allowedLower -notcontains $dep.ToLowerInvariant()) {
+            throw ("Unexpected non-allowlisted dependency '{0}' found in {1} (allowed: {2})." -f $dep, $item.DllName, ($item.AllowedOsDlls -join ", "))
+        }
+    }
+
+    $actualExports = Parse-DumpbinExports -Lines @($sections["EXPORTS"])
+    $decorated = @($actualExports | Where-Object { $_ -like "*@*" })
+    if ($decorated.Count -gt 0) {
+        throw ("Decorated (@) export(s) detected in {0}: {1}" -f $item.DllName, ($decorated -join ", "))
+    }
+
+    $missingExports = @($expectedExports | Where-Object { $actualExports -notcontains $_ })
+    $extraExports = @($actualExports | Where-Object { $expectedExports -notcontains $_ })
+    if ($missingExports.Count -gt 0 -or $extraExports.Count -gt 0 -or $actualExports.Count -ne $expectedExports.Count) {
+        throw (
+            "Export table mismatch vs {0} in {1} (expected={2}, actual={3}, missing=[{4}], extra=[{5}])." -f
+            $item.DefRel,
+            $item.DllName,
+            $expectedExports.Count,
+            $actualExports.Count,
+            ($missingExports -join ", "),
+            ($extraExports -join ", ")
+        )
+    }
+
+    $fileInfo = Get-Item -LiteralPath $outDll
+    $sha256 = (Get-FileHash -LiteralPath $outDll -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    Write-Host ("  Machine     : {0} ({1}) [OK]" -f $item.ExpectedMachine, $item.Arch) -ForegroundColor Green
+    Write-Host ("  Dependents  : {0} [OK]" -f ($dependents -join ", ")) -ForegroundColor Green
+    Write-Host ("  Exports     : {0} total (InitializeASI + 17 version.dll + 5 dinput8.dll + 4 diag, 0 '@') [OK]" -f $actualExports.Count) -ForegroundColor Green
+    Write-Host ("  Size        : {0} bytes" -f $fileInfo.Length)
+    Write-Host ("  SHA-256     : {0}" -f $sha256)
+
+    $SummaryRows.Add([PSCustomObject]@{
+        Name         = $item.DllName
+        Arch         = $item.Arch
+        Machine      = $item.ExpectedMachine
+        SizeBytes    = $fileInfo.Length
+        SHA256       = $sha256
+        Dependents   = ($dependents -join ", ")
+        TotalExports = $actualExports.Count
+    })
+}
+
+Assert-NoStrayIntermediates -ProtectedDirs @($ScriptDir, $ResolvedOutDir)
+
+Write-Host "`n=== ach_core MSVC /MT Build & dumpbin Verification Summary ===" -ForegroundColor Green
+foreach ($row in $SummaryRows) {
+    Write-Host (
+        "  {0,-16} | {1} ({2}) | {3,7} B | Exports={4} | Deps=[{5}] | SHA256={6}" -f
+        $row.Name,
+        $row.Arch,
+        $row.Machine,
+        $row.SizeBytes,
+        $row.TotalExports,
+        $row.Dependents,
+        $row.SHA256
+    )
+}
+exit 0

@@ -62,6 +62,7 @@ from adapters import (  # noqa: E402
     BaseAdapter,
     GoldbergR2Adapter,
     LumaPlayAdapter,
+    AchCoreEventsAdapter,
     MiniUplayR1Adapter,
     RuneUplayAdapter,
     UbisoftSpoolAdapter,
@@ -77,7 +78,7 @@ from core.atomic_io import (  # noqa: E402
     atomic_write_text,
     quarantine_corrupt_file,
 )
-from core.diagnostics import export_diagnostic_bundle  # noqa: E402
+from core.diagnostics import export_diagnostic_bundle, parse_uplay_ach_debug_log  # noqa: E402
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -89,6 +90,8 @@ from core.app_logger import (  # noqa: E402
 )
 from core.config import (  # noqa: E402
     DEFAULT_UBISOFT_CACHE_PATH,
+    VALID_ACH_CORE_CARRIERS,
+    VALID_CAPTURE_ENGINES,
     ConfigManager,
     HubConfig,
     RegisteredGameProfile,
@@ -129,9 +132,11 @@ from core.pe_detector import (  # noqa: E402
 from core.proxy_deployer import (  # noqa: E402
     DEFAULT_PROXY_RUNTIME_DIR,
     ProxyDeploymentReport,
+    deploy_ach_core,
     deploy_r1_proxy,
     detect_ali213_in_inspection,
     execute_ondisk_smart_rollback,
+    find_installed_ach_core_carrier,
     is_universal_proxy_dll,
     is_universal_sideload_dll,
     parse_proxy_log,
@@ -278,6 +283,7 @@ THEME = {
 
 ADAPTER_OPTIONS = (
     "Mini_Uplay_API_Emu (R1)",
+    "ach_core Universal Hook (JSONL)",
     "LumaPlay (R1)",
     "Goldberg Uplay R2",
     "Official Ubisoft Connect (.spool)",
@@ -770,6 +776,8 @@ class UbisoftAchHubGUI:
         self._runtime_settings: Dict[str, Any] = {
             "gse_root": str(default_gse_saves_root()),
             "mirror_goldberg": bool(self.config.mirror_goldberg),
+            "capture_engine": self.config.capture_engine,
+            "ach_core_carrier": self.config.ach_core_carrier,
             "dry_run": False,
             "selected_adapter": ADAPTER_OPTIONS[0],
             "log_override": "",
@@ -838,11 +846,15 @@ class UbisoftAchHubGUI:
         self.ubi_cache_override_var = tk.StringVar(value=self.config.ubisoft_cache_path)
         self.tray_autowatch_var = tk.BooleanVar(value=self.config.tray_autowatch_enabled)
         self.mirror_goldberg_var = tk.BooleanVar(value=self.config.mirror_goldberg)
+        self.capture_engine_var = tk.StringVar(value=self.config.capture_engine)
+        self.ach_core_carrier_var = tk.StringVar(value=self.config.ach_core_carrier)
 
         # Keep thread-safe runtime settings snapshot synchronized from main UI thread
         for _var in (
             self.gse_root_var,
             self.mirror_goldberg_var,
+            self.capture_engine_var,
+            self.ach_core_carrier_var,
             self.dry_run_var,
             self.selected_adapter_var,
             self.log_override_var,
@@ -939,6 +951,8 @@ class UbisoftAchHubGUI:
         snapshot = {
             "gse_root": self.gse_root_var.get().strip() or str(default_gse_saves_root()),
             "mirror_goldberg": bool(self.mirror_goldberg_var.get()),
+            "capture_engine": self.capture_engine_var.get().strip() or "auto",
+            "ach_core_carrier": self.ach_core_carrier_var.get().strip() or "auto",
             "dry_run": bool(self.dry_run_var.get()),
             "selected_adapter": self.selected_adapter_var.get() or ADAPTER_OPTIONS[0],
             "log_override": self.log_override_var.get().strip(),
@@ -1115,6 +1129,12 @@ class UbisoftAchHubGUI:
         log_override = snap["log_override"]
         log_path = Path(log_override) if log_override else None
 
+        if choice in ("ach_core Universal Hook (JSONL)", "ach_core_events", "ach_core"):
+            return AchCoreEventsAdapter(
+                events_path=log_path,
+                mappings_dir=self.mappings_dir,
+                on_log=self._log_threadsafe,
+            )
         if choice == "LumaPlay (R1)":
             return LumaPlayAdapter(mappings_dir=self.mappings_dir, on_log=self._log_threadsafe)
         if choice == "Goldberg Uplay R2":
@@ -1586,6 +1606,9 @@ class UbisoftAchHubGUI:
                 border_color=THEME["border_strong"],
                 font=("Segoe UI", 12),
             )
+            ctk.CTkButton(r3, text="Install ach_core", command=self._one_click_setup_ach_core, **sec_style).pack(
+                side="left", padx=(0, 8)
+            )
             ctk.CTkButton(r3, text="Install Light Proxy", command=self._one_click_setup_r1_proxy, **sec_style).pack(
                 side="left", padx=(0, 8)
             )
@@ -1616,6 +1639,7 @@ class UbisoftAchHubGUI:
                 font=("Segoe UI", 12, "bold"),
             ).pack(side="right")
         else:
+            Button(r3, text="Install ach_core", command=self._one_click_setup_ach_core).pack(side="left", padx=(0, 8))
             Button(r3, text="Install Light Proxy", command=self._one_click_setup_r1_proxy).pack(side="left", padx=(0, 8))
             Button(r3, text="Install LumaPlay", command=self._one_click_setup_lumaplay).pack(side="left", padx=(0, 8))
             Button(r3, text="Check Game Log", command=self._check_lumaplay_log).pack(side="left", padx=(0, 8))
@@ -1723,7 +1747,13 @@ class UbisoftAchHubGUI:
 
         strict_sig = bool(insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES)
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
-        plan = resolve_quick_play_plan(insp, strict_sig=strict_sig, luma_ready=luma_ready)
+        plan = resolve_quick_play_plan(
+            insp,
+            strict_sig=strict_sig,
+            luma_ready=luma_ready,
+            capture_engine=self.capture_engine_var.get(),
+            ach_core_carrier=self.ach_core_carrier_var.get(),
+        )
 
         status_line = plan.status_line
         badge_text = plan.badge_text
@@ -1837,7 +1867,45 @@ class UbisoftAchHubGUI:
         exe_dir = insp.main_exe.parent
         strict_sig = insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES
         luma_ready, _lp_exe, _reason = self._is_lumaplay_ready_in_folder(gdir)
-        plan = resolve_quick_play_plan(insp, strict_sig=strict_sig, luma_ready=luma_ready)
+        plan = resolve_quick_play_plan(
+            insp,
+            strict_sig=strict_sig,
+            luma_ready=luma_ready,
+            capture_engine=self.capture_engine_var.get(),
+            ach_core_carrier=self.ach_core_carrier_var.get(),
+        )
+
+        if plan.action == "block_ach_core_conflict":
+            self._log_threadsafe(f"[Quick Play] {plan.status_line}")
+            messagebox.showwarning("ach_core Carrier Conflict", plan.status_line)
+            self._refresh_quick_play_status()
+            return
+
+        if plan.action in ("setup_ach_core", "launch_ach_core"):
+            if plan.action == "setup_ach_core":
+                rep_ach = self._one_click_setup_ach_core(silent_success=True)
+                if rep_ach is None or rep_ach.dry_run:
+                    self._refresh_quick_play_status()
+                    return
+            self.selected_adapter_var.set("ach_core Universal Hook (JSONL)")
+            self._sync_existing()
+            if not (self._watch_thread and self._watch_thread.is_alive()):
+                self._start_watcher()
+            try:
+                pre_log_state = snapshot_proxy_log_state(exe_dir)
+                proc = self._launch_executable(insp.main_exe, exe_dir)
+                carrier_tag = plan.ach_core_carrier or "auto"
+                self._log_threadsafe(
+                    f"[Quick Play] Launched {insp.main_exe.name} via ach_core ({carrier_tag}) "
+                    f"+ Live JSONL Watcher -> GSE Saves"
+                )
+                self._start_proxy_launch_monitor(
+                    proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                )
+            except OSError as exc:
+                messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
+            self._refresh_quick_play_status()
+            return
 
         if plan.action == "block_ali213_behind_proxy":
             ali_name, ali_hits = plan.ali213_hit or ("uplay_r1_orig64.dll", ["ALI213 signature"])
@@ -2026,6 +2094,11 @@ class UbisoftAchHubGUI:
             row_luma,
             text="1-Click Setup LumaPlay",
             command=self._one_click_setup_lumaplay,
+        ).pack(side="left", padx=(0, 6))
+        Button(
+            row_luma,
+            text="1-Click ach_core",
+            command=self._one_click_setup_ach_core,
         ).pack(side="left", padx=(0, 6))
         Button(
             row_luma,
@@ -2376,6 +2449,23 @@ class UbisoftAchHubGUI:
             command=self._persist_settings,
         ).pack(side="left")
 
+        r3_eng = Frame(cfg_frame, fg_color="transparent") if HAS_CTK else Frame(cfg_frame)
+        r3_eng.pack(fill="x", padx=10, pady=4)
+        Label(r3_eng, text="Capture Engine:").pack(side="left", padx=(0, 8))
+        self._make_option_menu(
+            r3_eng,
+            self.capture_engine_var,
+            list(VALID_CAPTURE_ENGINES),
+            command=lambda _v: self._on_capture_settings_changed(),
+        ).pack(side="left", padx=(0, 18))
+        Label(r3_eng, text="ach_core Carrier:").pack(side="left", padx=(0, 8))
+        self._make_option_menu(
+            r3_eng,
+            self.ach_core_carrier_var,
+            list(VALID_ACH_CORE_CARRIERS),
+            command=lambda _v: self._on_capture_settings_changed(),
+        ).pack(side="left")
+
         r4 = Frame(cfg_frame, fg_color="transparent") if HAS_CTK else Frame(cfg_frame)
         r4.pack(fill="x", padx=10, pady=(4, 10))
         Button(r4, text="Save Settings", command=self._persist_settings).pack(side="left")
@@ -2515,6 +2605,57 @@ class UbisoftAchHubGUI:
         if launcher.is_file() and lp_dll.is_file() and ini_file.is_file() and loader_ok and ubi_ok:
             return True, launcher, None
         return False, launcher if launcher.is_file() else None, "LumaPlay files incomplete or cracked loader detected."
+
+    def _one_click_setup_ach_core(self, *, silent_success: bool = False) -> Optional[ProxyDeploymentReport]:
+        raw_dir = self.game_dir_var.get().strip()
+        if not raw_dir or not Path(raw_dir).is_dir():
+            messagebox.showinfo("1-Click ach_core Setup", "Please select a valid game folder first.")
+            return None
+
+        game = self._current_game()
+        dry = bool(self.dry_run_var.get())
+        carrier_pref = self.ach_core_carrier_var.get().strip() or "auto"
+        gdir = Path(raw_dir)
+        resolved_exe = self._resolve_main_exe_for_game(gdir)
+
+        report = deploy_ach_core(
+            game=game,
+            game_dir=gdir,
+            carrier=carrier_pref,
+            main_exe=resolved_exe,
+            standalone=False,
+            write_gse=False,
+            write_goldberg=False,
+            dry_run=dry,
+            on_log=self._log_threadsafe,
+        )
+        if not report.ok:
+            err_text = "\n".join(f"- {e}" for e in report.errors)
+            self._log_threadsafe(f"[ach_core Setup] FAILED:\n{err_text}")
+            messagebox.showerror("ach_core Setup Failed", err_text)
+            return None
+
+        self._last_proxy_deploy = report
+        self._last_lumaplay_deploy = None
+        self.selected_adapter_var.set("ach_core Universal Hook (JSONL)")
+        for warn in report.warnings:
+            self._log_threadsafe(f"[ach_core Setup] Note: {warn}")
+
+        mirror_gb = bool(self.mirror_goldberg_var.get())
+        summary = (
+            f"Game: {game['name']}\n"
+            f"Arch / Profile: {report.arch} / {report.inspection.profile}\n"
+            f"Engine / Carrier: ach_core ({report.carrier})\n"
+            f"Carrier Path: {report.target_loader_path}\n"
+            f"Config INI: {report.ini_path} (WriteGSE=0, WriteGoldberg=0 -> single-writer Hub JSONL pipeline)\n"
+            f"Hub Output: GSE Saves{' + Goldberg SteamEmu Saves' if mirror_gb else ''}\n"
+            f"Mode: {'DRY RUN (no files changed)' if dry else 'APPLIED'}"
+        )
+        self._log_threadsafe(f"[ach_core Setup] Ready ({report.carrier}) -> launch {report.game_exe}")
+        if not silent_success:
+            messagebox.showinfo("ach_core Setup Complete", summary)
+        self._refresh_quick_play_status()
+        return report
 
     def _one_click_setup_r1_proxy(self, *, silent_success: bool = False) -> Optional[ProxyDeploymentReport]:
         raw_dir = self.game_dir_var.get().strip()
@@ -2900,8 +3041,43 @@ class UbisoftAchHubGUI:
         insp = inspect_game_folder(game_dir, main_exe=self._resolve_main_exe_for_game(game_dir))
         base_dir = insp.main_exe.parent if insp.main_exe else game_dir
 
-        # 1. Check Light Proxy log (uplay_ach_debug.log) first if proxy is installed or log exists
+        # 1. Check ach_core / Light Proxy log (uplay_ach_debug.log) first if installed or log exists
         proxy_log_path = base_dir / "uplay_ach_debug.log"
+        ach_carrier = find_installed_ach_core_carrier(base_dir)
+        dbg_summary = parse_uplay_ach_debug_log(proxy_log_path) if proxy_log_path.is_file() else None
+        if ach_carrier is not None or (dbg_summary is not None and dbg_summary.engine == "ach_core"):
+            ds = dbg_summary or parse_uplay_ach_debug_log(proxy_log_path)
+            carrier_disp = ds.carrier_dll or (ach_carrier[0] if ach_carrier else "-")
+            hooks_disp = ", ".join(ds.hooked_modules) if ds.hooked_modules else "none recorded yet"
+            lines = [
+                f"Mode: ach_core Universal Engine (v{ds.engine_version} / {ds.arch or insp.arch or '?'})",
+                f"Log: {proxy_log_path}",
+                f"Healthy: {ds.healthy}",
+                f"Carrier DLL: {carrier_disp}  |  Exe: {ds.exe_name or (insp.main_exe.name if insp.main_exe else '-')}",
+                f"Hooked Target Modules: {hooks_disp}",
+                f"SteamAppId: {ds.steam_appid or '-'}  |  WriteGSE: {ds.write_gse}  |  WriteGoldberg: {ds.write_goldberg}",
+                f"Captured Unlocks Logged: {ds.captured_unlock_count}",
+            ]
+            if ds.product_id:
+                lines.append(f"Observed Runtime ProductId: {ds.product_id}")
+            if ds.unlocked_keys:
+                lines.extend(f"  ✓ {k}" for k in ds.unlocked_keys[-10:])
+            if ds.warnings:
+                lines.append("Warnings / Notices:")
+                lines.extend(f"  - {w}" for w in ds.warnings[-8:])
+            if ds.errors:
+                lines.append("Errors:")
+                lines.extend(f"  - {err}" for err in ds.errors[-8:])
+            if not ds.exists:
+                lines.append("Note: uplay_ach_debug.log not created yet — launch the game once to initialize ach_core.")
+            msg = "\n".join(lines)
+            self._log_threadsafe(f"[Check Game Log — ach_core]\n{msg}")
+            if ds.healthy:
+                messagebox.showinfo("Game Log (ach_core) — Healthy", msg)
+            else:
+                messagebox.showwarning("Game Log (ach_core) — Notice", msg)
+            return
+
         loader_candidates = (
             ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
             if insp.arch == "x64"
@@ -3626,11 +3802,17 @@ class UbisoftAchHubGUI:
         if chosen:
             self.ubi_cache_override_var.set(chosen)
 
+    def _on_capture_settings_changed(self) -> None:
+        self._persist_settings()
+        self._refresh_quick_play_status()
+
     def _persist_settings(self) -> None:
         self.config.steam_api_key = self.steam_api_key_var.get().strip()
         self.config.ubisoft_cache_path = self.ubi_cache_override_var.get().strip()
         self.config.mirror_goldberg = bool(self.mirror_goldberg_var.get())
         self.config.tray_autowatch_enabled = bool(self.tray_autowatch_var.get())
+        self.config.capture_engine = self.capture_engine_var.get().strip() or "auto"
+        self.config.ach_core_carrier = self.ach_core_carrier_var.get().strip() or "auto"
         saved = self.config_manager.save(self.config)
         self._log_threadsafe(f"[Settings] Saved configuration -> {saved.name}")
 
