@@ -630,3 +630,63 @@ class ProcessGroupTracker:
         active = sorted(self.active_keys)
         self._states.clear()
         return active
+
+
+# LumaPlay may exit a while before the game process shows up, so be more patient than the tray.
+LAUNCH_SESSION_EXIT_GRACE_SECONDS = 30.0
+LAUNCH_SESSION_START_TIMEOUT_SECONDS = 90.0
+
+
+def monitor_launch_session(
+    game_exe: str,
+    watch_exes: Iterable[str],
+    process_lister: Callable[[], Set[str]],
+    stop_event: threading.Event,
+    on_log: Callable[[str], None],
+    *,
+    poll_interval: float = 2.0,
+    exit_grace_seconds: float = LAUNCH_SESSION_EXIT_GRACE_SECONDS,
+    start_timeout_seconds: float = LAUNCH_SESSION_START_TIMEOUT_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    wait: Optional[Callable[[float], bool]] = None,
+) -> str:
+    """Follow a Quick Play launch (`LumaPlay_x64.exe` -> `Watch_Dogs.exe`) until it really ends.
+
+    Returns `"exited"` once the whole process group is gone for the grace period,
+    `"not_started"` if nothing of the group ever appeared, or `"stopped"`.
+    """
+    key = "quick_play"
+    game_low = str(game_exe).strip().lower()
+    groups = {key: expand_exe_group([game_exe, *watch_exes])}
+    tracker = ProcessGroupTracker(exit_grace_seconds=exit_grace_seconds, clock=clock)
+    wait_fn = wait or stop_event.wait
+    started_at = clock()
+    game_seen = False
+    warned = False
+
+    while not stop_event.is_set():
+        try:
+            running = process_lister()
+        except Exception as exc:
+            on_log(f"[Quick Play Watch] Process check failed: {exc}")
+            wait_fn(poll_interval)
+            continue
+        update = tracker.update(groups, running)
+        for note in update.notes:
+            on_log(f"[Quick Play Watch] {note}")
+        if not game_seen and game_low in tracker.running_exes(key):
+            game_seen = True
+            on_log(f"[Quick Play Watch] Game process '{game_exe}' is running.")
+        if update.exited:
+            if not game_seen:
+                on_log(f"[Quick Play Watch] WARNING: launcher closed but '{game_exe}' never started.")
+            return "exited"
+        if not game_seen and clock() - started_at >= start_timeout_seconds:
+            if key not in tracker.active_keys:
+                on_log(f"[Quick Play Watch] WARNING: '{game_exe}' did not start.")
+                return "not_started"
+            if not warned:
+                warned = True
+                on_log(f"[Quick Play Watch] WARNING: launcher is running but '{game_exe}' has not started yet.")
+        wait_fn(poll_interval)
+    return "stopped"

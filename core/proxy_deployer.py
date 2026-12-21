@@ -2216,6 +2216,34 @@ class QuickPlayPlan:
     aw_next_warning: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class QuickPlayLaunch:
+    """What Quick Play starts, as opposed to `game_exe`, which is the deploy target."""
+
+    exe: Path
+    cwd: Path
+    game_exe: Path
+    via_lumaplay: bool = False
+
+    @property
+    def watch_exes(self) -> Tuple[str, ...]:
+        """Process names of the session: the real game first, then its launcher."""
+        return tuple(dict.fromkeys((self.game_exe.name, self.exe.name)))
+
+
+def resolve_quick_play_launch(
+    game_exe: Path | str,
+    *,
+    luma_launcher: Optional[Path | str] = None,
+) -> QuickPlayLaunch:
+    """Launch through a ready `LumaPlay_x64/x86.exe` if given, else start the game directly."""
+    game = Path(game_exe)
+    exe = Path(luma_launcher) if luma_launcher is not None else game
+    return QuickPlayLaunch(
+        exe=exe, cwd=exe.parent, game_exe=game, via_lumaplay=luma_launcher is not None
+    )
+
+
 def resolve_quick_play_plan(
     insp: GameFolderInspection,
     *,
@@ -2274,6 +2302,7 @@ def _resolve_quick_play_plan_impl(
             action="launch_ach_core",
             status_line=(
                 f"Mode: ach_core ({installed_ach[0]}) installed -> streams JSONL unlocks to Hub GSE Saves"
+                + (" (launches via LumaPlay)" if luma_ready else "")
             ),
             badge_text="  READY • ACH_CORE  ",
             badge_tone="emerald",

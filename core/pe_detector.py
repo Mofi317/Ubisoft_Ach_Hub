@@ -154,6 +154,8 @@ _IGNORED_EXE_SUBSTRINGS = (
     "injector",
     "quicksfv",
 )
+# Helper EXEs matched by prefix only, so a game merely containing the word is not skipped.
+_IGNORED_EXE_PREFIXES = ("verify", "unins", "lumaplay", "checksum")
 
 # Non-game support/redist subdirectories skipped during EXE and loader scanning
 _IGNORED_SCAN_DIRS = frozenset(
@@ -1242,7 +1244,59 @@ def validate_ubiapi_dll(
 
 def _is_ignored_helper_exe(exe_path: Path) -> bool:
     lower = exe_path.name.lower()
-    return any(token.lower() in lower for token in _IGNORED_EXE_SUBSTRINGS)
+    return lower.startswith(_IGNORED_EXE_PREFIXES) or any(
+        token.lower() in lower for token in _IGNORED_EXE_SUBSTRINGS
+    )
+
+
+def _is_in_helper_dir(exe_path: Path, game_dir: Path) -> bool:
+    """True for EXEs below a `_Name` folder (repack extras such as `_LumaPlay`, `_Verify`)."""
+    try:
+        parents = exe_path.relative_to(game_dir).parts[:-1]
+    except ValueError:
+        return False
+    return any(part.startswith("_") for part in parents)
+
+
+def _local_dll_imports_ubisoft_loader(exe_path: Path) -> bool:
+    """True if a DLL next to the EXE that it imports pulls in a Ubisoft loader.
+
+    Covers thin EXEs whose engine DLL owns the imports (`Watch_Dogs.exe` -> `Disrupt_b64.dll`).
+    """
+    pe = parse_pe(exe_path)
+    if not pe.is_pe:
+        return False
+    try:
+        local = {p.name.lower(): p for p in exe_path.parent.iterdir() if p.suffix.lower() == ".dll"}
+    except OSError:
+        return False
+    names = dict.fromkeys(name for name, _kind in _pe_import_names(pe))
+    for name in names:
+        dll = local.get(name)
+        if dll is None or name in ALL_UBISOFT_LOADER_NAMES:
+            continue
+        rep = inspect_exe_imports(dll)
+        if rep.is_valid_pe and rep.arch == pe.arch and rep.imported_loaders:
+            return True
+    return False
+
+
+def resolve_known_game_exe(game_dir: Path | str, exe_name: str) -> Optional[Path]:
+    """Find a games_db executable (or its `_d3d11` variant) in the usual binary folders."""
+    known = str(exe_name or "").strip()
+    if not known:
+        return None
+    root = Path(game_dir)
+    candidates = (f"{Path(known).stem}_d3d11.exe".lower(), known.lower())
+    for folder in (root, root / "bin", root / "bin_plus", root / "src" / "SYSTEM"):
+        try:
+            by_lower = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+        except OSError:
+            continue
+        for cand in candidates:
+            if cand in by_lower:
+                return by_lower[cand]
+    return None
 
 
 def _iter_files_bounded(root: Path, suffix: str, max_depth: int = 3) -> List[Path]:
@@ -1273,7 +1327,7 @@ def _select_main_game_exe(game_dir: Path) -> Tuple[Optional[Path], Optional[ExeI
     if not candidates:
         return None, None
 
-    best_score: Tuple[int, int, int, int] = (-1, -1, -1, -1)
+    best_score: Optional[Tuple[int, int, int, int, int]] = None
     best_exe: Optional[Path] = None
     best_report: Optional[ExeImportReport] = None
 
@@ -1283,7 +1337,11 @@ def _select_main_game_exe(game_dir: Path) -> Tuple[Optional[Path], Optional[ExeI
         report = inspect_exe_imports(exe)
         if not report.is_valid_pe:
             continue
-        has_ubisoft_loader = 1 if report.imported_loaders else 0
+        if report.imported_loaders:
+            loader_rank = 2
+        else:
+            loader_rank = 1 if _local_dll_imports_ubisoft_loader(exe) else 0
+        in_game_dir = 0 if _is_in_helper_dir(exe, game_dir) else 1
         has_known_profile = 1 if report.profile not in (PROFILE_NONE, PROFILE_R1_UNKNOWN) else 0
         try:
             rel_depth = len(exe.relative_to(game_dir).parts)
@@ -1293,8 +1351,8 @@ def _select_main_game_exe(game_dir: Path) -> Tuple[Optional[Path], Optional[ExeI
             size = exe.stat().st_size
         except OSError:
             size = 0
-        score = (has_ubisoft_loader, has_known_profile, -rel_depth, size)
-        if score > best_score:
+        score = (loader_rank, in_game_dir, has_known_profile, -rel_depth, size)
+        if best_score is None or score > best_score:
             best_score = score
             best_exe = exe
             best_report = report

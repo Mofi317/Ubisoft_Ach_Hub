@@ -29,7 +29,7 @@ from core.atomic_io import replace_with_retry
 from core.detector import STRICT_DLL_SIGNATURE_EXES
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
-from core.pe_detector import inspect_game_folder, is_ach_core_binary
+from core.pe_detector import inspect_game_folder, is_ach_core_binary, resolve_known_game_exe
 from core.proxy_deployer import (
     canonical_game_dir_key,
     get_default_deployment_manifest_path,
@@ -608,7 +608,10 @@ def export_diagnostic_bundle(
     eff_gb_root = Path(goldberg_saves_root) if goldberg_saves_root is not None else _default_goldberg_saves_root()
 
     gdir = Path(game_dir) if game_dir is not None and str(game_dir).strip() else None
-    insp = inspect_game_folder(gdir) if (gdir is not None and gdir.is_dir()) else None
+    insp = None
+    if gdir is not None and gdir.is_dir():
+        known_exe = resolve_known_game_exe(gdir, str((game_entry or {}).get("exe") or ""))
+        insp = inspect_game_folder(gdir, main_exe=known_exe)
     exe_dir = insp.main_exe.parent if (insp and insp.main_exe) else gdir
 
     debug_log_path: Optional[Path] = None

@@ -129,6 +129,7 @@ from core.pe_detector import (  # noqa: E402
     GameFolderInspection,
     can_sideload_version_iat_hook,
     inspect_game_folder,
+    resolve_known_game_exe,
     validate_ubiapi_dll,
 )
 from core.proxy_deployer import (  # noqa: E402
@@ -142,8 +143,10 @@ from core.proxy_deployer import (  # noqa: E402
     is_universal_proxy_dll,
     is_universal_sideload_dll,
     parse_proxy_log,
+    QuickPlayLaunch,
     record_deployment_in_manifest,
     remove_deployment_manifest_entry,
+    resolve_quick_play_launch,
     resolve_quick_play_plan,
     resolve_rollback_target,
     rollback_from_manifest_entry,
@@ -167,7 +170,8 @@ from core.schema_fetcher import (  # noqa: E402
     read_ubisoft_cache,
     save_profile_to_games_db,
 )
-from core.tray_service import TrayAutoWatchService  # noqa: E402
+from core.tray_service import TrayAutoWatchService, list_running_process_names  # noqa: E402
+from core.watch_runtime import monitor_launch_session  # noqa: E402
 
 try:
     import customtkinter as ctk  # type: ignore[import-not-found]
@@ -1694,24 +1698,7 @@ class UbisoftAchHubGUI:
         game = self._current_game() if self.games else None
         if not game:
             return None
-        known_exe = str(game.get("exe", "") or "").strip()
-        if not known_exe:
-            return None
-        stem = Path(known_exe).stem
-        candidates = [f"{stem}_d3d11.exe", known_exe]
-        search_dirs = [game_dir, game_dir / "bin", game_dir / "bin_plus", game_dir / "src" / "SYSTEM"]
-        for sdir in search_dirs:
-            if not sdir.is_dir():
-                continue
-            try:
-                by_lower = {p.name.lower(): p for p in sdir.iterdir() if p.is_file()}
-            except OSError:
-                continue
-            for cand in candidates:
-                hit = by_lower.get(cand.lower())
-                if hit is not None:
-                    return hit
-        return None
+        return resolve_known_game_exe(game_dir, str(game.get("exe", "") or ""))
 
     def _refresh_quick_play_status(self) -> None:
         if not hasattr(self, "quick_status_label"):
@@ -1869,6 +1856,55 @@ class UbisoftAchHubGUI:
         thread.start()
         return thread
 
+    # Stop event of the running Quick Play process monitor, if any.
+    _launch_session_stop: Optional[threading.Event] = None
+
+    def _restart_watcher(self) -> None:
+        """Start the live watcher with the current adapter, replacing one that is still running."""
+        if self._watch_thread and self._watch_thread.is_alive():
+            self._stop_watcher()
+        self._start_watcher()
+
+    def _stop_launch_session(self) -> None:
+        if self._launch_session_stop is not None:
+            self._launch_session_stop.set()
+            self._launch_session_stop = None
+
+    def _start_launch_session(self, launch: QuickPlayLaunch) -> threading.Thread:
+        """Track the game together with its launcher; stop the live watcher only when both are gone."""
+        self._stop_launch_session()
+        session_stop = threading.Event()
+        self._launch_session_stop = session_stop
+        watcher_stop = getattr(self, "_watch_stop_event", None)
+        game = self._current_game()
+        adapter_name = self.selected_adapter_var.get()
+        raw_dir = self.game_dir_var.get().strip()
+        game_dir = Path(raw_dir) if raw_dir else None
+
+        def _worker() -> None:
+            outcome = monitor_launch_session(
+                launch.game_exe.name,
+                launch.watch_exes,
+                list_running_process_names,
+                session_stop,
+                self._log_threadsafe,
+            )
+            if outcome != "exited" or session_stop.is_set():
+                return
+            if watcher_stop is not None:
+                watcher_stop.set()
+            try:
+                self._build_adapter(adapter_name).sync_existing(
+                    game, self._build_writer(), game_dir=game_dir
+                )
+            except Exception as exc:
+                self._log_threadsafe(f"[Quick Play Watch] Final sync failed: {exc}")
+            self._log_threadsafe("[Quick Play Watch] Game closed; final sync done, watcher stopped.")
+
+        thread = threading.Thread(target=_worker, name="QuickPlaySession", daemon=True)
+        thread.start()
+        return thread
+
     def _quick_setup_and_play(self) -> None:
         raw_dir = self.game_dir_var.get().strip()
         if not raw_dir or not Path(raw_dir).is_dir():
@@ -1915,21 +1951,26 @@ class UbisoftAchHubGUI:
                     return
             self.selected_adapter_var.set("ach_core Universal Hook (JSONL)")
             self._sync_existing()
-            if not (self._watch_thread and self._watch_thread.is_alive()):
-                self._start_watcher()
+            self._restart_watcher()
+            launch = resolve_quick_play_launch(
+                insp.main_exe, luma_launcher=_lp_exe if luma_ready else None
+            )
             try:
                 pre_log_state = snapshot_proxy_log_state(exe_dir)
-                proc = self._launch_executable(insp.main_exe, exe_dir)
+                proc = self._launch_executable(launch.exe, launch.cwd)
                 carrier_tag = plan.ach_core_carrier or "auto"
                 self._log_threadsafe(
-                    f"[Quick Play] Launched {insp.main_exe.name} via ach_core ({carrier_tag}) "
-                    f"+ Live JSONL Watcher -> GSE Saves"
+                    f"[Quick Play] Launched {launch.exe.name} (game: {insp.main_exe.name}) "
+                    f"via ach_core ({carrier_tag}) + Live JSONL Watcher -> GSE Saves"
                 )
-                self._start_proxy_launch_monitor(
-                    proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
-                )
+                self._start_launch_session(launch)
+                # LumaPlay may exit right after starting the game; that is not an early game exit.
+                if not launch.via_lumaplay:
+                    self._start_proxy_launch_monitor(
+                        proc, insp.main_exe, exe_dir, pre_launch_log_state=pre_log_state
+                    )
             except OSError as exc:
-                messagebox.showerror("Launch Failed", f"Could not launch {insp.main_exe}:\n{exc}")
+                messagebox.showerror("Launch Failed", f"Could not launch {launch.exe}:\n{exc}")
             self._refresh_quick_play_status()
             return
 
@@ -2920,11 +2961,14 @@ class UbisoftAchHubGUI:
         # Ensure adapter is LumaPlay (R1), sync existing unlocks to GSE Saves, and start live watcher
         self.selected_adapter_var.set("LumaPlay (R1)")
         self._sync_existing()
-        if not (self._watch_thread and self._watch_thread.is_alive()):
-            self._start_watcher()
+        self._restart_watcher()
 
+        launch = resolve_quick_play_launch(
+            pre_insp.main_exe or launcher_path, luma_launcher=launcher_path
+        )
         try:
-            self._launch_executable(launcher_path, launcher_path.parent)
+            self._launch_executable(launch.exe, launch.cwd)
+            self._start_launch_session(launch)
             self._log_threadsafe(
                 f"[Play via LumaPlay] Launched {launcher_path.name} (Live Watcher -> {self.gse_root_var.get()})"
             )
@@ -3233,6 +3277,7 @@ class UbisoftAchHubGUI:
         self._watch_thread.start()
 
     def _stop_watcher(self) -> None:
+        self._stop_launch_session()
         stop_ev = self._watch_stop_event
         self._watch_stop_event = None
         if stop_ev is not None:
