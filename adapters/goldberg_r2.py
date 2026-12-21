@@ -61,12 +61,16 @@ class GoldbergR2Adapter(BaseAdapter):
         self._log_offsets: Dict[Path, int] = {}
         self._warned_large_logs: Set[Path] = set()
         self._seen: Set[Tuple[str, str]] = set()
+        self._last_log_sizes: Dict[Path, int] = {}
+        self._retry_log_ids: Set[str] = set()
 
     def reset(self) -> None:
         self._fingerprints.clear()
         self._log_offsets.clear()
         self._warned_large_logs.clear()
         self._seen.clear()
+        self._last_log_sizes.clear()
+        self._retry_log_ids.clear()
 
     def _resolve_log_path(self, game_dir: Optional[Path]) -> Optional[Path]:
         if self.explicit_log_path and self.explicit_log_path.is_file():
@@ -85,8 +89,9 @@ class GoldbergR2Adapter(BaseAdapter):
         use_dedup: bool,
     ) -> List[WriteResult]:
         results: List[WriteResult] = []
-        steam_appid = str(game.get("steam_appid", "")).strip()
-        uplay_ids = [str(uid).strip() for uid in game.get("uplay_ids", []) if str(uid).strip()]
+        steam_appid, uplay_ids = self._game_ids(game)
+        if not steam_appid:
+            return results
         now_ts = int(time.time())
 
         for uid in uplay_ids:
@@ -130,13 +135,19 @@ class GoldbergR2Adapter(BaseAdapter):
                 raw_ts = payload.get("earned_time")
                 earned_ts = normalize_unix_timestamp(raw_ts, fallback=now_ts)
 
-                res = writer.record_unlock(
+                res = self._safe_record_unlock(
+                    writer,
                     steam_appid=steam_appid,
                     api_key=api_key,
                     earned_time=earned_ts,
                     display_name=payload.get("displayName") or db_name,
                     description=payload.get("description") or db_desc,
                 )
+                if res is None:
+                    # Keep it retryable: forget the dedup key and force a re-read next poll.
+                    self._seen.discard(dedup_key)
+                    self._fingerprints.pop(ach_file, None)
+                    continue
                 results.append(res)
                 if res.status in ("written", "dry_run"):
                     self.log(f"[Goldberg_R2] JSON {uid}/{raw_key} -> {res.api_key} ({res.status})")
@@ -166,31 +177,48 @@ class GoldbergR2Adapter(BaseAdapter):
                 f"[Goldberg_R2] Advisory: {log_file.name} is {mb:.1f} MB (> 25 MB); reading incrementally."
             )
 
-        offset = self._log_offsets.get(log_file, 0)
-        if size < offset:
-            offset = 0
-        if size == offset:
+        steam_appid, _uplay_ids = self._game_ids(game)
+        if not steam_appid:
             return results
 
-        try:
-            with log_file.open("rb") as fh:
-                fh.seek(offset)
-                chunk = fh.read(_MAX_LOG_CHUNK_BYTES)
-                if offset + len(chunk) < size:
+        offset = self._log_offsets.get(log_file, 0)
+        if size < offset:
+            offset = 0  # log truncated/rotated (game restarted)
+        size_is_stable = self._last_log_sizes.get(log_file) == size
+        self._last_log_sizes[log_file] = size
+        pending_retry = sorted(self._retry_log_ids)
+        if size == offset and not pending_retry:
+            return results
+
+        chunk = b""
+        if size > offset:
+            try:
+                with log_file.open("rb") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read(_MAX_LOG_CHUNK_BYTES)
+            except OSError:
+                return results
+            # Only consume whole lines: the game may still be writing the last one. A trailing
+            # line without a newline is consumed once the file size stops changing.
+            if chunk and not chunk.endswith(b"\n"):
+                hit_cap = offset + len(chunk) < size
+                if hit_cap or not size_is_stable:
                     last_nl = chunk.rfind(b"\n")
                     if last_nl != -1:
                         chunk = chunk[: last_nl + 1]
-                self._log_offsets[log_file] = offset + len(chunk)
-        except OSError:
-            return results
+                    elif not hit_cap:
+                        chunk = b""
+            self._log_offsets[log_file] = offset + len(chunk)
 
-        steam_appid = str(game.get("steam_appid", "")).strip()
         now_ts = int(time.time())
+        ach_nums: List[str] = list(pending_retry)
+        self._retry_log_ids.clear()
         for line in chunk.decode("utf-8", errors="replace").splitlines():
             m = _R2_LOG_RE.search(line)
-            if not m:
-                continue
-            ach_num = m.group(1)
+            if m:
+                ach_nums.append(m.group(1))
+
+        for ach_num in ach_nums:
             dedup_key = ("log", ach_num)
             if dedup_key in self._seen:
                 continue
@@ -200,13 +228,18 @@ class GoldbergR2Adapter(BaseAdapter):
             if not api_key:
                 continue
             name, desc = get_achievement_metadata(ach_num, game)
-            res = writer.record_unlock(
+            res = self._safe_record_unlock(
+                writer,
                 steam_appid=steam_appid,
                 api_key=api_key,
                 earned_time=now_ts,
                 display_name=name,
                 description=desc,
             )
+            if res is None:
+                self._seen.discard(dedup_key)
+                self._retry_log_ids.add(ach_num)
+                continue
             results.append(res)
             if res.status in ("written", "dry_run"):
                 self.log(f"[Goldberg_R2] upc_r2.log ID {ach_num} -> {res.api_key} ({res.status})")

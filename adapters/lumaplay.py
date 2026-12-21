@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 from core.atomic_io import atomic_write_text as _core_atomic_write_text
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer
+from core.game_ids import game_uplay_ids
 from core.gse_writer import GSESavesWriter, WriteResult
 from core.mapper import get_achievement_metadata, load_custom_mappings_for_game, map_achievement_id
 from core.pe_detector import (
@@ -507,7 +508,7 @@ class LumaPlayAdapter(BaseAdapter):
     ) -> List[WriteResult]:
         results: List[WriteResult] = []
         steam_appid = str(game.get("steam_appid", "")).strip()
-        uplay_ids = [str(uid).strip() for uid in game.get("uplay_ids", []) if str(uid).strip()]
+        uplay_ids = game_uplay_ids(game)
         if not steam_appid or not uplay_ids:
             return results
 
@@ -767,12 +768,8 @@ def resolve_primary_uplay_id(game: Dict[str, Any]) -> str:
         if raw and _STRICT_DIGITS_RE.fullmatch(raw):
             return raw
 
-    raw_ids = game.get("uplay_ids", [])
-    if isinstance(raw_ids, list):
-        for uid in raw_ids:
-            cleaned = str(uid).strip()
-            if cleaned and _STRICT_DIGITS_RE.fullmatch(cleaned):
-                return cleaned
+    for uid in game_uplay_ids(game):
+        return uid
 
     raise ValueError(
         f"Game '{game.get('slug') or game.get('name') or 'unknown'}' has no valid numeric UplayGameID."

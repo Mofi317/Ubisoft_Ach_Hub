@@ -704,3 +704,89 @@ def detect_emulator_save_sources(
         r1_uplay_dir=r1_dir,
         lumaplay_detected=lumaplay_present,
     )
+
+
+# --- v1.3.0: Achievement Watcher Next "Uplay fix" coexistence check ---
+
+AW_NEXT_BACKUP_DIR_NAME = ".aw-backups"
+
+
+@dataclass(frozen=True)
+class AwNextUplayFixReport:
+    """Read-only evidence that AW Next's own Uplay fix was applied to this game folder."""
+
+    detected: bool
+    backup_dirs: Tuple[Path, ...] = ()
+    backed_up_files: Tuple[str, ...] = ()
+    replaced_loaders: Tuple[str, ...] = ()
+    message: str = ""
+
+
+def detect_aw_next_uplay_fix(
+    game_dir: Path | str,
+    exe_dir: Optional[Path | str] = None,
+) -> AwNextUplayFixReport:
+    """Look for AW Next's `.aw-backups\\` folder next to the game EXE or in the game root.
+
+    AW Next keeps the original DLLs it replaces in `.aw-backups`. If a backed-up name is a
+    Ubisoft loader that still exists in the EXE folder with different content, AW's loader
+    is the one currently active. Running the Hub's capture engine on top would make two
+    tools write unlocks for the same game, so callers should warn and let the user pick one.
+    Never modifies anything.
+    """
+    roots: List[Path] = []
+    for raw in (exe_dir, game_dir):
+        if raw is None:
+            continue
+        p = Path(raw)
+        if p not in roots:
+            roots.append(p)
+
+    backup_dirs: List[Path] = []
+    names: List[str] = []
+    replaced: List[str] = []
+    loader_names = {n.lower() for n in (*R1_DLLS, *R2_DLLS, *ORBIT_DLLS)}
+    loader_names.update({"uplay_r1.dll", "uplay_r164.dll", "upc_r1_loader.dll", "upc_r1_loader64.dll"})
+
+    for root in roots:
+        cand = root / AW_NEXT_BACKUP_DIR_NAME
+        try:
+            if not cand.is_dir() or cand.is_symlink():
+                continue
+            entries = sorted(e for e in cand.iterdir() if e.is_file())
+        except OSError:
+            continue
+        backup_dirs.append(cand)
+        for entry in entries[:64]:
+            if entry.name not in names:
+                names.append(entry.name)
+            if entry.name.lower() not in loader_names:
+                continue
+            live = root / entry.name
+            try:
+                if live.is_file() and (
+                    live.stat().st_size != entry.stat().st_size
+                    or live.read_bytes() != entry.read_bytes()
+                ):
+                    if entry.name not in replaced:
+                        replaced.append(entry.name)
+            except OSError:
+                continue
+
+    if not backup_dirs:
+        return AwNextUplayFixReport(detected=False)
+
+    detail = f" AW-replaced loader(s): {', '.join(replaced)}." if replaced else ""
+    message = (
+        f"Achievement Watcher Next's Uplay fix looks applied to this game "
+        f"('{AW_NEXT_BACKUP_DIR_NAME}' found in {', '.join(str(d.parent) for d in backup_dirs)}).{detail} "
+        "Using it together with the Hub's capture engine means two tools record the same unlocks "
+        "(possible duplicate popups). Pick one: restore AW's fix from AW Next, or skip the Hub setup."
+    )
+    return AwNextUplayFixReport(
+        detected=True,
+        backup_dirs=tuple(backup_dirs),
+        backed_up_files=tuple(names),
+        replaced_loaders=tuple(replaced),
+        message=message,
+    )

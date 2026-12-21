@@ -350,6 +350,9 @@ class AchCoreEventsAdapter(BaseAdapter):
         self._discovered_product_ids: List[str] = []
         self._latest_product_id: Optional[str] = None
         self._unlocked_by_scope: Dict[str, Set[str]] = {}
+        # Unlocks whose GSE write failed (locked/corrupt file); retried on the next poll so a
+        # transient write error never drops an unlock the JSONL cursor already moved past.
+        self._pending_writes: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     @property
     def discovered_product_ids(self) -> Tuple[str, ...]:
@@ -365,6 +368,7 @@ class AchCoreEventsAdapter(BaseAdapter):
         self._discovered_product_ids.clear()
         self._latest_product_id = None
         self._unlocked_by_scope.clear()
+        self._pending_writes.clear()
         self._event_guard = UnlockEventGuard(
             copied_in_threshold=1_000_000,
             reset_confirm_ms=RESET_CONFIRM_MS,
@@ -476,6 +480,14 @@ class AchCoreEventsAdapter(BaseAdapter):
 
         tailer = self._tailer if incremental else AchCoreJsonlTailer(on_log=self.on_log)
 
+        for pending_key, kwargs in list(self._pending_writes.items()):
+            res = self._safe_record_unlock(writer, **kwargs)
+            if res is None:
+                continue
+            self._pending_writes.pop(pending_key, None)
+            results.append(res)
+            self.log(f"[ach_core] Retried pending unlock -> {res.api_key} ({res.status})")
+
         for ev_file in files:
             self._known_files.add(ev_file)
             if incremental and self.stability_check:
@@ -529,13 +541,18 @@ class AchCoreEventsAdapter(BaseAdapter):
                     if api_key not in eval_res.newly_unlocked:
                         continue
 
-                res = writer.record_unlock(
-                    steam_appid=eff_appid,
-                    api_key=api_key,
-                    earned_time=rec.timestamp,
-                    display_name=disp_name,
-                    description=desc,
-                )
+                write_kwargs: Dict[str, Any] = {
+                    "steam_appid": eff_appid,
+                    "api_key": api_key,
+                    "earned_time": rec.timestamp,
+                    "display_name": disp_name,
+                    "description": desc,
+                }
+                res = self._safe_record_unlock(writer, **write_kwargs)
+                if res is None:
+                    if incremental:
+                        self._pending_writes[(eff_appid, api_key)] = write_kwargs
+                    continue
                 results.append(res)
                 if res.status in ("written", "dry_run"):
                     id_tag = rec.mapped_id if rec.mapped_id is not None else rec.raw_id

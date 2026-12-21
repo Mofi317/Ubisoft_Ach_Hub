@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from core.game_ids import game_uplay_ids
 from core.gse_writer import GSESavesWriter, WriteResult, normalize_unix_timestamp
 from core.mapper import get_achievement_metadata, load_custom_mappings_for_game, map_achievement_id
 from core.watch_runtime import UnlockEventGuard, wait_for_file_stable
@@ -337,7 +338,7 @@ class RuneUplayAdapter(BaseAdapter):
     ) -> List[WriteResult]:
         results: List[WriteResult] = []
         steam_appid = str(game.get("steam_appid", "")).strip()
-        uplay_ids = [str(uid).strip() for uid in game.get("uplay_ids", []) if str(uid).strip()]
+        uplay_ids = game_uplay_ids(game)
         if not steam_appid or not uplay_ids:
             return results
 

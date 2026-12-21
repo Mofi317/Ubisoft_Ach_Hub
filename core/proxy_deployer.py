@@ -17,19 +17,21 @@ import logging
 import os
 import re
 import stat
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     atomic_write_text as _core_atomic_write_text,
     quarantine_corrupt_file,
 )
+from core.detector import detect_aw_next_uplay_fix
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
 from core.mapper import map_achievement_id
 from core.pe_detector import (
+    ACH_CORE_CARRIER_DLLS,
     ACH_CORE_MARKER_EXPORT,
     PROFILE_NONE,
     PROFILE_ORBIT_ONLY,
@@ -37,6 +39,7 @@ from core.pe_detector import (
     PROFILE_UPC_R2,
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
+    analyze_ach_core_carrier_imports,
     can_sideload_version_iat_hook,
     inspect_ach_core_ownership,
     inspect_game_folder,
@@ -1063,20 +1066,52 @@ def select_ach_core_carrier(
     carrier: str = "auto",
     *,
     bundled_proxy_dir: Optional[Path | str] = None,
+    main_exe: Optional[Path | str] = None,
+    on_log: Optional[LogCallback] = None,
 ) -> Tuple[Optional[str], Optional[Path], bool, List[str]]:
     """Select a conflict-safe carrier path for `ach_core` without overwriting third-party DLLs.
 
+    With `carrier="auto"` and a `main_exe`, carriers that the EXE or its local engine DLLs
+    actually import come first (Watch Dogs: `Disrupt_b64.dll` -> `dinput8.dll`), then ASI
+    loader folders, then the remaining carriers, which may only load via LoadLibrary.
+    Without `main_exe` the fixed `version.dll` -> `dinput8.dll` -> ASI order is kept.
+
     Returns `(carrier_label, carrier_path, already_ach_core, conflict_messages)`.
     """
+
+    def _log(msg: str) -> None:
+        _LOGGER.info(msg)
+        if on_log:
+            on_log(msg)
+
     norm = _normalize_carrier_choice(carrier)
     candidates: List[Tuple[str, Path]] = []
+    imported_set: Optional[Set[str]] = None
     if norm == "auto":
-        candidates.append(("version.dll", exe_dir / "version.dll"))
-        candidates.append(("dinput8.dll", exe_dir / "dinput8.dll"))
-        for sub in ASI_LOADER_DIRS:
-            sub_dir = exe_dir / sub
-            if sub_dir.is_dir():
-                candidates.append((f"{sub}/ach_core.asi", sub_dir / "ach_core.asi"))
+        asi_candidates = [
+            (f"{sub}/ach_core.asi", exe_dir / sub / "ach_core.asi")
+            for sub in ASI_LOADER_DIRS
+            if (exe_dir / sub).is_dir()
+        ]
+        analysis = (
+            analyze_ach_core_carrier_imports(main_exe, exe_dir) if main_exe is not None else None
+        )
+        if analysis is not None and analysis.ok and analysis.imported_carriers:
+            _log(f"[ach_core Carrier] {analysis.reason}")
+            for name in analysis.imported_carriers:
+                candidates.append((name, exe_dir / name))
+            candidates.extend(asi_candidates)
+            for name in ACH_CORE_CARRIER_DLLS:
+                if name not in analysis.imported_carriers:
+                    candidates.append((name, exe_dir / name))
+        else:
+            if analysis is not None:
+                _log(f"[ach_core Carrier] {analysis.reason} Using default order.")
+            candidates.append(("version.dll", exe_dir / "version.dll"))
+            candidates.append(("dinput8.dll", exe_dir / "dinput8.dll"))
+            candidates.extend(asi_candidates)
+        if analysis is not None and analysis.ok:
+            imported_set = set(analysis.imported_carriers)
     elif norm == "version.dll":
         candidates.append(("version.dll", exe_dir / "version.dll"))
     elif norm == "dinput8.dll":
@@ -1092,13 +1127,23 @@ def select_ach_core_carrier(
         if not placed:
             candidates.append(("ach_core.asi", exe_dir / "ach_core.asi"))
 
+    def _picked(label: str, path: Path, already: bool) -> Tuple[str, Path, bool, List[str]]:
+        note = "existing ach_core carrier" if already else "free slot"
+        if imported_set and label in ACH_CORE_CARRIER_DLLS and label not in imported_set:
+            _log(
+                f"[ach_core Carrier] WARNING: '{label}' is not imported by the game; "
+                "it will only load if the game calls LoadLibrary on it."
+            )
+        _log(f"[ach_core Carrier] Selected '{label}' ({note}).")
+        return label, path, already, conflicts
+
     conflicts: List[str] = []
     for label, cand_path in candidates:
         if not cand_path.exists():
-            return label, cand_path, False, conflicts
+            return _picked(label, cand_path, False)
         ownership = inspect_ach_core_ownership(cand_path, bundled_proxy_dir=bundled_proxy_dir)
         if ownership.is_ach_core:
-            return label, cand_path, True, conflicts
+            return _picked(label, cand_path, True)
         conflicts.append(
             f"Third-party '{label}' already exists at '{cand_path}' ({ownership.reason}); preserved untouched."
         )
@@ -1187,6 +1232,8 @@ def deploy_ach_core(
             exe_dir,
             carrier=carrier,
             bundled_proxy_dir=proxy_dir,
+            main_exe=inspection.main_exe,
+            on_log=on_log,
         )
     except ValueError as exc:
         report.errors.append(str(exc))
@@ -1411,7 +1458,61 @@ def deploy_capture_engine(
     dry_run: bool = False,
     on_log: Optional[LogCallback] = None,
 ) -> ProxyDeploymentReport:
-    """Unified deployment dispatcher supporting `auto` (prefers `ach_core`), `ach_core`, and `legacy_r1_proxy`."""
+    """Unified deployment dispatcher supporting `auto` (prefers `ach_core`), `ach_core`, and `legacy_r1_proxy`.
+
+    Warns (does not block) when AW Next's own Uplay fix is already applied to the folder.
+    """
+    report = _deploy_capture_engine_impl(
+        game,
+        game_dir,
+        mode=mode,
+        carrier=carrier,
+        proxy_runtime_dir=proxy_runtime_dir,
+        codex_fallback_dir=codex_fallback_dir,
+        allow_codex_fallback=allow_codex_fallback,
+        backup_root=backup_root,
+        manifest_path=manifest_path,
+        main_exe=main_exe,
+        product_id=product_id,
+        standalone=standalone,
+        write_gse=write_gse,
+        write_goldberg=write_goldberg,
+        custom_json_dir=custom_json_dir,
+        games_db_path=games_db_path,
+        id_offset=id_offset,
+        dry_run=dry_run,
+        on_log=on_log,
+    )
+    aw = detect_aw_next_uplay_fix(Path(game_dir), report.exe_dir)
+    if aw.detected:
+        report.warnings.append(aw.message)
+        if on_log:
+            on_log(f"[AW Next Guard] WARNING: {aw.message}")
+    return report
+
+
+def _deploy_capture_engine_impl(
+    game: Dict[str, Any],
+    game_dir: Path | str,
+    *,
+    mode: str,
+    carrier: str,
+    proxy_runtime_dir: Optional[Path | str],
+    codex_fallback_dir: Optional[Path | str],
+    allow_codex_fallback: bool,
+    backup_root: Optional[Path | str],
+    manifest_path: Optional[Path | str],
+    main_exe: Optional[Path | str],
+    product_id: Optional[str],
+    standalone: bool,
+    write_gse: Optional[bool],
+    write_goldberg: Optional[bool],
+    custom_json_dir: str,
+    games_db_path: str,
+    id_offset: int,
+    dry_run: bool,
+    on_log: Optional[LogCallback],
+) -> ProxyDeploymentReport:
     norm_mode = _normalize_deploy_mode(mode)
     proxy_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
 
@@ -2112,6 +2213,7 @@ class QuickPlayPlan:
     luma_ready: bool = False
     ali213_hit: Optional[Tuple[str, List[str]]] = None
     codex_fallback: Optional[Tuple[Path, Optional[Path]]] = None
+    aw_next_warning: Optional[str] = None
 
 
 def resolve_quick_play_plan(
@@ -2124,7 +2226,42 @@ def resolve_quick_play_plan(
     capture_engine: str = "legacy_r1_proxy",
     ach_core_carrier: str = "auto",
 ) -> QuickPlayPlan:
-    """Single source of truth for Quick Play mode selection and status-bar display."""
+    """Single source of truth for Quick Play mode selection and status-bar display.
+
+    If AW Next's Uplay fix is detected in the folder, the chosen plan carries
+    `aw_next_warning` and an amber badge suffix; the action itself is unchanged.
+    """
+    plan = _resolve_quick_play_plan_impl(
+        insp,
+        strict_sig=strict_sig,
+        luma_ready=luma_ready,
+        proxy_runtime_dir=proxy_runtime_dir,
+        codex_fallback_dir=codex_fallback_dir,
+        capture_engine=capture_engine,
+        ach_core_carrier=ach_core_carrier,
+    )
+    exe_dir = insp.main_exe.parent if insp.main_exe else None
+    aw = detect_aw_next_uplay_fix(insp.game_dir, exe_dir)
+    if not aw.detected:
+        return plan
+    return replace(
+        plan,
+        aw_next_warning=aw.message,
+        status_line=f"{plan.status_line}  |  WARNING: AW Next Uplay fix also applied here",
+        badge_tone="amber" if plan.badge_tone == "sky" else plan.badge_tone,
+    )
+
+
+def _resolve_quick_play_plan_impl(
+    insp: GameFolderInspection,
+    *,
+    strict_sig: bool,
+    luma_ready: bool,
+    proxy_runtime_dir: Optional[Path | str],
+    codex_fallback_dir: Optional[Path | str],
+    capture_engine: str,
+    ach_core_carrier: str,
+) -> QuickPlayPlan:
     exe_dir = insp.main_exe.parent if insp.main_exe else insp.game_dir
     arch = insp.arch or "?"
     profile = insp.profile or "?"
@@ -2153,7 +2290,10 @@ def resolve_quick_play_plan(
         if ach_bin_ok or eff_engine == "ach_core":
             try:
                 sel_lbl, _sel_p, _already, conflicts = select_ach_core_carrier(
-                    exe_dir, carrier=ach_core_carrier, bundled_proxy_dir=p_dir
+                    exe_dir,
+                    carrier=ach_core_carrier,
+                    bundled_proxy_dir=p_dir,
+                    main_exe=insp.main_exe,
                 )
             except ValueError:
                 sel_lbl, conflicts = None, ["Invalid carrier setting"]

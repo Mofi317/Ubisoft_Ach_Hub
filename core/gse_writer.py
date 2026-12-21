@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
@@ -225,6 +225,24 @@ class GSESavesWriter:
         return data
 
     @staticmethod
+    def _mirror_safely(action: str, mirror_path: Path, fn: Callable[[], Any]) -> bool:
+        """Run a Goldberg-mirror write; a mirror failure must never undo/abort the primary write.
+
+        The primary GSE Saves file (the one AW Next reads) is already written when this runs.
+        """
+        try:
+            fn()
+            return True
+        except (CorruptAchievementsError, OSError) as exc:
+            _LOGGER.warning(
+                "Goldberg mirror %s failed for '%s' (primary GSE Saves write kept): %s",
+                action,
+                mirror_path,
+                exc,
+            )
+            return False
+
+    @staticmethod
     def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
         _core_atomic_write_json(path, payload, prefix=".ach_", sort_keys=True)
 
@@ -286,7 +304,10 @@ class GSESavesWriter:
             if self.mirror_goldberg_steam and not force and mirror_opt is not None:
                 primary_existing = self._read_existing(target).get(key)
                 if not self._is_earned(primary_existing):
-                    mirror_existing = self._read_existing(mirror_opt).get(key)
+                    try:
+                        mirror_existing = self._read_existing(mirror_opt).get(key)
+                    except (CorruptAchievementsError, OSError):
+                        mirror_existing = None
                     if self._is_earned(mirror_existing):
                         raw_m_ts = mirror_existing.get("earned_time")
                         norm_m_ts = normalize_unix_timestamp(raw_m_ts, fallback=0)
@@ -299,10 +320,14 @@ class GSESavesWriter:
 
             mirrored: Optional[Path] = None
             if self.mirror_goldberg_steam and mirror_opt is not None:
-                self._write_single_target(
-                    mirror_opt, key, final_ts, display_name, description, force=force
-                )
-                mirrored = mirror_opt
+                if self._mirror_safely(
+                    "record",
+                    mirror_opt,
+                    lambda: self._write_single_target(
+                        mirror_opt, key, final_ts, display_name, description, force=force
+                    ),
+                ):
+                    mirrored = mirror_opt
 
         return WriteResult(
             steam_appid=appid,
@@ -334,7 +359,8 @@ class GSESavesWriter:
     def read_achievements(self, steam_appid: str) -> Dict[str, Any]:
         """Read current achievements.json payload for `steam_appid` from primary GSE Saves."""
         target = self.target_path_for(steam_appid)
-        return self._read_existing(target)
+        with _locked_target_paths(target):
+            return self._read_existing(target)
 
     def relock_achievement(
         self,
@@ -371,8 +397,8 @@ class GSESavesWriter:
             status = _apply(target)
             mirrored: Optional[Path] = None
             if self.mirror_goldberg_steam and mirror_opt is not None:
-                _apply(mirror_opt)
-                mirrored = mirror_opt
+                if self._mirror_safely("relock", mirror_opt, lambda: _apply(mirror_opt)):
+                    mirrored = mirror_opt
 
         return WriteResult(
             steam_appid=appid,
@@ -421,7 +447,7 @@ class GSESavesWriter:
         with _locked_target_paths(target, mirror_opt):
             affected = _reset_target(target)
             if self.mirror_goldberg_steam and mirror_opt is not None:
-                _reset_target(mirror_opt)
+                self._mirror_safely("reset", mirror_opt, lambda: _reset_target(mirror_opt))
         return affected
 
     def write_raw_achievements(
@@ -439,5 +465,7 @@ class GSESavesWriter:
             with _locked_target_paths(target, mirror_opt):
                 self._atomic_write_json(target, payload)
                 if self.mirror_goldberg_steam and mirror_opt is not None:
-                    self._atomic_write_json(mirror_opt, payload)
+                    self._mirror_safely(
+                        "raw write", mirror_opt, lambda: self._atomic_write_json(mirror_opt, payload)
+                    )
         return target

@@ -509,3 +509,124 @@ class AchCoreEventWatchPipeline:
             out = list(self._recent_results)
             self._recent_results.clear()
             return out
+
+
+# --- v1.3.0: multi-process launcher tracking -------------------------------------------------
+
+# Splash/launcher EXEs that hand off to a differently named game process. Taken from
+# PROJECT_HANDOFF_PLAN.md section 3.2; extend via a profile's `extra_exe_names`.
+KNOWN_LAUNCHER_CHAINS: Dict[str, Tuple[str, ...]] = {
+    "fcsplash.exe": ("fcprimal.exe",),
+    "splashscreen.exe": ("watchdogs2.exe",),
+}
+DEFAULT_EXIT_GRACE_SECONDS = 10.0
+
+
+def expand_exe_group(exe_names: Iterable[str]) -> Set[str]:
+    """Lower-case EXE names plus the game EXEs their known splash launchers hand off to."""
+    group: Set[str] = set()
+    for name in exe_names:
+        low = str(name or "").strip().lower()
+        if not low:
+            continue
+        group.add(low)
+        group.update(KNOWN_LAUNCHER_CHAINS.get(low, ()))
+    return group
+
+
+@dataclass
+class _GroupState:
+    active: bool = False
+    running_exes: Tuple[str, ...] = ()
+    missing_since: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ProcessGroupUpdate:
+    """Result of one `ProcessGroupTracker.update` pass."""
+
+    launched: Tuple[str, ...] = ()
+    exited: Tuple[str, ...] = ()
+    notes: Tuple[str, ...] = ()
+
+
+class ProcessGroupTracker:
+    """Track a game as a *group* of process names instead of a single EXE.
+
+    - A game is active while ANY name of its group runs (launcher -> splash -> game chains).
+    - It is only reported exited after the whole group has been gone for
+      `exit_grace_seconds`, so a quick restart or a splash -> game hand-off gap does not
+      stop and restart the achievement watcher (no duplicate watchers, no missed unlocks).
+    - A game removed from `groups` (unregistered) exits immediately.
+
+    Pure logic with an injectable clock, so it is unit-testable without real processes.
+    """
+
+    def __init__(
+        self,
+        exit_grace_seconds: float = DEFAULT_EXIT_GRACE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.exit_grace_seconds = max(0.0, float(exit_grace_seconds))
+        self._clock = clock
+        self._states: Dict[str, _GroupState] = {}
+
+    @property
+    def active_keys(self) -> Set[str]:
+        return {k for k, st in self._states.items() if st.active}
+
+    def running_exes(self, key: str) -> Tuple[str, ...]:
+        st = self._states.get(key)
+        return st.running_exes if st else ()
+
+    def update(self, groups: Dict[str, Set[str]], running: Set[str]) -> ProcessGroupUpdate:
+        now = self._clock()
+        running_low = {str(r).strip().lower() for r in running}
+        launched: List[str] = []
+        exited: List[str] = []
+        notes: List[str] = []
+
+        for key in list(self._states.keys()):
+            if key not in groups:
+                if self._states[key].active:
+                    exited.append(key)
+                del self._states[key]
+
+        for key, names in groups.items():
+            st = self._states.setdefault(key, _GroupState())
+            hits = tuple(sorted(n for n in names if n in running_low))
+            if hits:
+                if not st.active:
+                    st.active = True
+                    launched.append(key)
+                elif st.missing_since is not None:
+                    gone = now - st.missing_since
+                    notes.append(
+                        f"'{key}' came back after {gone:.1f}s ({', '.join(hits)}); "
+                        "keeping the existing watcher (quick restart / launcher hand-off)."
+                    )
+                elif st.running_exes and hits != st.running_exes:
+                    notes.append(
+                        f"'{key}' process set changed: {', '.join(st.running_exes)} -> {', '.join(hits)}."
+                    )
+                st.running_exes = hits
+                st.missing_since = None
+                continue
+
+            if not st.active:
+                continue
+            if st.missing_since is None:
+                st.missing_since = now
+            if now - st.missing_since >= self.exit_grace_seconds:
+                st.active = False
+                st.running_exes = ()
+                st.missing_since = None
+                exited.append(key)
+
+        return ProcessGroupUpdate(tuple(launched), tuple(exited), tuple(notes))
+
+    def clear(self) -> List[str]:
+        """Forget all state; returns the keys that were active."""
+        active = sorted(self.active_keys)
+        self._states.clear()
+        return active

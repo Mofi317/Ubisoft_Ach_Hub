@@ -1704,3 +1704,114 @@ def is_ach_core_binary(
 ) -> bool:
     """Return True if `binary_path` is owned by `ach_core` (PE export and/or bundled SHA-256 match)."""
     return inspect_ach_core_ownership(binary_path, bundled_proxy_dir=bundled_proxy_dir).is_ach_core
+
+
+# --- v1.3.0: import-aware ach_core carrier analysis ---
+
+ACH_CORE_CARRIER_DLLS: Tuple[str, ...] = ("version.dll", "dinput8.dll")
+_CARRIER_SCAN_MAX_LOCAL_DLLS = 16
+_CARRIER_SCAN_MAX_DEPTH = 2
+
+
+@dataclass(frozen=True)
+class CarrierImportAnalysis:
+    """Which `ach_core` carrier DLLs are actually loaded by a game EXE or its local engine DLLs.
+
+    `importers` maps a carrier name (e.g. `dinput8.dll`) to the binaries that import it,
+    such as `["Disrupt_b64.dll"]` for Watch Dogs. `imported_carriers` follows the
+    `ACH_CORE_CARRIER_DLLS` priority order.
+    """
+
+    main_exe: Path
+    ok: bool
+    imported_carriers: Tuple[str, ...] = ()
+    importers: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    scanned_local_dlls: Tuple[str, ...] = ()
+    reason: str = ""
+
+
+def _pe_import_names(pe: ParsedPE) -> List[Tuple[str, str]]:
+    """Return `(dll_name_lower, kind)` for every static and delay import of `pe`."""
+    names: List[Tuple[str, str]] = []
+    for dll_name in pe.static_imports:
+        names.append((dll_name.lower(), "static"))
+    for dll_name in pe.delay_imports:
+        names.append((dll_name.lower(), "delay"))
+    return names
+
+
+def analyze_ach_core_carrier_imports(
+    main_exe: Path | str,
+    exe_dir: Optional[Path | str] = None,
+) -> CarrierImportAnalysis:
+    """Find which carrier DLLs the game will load, following engine DLLs next to the EXE.
+
+    Many engines keep their imports in a large companion DLL instead of the EXE
+    (Watch Dogs: `watch_dogs.exe` -> `Disrupt_b64.dll` -> `DINPUT8.dll`). This walks the
+    EXE's static + delay imports, and for each imported DLL that sits in `exe_dir`
+    (excluding carrier names themselves) parses it too, up to a bounded depth/count.
+    Read-only; never raises.
+    """
+    exe = Path(main_exe)
+    folder = Path(exe_dir) if exe_dir is not None else exe.parent
+    pe = parse_pe(exe)
+    if not pe.is_pe or pe.is_dll:
+        return CarrierImportAnalysis(
+            main_exe=exe,
+            ok=False,
+            reason=pe.error or f"'{exe.name}' is not a valid game executable.",
+        )
+
+    local_files: Dict[str, Path] = {}
+    try:
+        for entry in folder.iterdir():
+            if entry.is_file() and entry.suffix.lower() == ".dll":
+                local_files[entry.name.lower()] = entry
+    except OSError:
+        local_files = {}
+
+    carrier_set = set(ACH_CORE_CARRIER_DLLS)
+    importers: Dict[str, List[str]] = {}
+    scanned: List[str] = []
+    visited: Set[str] = set()
+    queue: List[Tuple[ParsedPE, str, int]] = [(pe, exe.name, 0)]
+    while queue:
+        cur_pe, cur_label, depth = queue.pop(0)
+        for dll_low, kind in _pe_import_names(cur_pe):
+            if dll_low in carrier_set:
+                tag = cur_label if kind == "static" else f"{cur_label} (delay)"
+                bucket = importers.setdefault(dll_low, [])
+                if tag not in bucket:
+                    bucket.append(tag)
+                continue
+            if depth >= _CARRIER_SCAN_MAX_DEPTH or dll_low in visited:
+                continue
+            local = local_files.get(dll_low)
+            if local is None or len(visited) >= _CARRIER_SCAN_MAX_LOCAL_DLLS:
+                continue
+            visited.add(dll_low)
+            sub_pe = parse_pe(local)
+            if not sub_pe.is_pe:
+                continue
+            if pe.arch and sub_pe.arch and sub_pe.arch != pe.arch:
+                continue
+            scanned.append(local.name)
+            queue.append((sub_pe, local.name, depth + 1))
+
+    imported = tuple(c for c in ACH_CORE_CARRIER_DLLS if c in importers)
+    if imported:
+        parts = [f"{c} <- {', '.join(importers[c])}" for c in imported]
+        reason = "Carrier imports found: " + "; ".join(parts)
+    else:
+        reason = (
+            f"Neither '{exe.name}' nor its local engine DLLs import "
+            f"{' / '.join(ACH_CORE_CARRIER_DLLS)}; a carrier may only load via LoadLibrary."
+        )
+    return CarrierImportAnalysis(
+        main_exe=exe,
+        ok=True,
+        imported_carriers=imported,
+        importers={k: tuple(v) for k, v in importers.items()},
+        scanned_local_dlls=tuple(scanned),
+        reason=reason,
+    )

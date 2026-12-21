@@ -13,6 +13,7 @@ import threading
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from core.config import RegisteredGameProfile
+from core.watch_runtime import ProcessGroupTracker, expand_exe_group
 
 try:
     import psutil  # type: ignore[import-not-found]
@@ -84,6 +85,8 @@ class TrayAutoWatchService:
         poll_interval: float = 3.0,
         process_lister: Optional[ProcessLister] = None,
         enable_tray_icon: bool = True,
+        exit_grace_seconds: float = 0.0,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._get_registered_games = get_registered_games
         self._on_game_launched = on_game_launched
@@ -103,6 +106,10 @@ class TrayAutoWatchService:
         self._monitor_thread: Optional[threading.Thread] = None
         self._tray_icon: Any = None
         self._active_games: Dict[str, RegisteredGameProfile] = {}
+        tracker_kwargs: Dict[str, Any] = {"exit_grace_seconds": exit_grace_seconds}
+        if clock is not None:
+            tracker_kwargs["clock"] = clock
+        self._tracker = ProcessGroupTracker(**tracker_kwargs)
 
     @property
     def is_enabled(self) -> bool:
@@ -169,25 +176,24 @@ class TrayAutoWatchService:
         running = self._process_lister()
         registered = self._get_registered_games()
         reg_by_key = {g.game_key: g for g in registered if g.game_key and g.exe_name}
+        groups = {key: expand_exe_group(p.all_exe_names()) for key, p in reg_by_key.items()}
 
         launched: List[RegisteredGameProfile] = []
         exited: List[RegisteredGameProfile] = []
 
         with self._lock:
-            # Detect newly launched registered games
-            for key, profile in reg_by_key.items():
-                exe_low = profile.exe_name.strip().lower()
-                if exe_low in running and key not in self._active_games:
-                    self._active_games[key] = profile
-                    launched.append(profile)
-
-            # Detect exited (or unregistered) games
-            for key in list(self._active_games.keys()):
-                profile = self._active_games[key]
-                exe_low = profile.exe_name.strip().lower()
-                if key not in reg_by_key or exe_low not in running:
-                    del self._active_games[key]
+            update = self._tracker.update(groups, running)
+            for key in update.launched:
+                profile = reg_by_key[key]
+                self._active_games[key] = profile
+                launched.append(profile)
+            for key in update.exited:
+                profile = self._active_games.pop(key, None) or reg_by_key.get(key)
+                if profile is not None:
                     exited.append(profile)
+
+        for note in update.notes:
+            self._log(f"[Auto-Watch] {note}")
 
         for profile in launched:
             self._log(f"[Auto-Watch] Detected launch: {profile.game_name or profile.game_key} ({profile.exe_name})")
@@ -224,6 +230,7 @@ class TrayAutoWatchService:
         with self._lock:
             remaining = list(self._active_games.values())
             self._active_games.clear()
+            self._tracker.clear()
         for profile in remaining:
             try:
                 self._on_game_exited(profile)

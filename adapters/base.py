@@ -5,9 +5,10 @@ from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from core.gse_writer import GSESavesWriter, WriteResult
+from core.game_ids import game_steam_appid, game_uplay_ids
+from core.gse_writer import CorruptAchievementsError, GSESavesWriter, WriteResult
 
 LogCallback = Callable[[str], None]
 
@@ -36,6 +37,48 @@ class BaseAdapter(ABC):
     def log(self, msg: str) -> None:
         if self.on_log:
             self.on_log(msg)
+
+    def _warn_once(self, key: str, msg: str) -> None:
+        warned = self.__dict__.setdefault("_warned_once", set())
+        if key in warned:
+            return
+        warned.add(key)
+        self.log(msg)
+
+    def _game_ids(self, game: Dict[str, Any]) -> Tuple[str, List[str]]:
+        """Return `(steam_appid, uplay_ids)` validated for safe use as path segments.
+
+        Logs a single warning per game when either is missing, instead of raising on
+        every poll (a missing steam_appid would otherwise make `record_unlock` raise).
+        """
+        label = str(game.get("slug") or game.get("name") or "unknown")
+        steam_appid = game_steam_appid(game)
+        uplay_ids = game_uplay_ids(game)
+        if not steam_appid:
+            self._warn_once(
+                f"appid:{label}",
+                f"[{self.display_name}] '{label}' has no valid steam_appid; skipping GSE writes.",
+            )
+        if not uplay_ids:
+            self._warn_once(
+                f"uplay:{label}",
+                f"[{self.display_name}] '{label}' has no valid uplay_ids; nothing to watch for this adapter.",
+            )
+        return steam_appid, uplay_ids
+
+    def _safe_record_unlock(self, writer: GSESavesWriter, **kwargs: Any) -> Optional[WriteResult]:
+        """Call `writer.record_unlock`, returning None (and logging) instead of aborting the poll.
+
+        Callers must treat None as "not recorded" and keep the unlock eligible for retry.
+        """
+        try:
+            return writer.record_unlock(**kwargs)
+        except (CorruptAchievementsError, OSError, ValueError) as exc:
+            self.log(
+                f"[{self.display_name}] Could not record '{kwargs.get('api_key')}': {exc} "
+                "(will retry on next poll)."
+            )
+            return None
 
     @abstractmethod
     def sync_existing(

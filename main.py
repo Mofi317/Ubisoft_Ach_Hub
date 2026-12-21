@@ -85,6 +85,7 @@ from core.app_logger import (  # noqa: E402
     install_tk_exception_hook,
     log_error,
     log_info,
+    log_warning,
     setup_app_logger,
     shutdown_app_logger,
 )
@@ -108,6 +109,7 @@ from core.file_deployer import (  # noqa: E402
     FileDeployer,
     RestrictedTargetError,
 )
+from core.game_ids import game_uplay_ids, sanitize_game_entry  # noqa: E402
 from core.gse_writer import GSESavesWriter, default_gse_saves_root  # noqa: E402
 from core.ini_manager import (  # noqa: E402
     IniDocument,
@@ -313,6 +315,22 @@ def _read_valid_games_db(path: Path) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _sanitize_games_db(data: Dict[str, Any], *, source: Path) -> Dict[str, Any]:
+    """Normalize every game's `uplay_ids` in memory (the file on disk is left untouched)."""
+    games: List[Dict[str, Any]] = []
+    for entry in data.get("games", []):
+        if not isinstance(entry, dict):
+            log_warning(f"games_db '{source}': skipped non-object entry {entry!r:.80}")
+            continue
+        fixed, warnings = sanitize_game_entry(entry)
+        for msg in warnings:
+            log_warning(f"games_db '{source}': {msg}")
+        games.append(fixed)
+    out = dict(data)
+    out["games"] = games
+    return out
+
+
 def load_games_db(
     path: Path,
     fallback_candidates: Optional[Sequence[Path]] = None,
@@ -322,7 +340,7 @@ def load_games_db(
     if target.is_file():
         data = _read_valid_games_db(target)
         if data is not None:
-            return data
+            return _sanitize_games_db(data, source=target)
         backup = quarantine_corrupt_file(target, move=True)
         log_error(
             f"Corrupt games_db.json at '{target}'; quarantined to '{backup}' and attempting recovery."
@@ -350,7 +368,7 @@ def load_games_db(
                 log_info(f"Recovered games_db.json from '{cand_path}' -> '{target}'")
             except OSError as exc:
                 log_error(f"Loaded games_db.json from fallback '{cand_path}' (could not persist to '{target}': {exc})")
-            return recovered
+            return _sanitize_games_db(recovered, source=cand_path)
 
     log_error(f"No valid games_db.json found at '{target}' or fallbacks; starting with empty catalog.")
     return {"games": []}
@@ -360,12 +378,8 @@ def first_uplay_id_for_game(game: Optional[Dict[str, Any]]) -> str:
     """Return the first configured uplay_id for a game dict, or empty string if none."""
     if not isinstance(game, dict):
         return ""
-    uids = game.get("uplay_ids") or []
-    for uid in uids:
-        cleaned = str(uid).strip()
-        if cleaned:
-            return cleaned
-    return ""
+    uids = game_uplay_ids(game)
+    return uids[0] if uids else ""
 
 
 def select_latest_restore_candidate(
@@ -872,6 +886,8 @@ class UbisoftAchHubGUI:
             on_log=self._log_threadsafe,
             poll_interval=3.0,
             enable_tray_icon=enable_tray_icon,
+            # Keep the watcher alive across quick restarts and splash -> game hand-offs.
+            exit_grace_seconds=10.0,
         )
 
         self._build_ui()
@@ -1874,6 +1890,16 @@ class UbisoftAchHubGUI:
             capture_engine=self.capture_engine_var.get(),
             ach_core_carrier=self.ach_core_carrier_var.get(),
         )
+
+        if plan.aw_next_warning and plan.action != "block_ach_core_conflict":
+            self._log_threadsafe(f"[AW Next Guard] {plan.aw_next_warning}")
+            if not messagebox.askyesno(
+                "AW Next Uplay Fix Detected",
+                f"{plan.aw_next_warning}\n\nContinue with the Hub setup anyway?",
+                icon="warning",
+            ):
+                self._refresh_quick_play_status()
+                return
 
         if plan.action == "block_ach_core_conflict":
             self._log_threadsafe(f"[Quick Play] {plan.status_line}")
@@ -3752,6 +3778,11 @@ class UbisoftAchHubGUI:
             exe_name=exe_name,
             game_dir=self.game_dir_var.get().strip(),
             adapter_name=self.selected_adapter_var.get(),
+            extra_exe_names=[
+                str(x).strip()
+                for x in (game.get("alt_exes") or [])
+                if isinstance(x, str) and str(x).strip()
+            ],
         )
         self.config = self.config_manager.register_game(profile)
         self._refresh_registered_games_list()

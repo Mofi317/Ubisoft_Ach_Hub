@@ -72,15 +72,36 @@ class RegisteredGameProfile:
     game_dir: str
     adapter_name: str
     game_name: str = ""
+    # Other process names of the same game (launcher, splash, alternate EXE), e.g.
+    # ["FCSplash.exe"]. The game counts as running while any of them runs.
+    extra_exe_names: List[str] = field(default_factory=list)
+
+    def all_exe_names(self) -> List[str]:
+        names: List[str] = []
+        for raw in [self.exe_name, *self.extra_exe_names]:
+            val = str(raw or "").strip()
+            if val and val.lower() not in {n.lower() for n in names}:
+                names.append(val)
+        return names
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RegisteredGameProfile":
+        raw_extra = data.get("extra_exe_names", [])
+        if isinstance(raw_extra, str):
+            raw_extra = [tok for tok in raw_extra.replace(";", ",").split(",")]
+        extra: List[str] = []
+        if isinstance(raw_extra, list):
+            for item in raw_extra:
+                val = str(item or "").strip() if isinstance(item, (str, int)) else ""
+                if val and val.lower().endswith(".exe") and "/" not in val and "\\" not in val:
+                    extra.append(val)
         return cls(
             game_key=str(data.get("game_key", "")).strip(),
             exe_name=str(data.get("exe_name", "")).strip(),
             game_dir=str(data.get("game_dir", "")).strip(),
             adapter_name=str(data.get("adapter_name", "Mini_Uplay_API_Emu (R1)")).strip(),
             game_name=str(data.get("game_name", "")).strip(),
+            extra_exe_names=extra,
         )
 
 
