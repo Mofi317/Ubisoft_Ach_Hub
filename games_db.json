@@ -7947,6 +7947,1554 @@
           "desc": "Knockout 200 enemies in online mode."
         }
       }
+    },
+    {
+      "slug": "far_cry_3_blood_dragon",
+      "name": "Far Cry 3: Blood Dragon",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "fc3_blooddragon.exe",
+      "uplay_ids": [
+        "205"
+      ],
+      "steam_appid": "233270",
+      "key_prefix": "FC3BD_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 19,
+      "notes": "Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "FC3BD_Ach_1",
+          "name": "Welcome to the party, pal",
+          "desc": "Finished Helicopter Entry"
+        },
+        "2": {
+          "api": "FC3BD_Ach_2",
+          "name": "One Small Step",
+          "desc": "Finished First Garrison"
+        },
+        "3": {
+          "api": "FC3BD_Ach_3",
+          "name": "Way to Go, Garri-Son",
+          "desc": "Finish all the Garrisons"
+        },
+        "4": {
+          "api": "FC3BD_Ach_4",
+          "name": "Kill Them All",
+          "desc": "Finish all the Predator's Path Quests"
+        },
+        "5": {
+          "api": "FC3BD_Ach_5",
+          "name": "End Game",
+          "desc": "Finished Final Showdown"
+        },
+        "6": {
+          "api": "FC3BD_Ach_6",
+          "name": "Nice Like Jesus",
+          "desc": "Finish all the Hostages Situations"
+        },
+        "7": {
+          "api": "FC3BD_Ach_7",
+          "name": "Murder Nature",
+          "desc": "Kill all the Animal Types"
+        },
+        "8": {
+          "api": "FC3BD_Ach_8",
+          "name": "Set Them Free",
+          "desc": "Destroy 5 Braincages"
+        },
+        "9": {
+          "api": "FC3BD_Ach_9",
+          "name": "Just the Tip",
+          "desc": "Kill a Dragon with the Bow"
+        },
+        "10": {
+          "api": "FC3BD_Ach_10",
+          "name": "Blood Dragon Down",
+          "desc": "Kill Your First Dragon"
+        },
+        "11": {
+          "api": "FC3BD_Ach_11",
+          "name": "Dragon Slayer",
+          "desc": "Kill 25 Dragons"
+        },
+        "12": {
+          "api": "FC3BD_Ach_12",
+          "name": "What are You Reading For?",
+          "desc": "Find all of Dr. Carlyle's Notes"
+        },
+        "13": {
+          "api": "FC3BD_Ach_13",
+          "name": "The Greatest Format of all Time",
+          "desc": "Find all VHS Tapes"
+        },
+        "14": {
+          "api": "FC3BD_Ach_14",
+          "name": "Hail to the King",
+          "desc": "Reach Maximum Level and Become the Ultimate Badass"
+        },
+        "15": {
+          "api": "FC3BD_Ach_15",
+          "name": "Running man",
+          "desc": "After saving Darling, enter Combat Mode with a Dragon and Return to Stealth"
+        },
+        "16": {
+          "api": "FC3BD_Ach_16",
+          "name": "Tooled Up",
+          "desc": "Own all Weapons Attachments"
+        },
+        "17": {
+          "api": "FC3BD_Ach_17",
+          "name": "Derp",
+          "desc": "Jump Down from 50 Meters"
+        },
+        "18": {
+          "api": "FC3BD_Ach_18",
+          "name": "The Drug of the Nation",
+          "desc": "Find all TV SETS to Decrypt the Hidden Message"
+        },
+        "19": {
+          "api": "FC3BD_Ach_19",
+          "name": "The Only True Stopper",
+          "desc": "Headshot Every Type of Enemy"
+        }
+      }
+    },
+    {
+      "slug": "ac3_remastered",
+      "name": "Assassin's Creed III Remastered",
+      "generation": "R1",
+      "arch": "x64",
+      "exe": "ACIII.exe",
+      "uplay_ids": [
+        "5183",
+        "5184"
+      ],
+      "steam_appid": "911400",
+      "key_prefix": "AC3Remaster_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 84,
+      "notes": "The bundled Liberation Remastered uses its own ACLiberation.exe. Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "AC3Remaster_Ach_1",
+          "name": "Sequence 1",
+          "desc": "Complete Sequence 1."
+        },
+        "2": {
+          "api": "AC3Remaster_Ach_2",
+          "name": "Sequence 2",
+          "desc": "Complete Sequence 2."
+        },
+        "3": {
+          "api": "AC3Remaster_Ach_3",
+          "name": "Sequence 4",
+          "desc": "Complete Sequence 4."
+        },
+        "4": {
+          "api": "AC3Remaster_Ach_4",
+          "name": "Sequence 6",
+          "desc": "Complete Sequence 6."
+        },
+        "5": {
+          "api": "AC3Remaster_Ach_5",
+          "name": "Sequence 8",
+          "desc": "Complete Sequence 8."
+        },
+        "6": {
+          "api": "AC3Remaster_Ach_6",
+          "name": "Complete Aveline's Story",
+          "desc": "Complete the game (fake ending)."
+        },
+        "7": {
+          "api": "AC3Remaster_Ach_7",
+          "name": "The Truth",
+          "desc": "Kill all Citizen E and experience the true ending."
+        },
+        "8": {
+          "api": "AC3Remaster_Ach_8",
+          "name": "Complete all Mission Constraints",
+          "desc": "Achieve 100% Synchronization in all Sequences."
+        },
+        "9": {
+          "api": "AC3Remaster_Ach_9",
+          "name": "Human Shields",
+          "desc": "Block 10 shots or firing lines with a human shield."
+        },
+        "10": {
+          "api": "AC3Remaster_Ach_10",
+          "name": "Collector",
+          "desc": "Collect all diary pages, alligator eggs, Mayan statuettes, and mushrooms."
+        },
+        "11": {
+          "api": "AC3Remaster_Ach_11",
+          "name": "Persona Collector",
+          "desc": "Collect every persona-specific collectible."
+        },
+        "12": {
+          "api": "AC3Remaster_Ach_12",
+          "name": "Machete",
+          "desc": "Kill 5 guards in 15 seconds using only the Sugarcane Machete (without using the Chain Kill)."
+        },
+        "13": {
+          "api": "AC3Remaster_Ach_13",
+          "name": "Survivor",
+          "desc": "Survive 10 animal encounters."
+        },
+        "14": {
+          "api": "AC3Remaster_Ach_14",
+          "name": "Shipmaster",
+          "desc": "Buy the maximum number of ships (8)."
+        },
+        "15": {
+          "api": "AC3Remaster_Ach_15",
+          "name": "Swamp Queen",
+          "desc": "Tree run for 10 branches without touching the ground."
+        },
+        "16": {
+          "api": "AC3Remaster_Ach_16",
+          "name": "Death by Poison",
+          "desc": "Kill an enemy with a poison dart."
+        },
+        "17": {
+          "api": "AC3Remaster_Ach_17",
+          "name": "Secret Lives",
+          "desc": "Complete all persona-specific side missions."
+        },
+        "18": {
+          "api": "AC3Remaster_Ach_18",
+          "name": "Umbrella",
+          "desc": "Kill 25 enemies with the Parasol Gun."
+        },
+        "19": {
+          "api": "AC3Remaster_Ach_19",
+          "name": "My 1st Dressing Chamber",
+          "desc": "Buy your 1st Dressing Chamber."
+        },
+        "20": {
+          "api": "AC3Remaster_Ach_20",
+          "name": "Buy All Dressing Chambers",
+          "desc": "Buy every Dressing Chamber."
+        },
+        "21": {
+          "api": "AC3Remaster_Ach_21",
+          "name": "Thief",
+          "desc": "Pickpocket 5000 écu."
+        },
+        "22": {
+          "api": "AC3Remaster_Ach_22",
+          "name": "Hangman",
+          "desc": "Perform 10 predator moves using the Whip."
+        },
+        "23": {
+          "api": "AC3Remaster_Ach_23",
+          "name": "One Watch is not Enough",
+          "desc": "Collect all the pocket watches."
+        },
+        "24": {
+          "api": "AC3Remaster_Ach_24",
+          "name": "Poison",
+          "desc": "Use berserk poison to force an enemy to kill 5 enemies."
+        },
+        "25": {
+          "api": "AC3Remaster_Ach_25",
+          "name": "RHP Master",
+          "desc": "Synchronize all viewpoints."
+        },
+        "26": {
+          "api": "AC3Remaster_Ach_26",
+          "name": "Business Woman",
+          "desc": "Complete every Business Rivals mission."
+        },
+        "27": {
+          "api": "AC3Remaster_Ach_27",
+          "name": "Ship Crew",
+          "desc": "Complete every Ship Crew mission."
+        },
+        "28": {
+          "api": "AC3Remaster_Ach_28",
+          "name": "Bayou Fever",
+          "desc": "Complete every Bayou Fever mission."
+        },
+        "29": {
+          "api": "AC3Remaster_Ach_29",
+          "name": "Liberation",
+          "desc": "Complete every Free Slaves mission."
+        },
+        "30": {
+          "api": "AC3Remaster_Ach_30",
+          "name": "Predator",
+          "desc": "Kill an enemy from a tree, with the blowpipe, while using eagle vision."
+        },
+        "31": {
+          "api": "AC3Remaster_Ach_31",
+          "name": "Rude Awakening",
+          "desc": "Re-Enter the Animus."
+        },
+        "32": {
+          "api": "AC3Remaster_Ach_32",
+          "name": "Daddy Dearest",
+          "desc": "Complete Present - Stadium."
+        },
+        "33": {
+          "api": "AC3Remaster_Ach_33",
+          "name": "Criss Cross",
+          "desc": "Complete Present - Skyscraper."
+        },
+        "34": {
+          "api": "AC3Remaster_Ach_34",
+          "name": "The End is Nigh",
+          "desc": "Complete Present - Abstergo."
+        },
+        "35": {
+          "api": "AC3Remaster_Ach_35",
+          "name": "No Good Deed Goes Unpunished",
+          "desc": "Open the Temple Door and learn Desmond's fate."
+        },
+        "36": {
+          "api": "AC3Remaster_Ach_36",
+          "name": "Mystery Guest",
+          "desc": "Complete Sequence 1 & 2."
+        },
+        "37": {
+          "api": "AC3Remaster_Ach_37",
+          "name": "How D'ya Like Them Apples",
+          "desc": "Complete Sequence 3."
+        },
+        "38": {
+          "api": "AC3Remaster_Ach_38",
+          "name": "Heroes are Born",
+          "desc": "Complete Sequence 4."
+        },
+        "39": {
+          "api": "AC3Remaster_Ach_39",
+          "name": "The Day the Templars Cried",
+          "desc": "Complete Sequence 5."
+        },
+        "40": {
+          "api": "AC3Remaster_Ach_40",
+          "name": "Tea is for Englishmen",
+          "desc": "Complete Sequence 6."
+        },
+        "41": {
+          "api": "AC3Remaster_Ach_41",
+          "name": "The Whites of Their Eyes",
+          "desc": "Complete Sequence 7."
+        },
+        "42": {
+          "api": "AC3Remaster_Ach_42",
+          "name": "Caged Wolf",
+          "desc": "Complete Sequence 8."
+        },
+        "43": {
+          "api": "AC3Remaster_Ach_43",
+          "name": "Two if by Sea",
+          "desc": "Complete Sequence 9."
+        },
+        "44": {
+          "api": "AC3Remaster_Ach_44",
+          "name": "Grim Expectations",
+          "desc": "Complete Sequence 10."
+        },
+        "45": {
+          "api": "AC3Remaster_Ach_45",
+          "name": "Difficult End",
+          "desc": "Complete Sequence 11."
+        },
+        "46": {
+          "api": "AC3Remaster_Ach_46",
+          "name": "The Sum of Truth",
+          "desc": "Complete Sequence 12."
+        },
+        "47": {
+          "api": "AC3Remaster_Ach_47",
+          "name": "Perfectionist",
+          "desc": "Complete 100% of all main mission constraints."
+        },
+        "48": {
+          "api": "AC3Remaster_Ach_48",
+          "name": "An Extraordinary Man",
+          "desc": "Complete the Encyclopedia of the Common Man."
+        },
+        "49": {
+          "api": "AC3Remaster_Ach_49",
+          "name": "Patent Not Pending",
+          "desc": "Craft one of Franklin's inventions to decorate your Manor."
+        },
+        "50": {
+          "api": "AC3Remaster_Ach_50",
+          "name": "House Party",
+          "desc": "Recruit any of the Artisans and see them settled on the Homestead."
+        },
+        "51": {
+          "api": "AC3Remaster_Ach_51",
+          "name": "A Complete Set",
+          "desc": "See all the optional characters settled at the Homestead."
+        },
+        "52": {
+          "api": "AC3Remaster_Ach_52",
+          "name": "Original Gamer",
+          "desc": "Win a game of Fanorona, Morris and Bowls on the Homestead."
+        },
+        "53": {
+          "api": "AC3Remaster_Ach_53",
+          "name": "Bring Down the House",
+          "desc": "Explore Fort Wolcott."
+        },
+        "54": {
+          "api": "AC3Remaster_Ach_54",
+          "name": "Kidd Gloves",
+          "desc": "Uncover the mystery of Oak Island."
+        },
+        "55": {
+          "api": "AC3Remaster_Ach_55",
+          "name": "All Washed Up",
+          "desc": "Complete all Naval Missions aboard the Aquila."
+        },
+        "56": {
+          "api": "AC3Remaster_Ach_56",
+          "name": "Entrepreneur, not Pirate!",
+          "desc": "Complete all 12 Privateer Contracts."
+        },
+        "57": {
+          "api": "AC3Remaster_Ach_57",
+          "name": "Tumblehome",
+          "desc": "Upgrade the Aquila."
+        },
+        "58": {
+          "api": "AC3Remaster_Ach_58",
+          "name": "By Invitation Only",
+          "desc": "Be invited to join a Club."
+        },
+        "59": {
+          "api": "AC3Remaster_Ach_59",
+          "name": "In Good Standing",
+          "desc": "Complete all challenges for any of the Clubs."
+        },
+        "60": {
+          "api": "AC3Remaster_Ach_60",
+          "name": "Man of the People",
+          "desc": "Liberate all districts in Boston OR New York."
+        },
+        "61": {
+          "api": "AC3Remaster_Ach_61",
+          "name": "Monopoly Man",
+          "desc": "Send a convoy to Boston, New York and the Frontier."
+        },
+        "62": {
+          "api": "AC3Remaster_Ach_62",
+          "name": "Blowing in the Wind",
+          "desc": "Retrieve every page for one of Ben Franklin's Almanacs."
+        },
+        "63": {
+          "api": "AC3Remaster_Ach_63",
+          "name": "Completionist",
+          "desc": "Complete ALL progress tracker grid entries."
+        },
+        "64": {
+          "api": "AC3Remaster_Ach_64",
+          "name": "Multitasking",
+          "desc": "Complete 50% of the Progress Tracker entries."
+        },
+        "65": {
+          "api": "AC3Remaster_Ach_65",
+          "name": "Spit Roast",
+          "desc": "Perform a double assassination using a musket."
+        },
+        "66": {
+          "api": "AC3Remaster_Ach_66",
+          "name": "Circus Act",
+          "desc": "Kill 15 guards with a single cannon shot."
+        },
+        "67": {
+          "api": "AC3Remaster_Ach_67",
+          "name": "Predator",
+          "desc": "Hang 5 enemies by using rope darts."
+        },
+        "68": {
+          "api": "AC3Remaster_Ach_68",
+          "name": "Prince of Thieves",
+          "desc": "Loot a convoy without killing any of its guards."
+        },
+        "69": {
+          "api": "AC3Remaster_Ach_69",
+          "name": "Whit's fur ye'll no go by ye!",
+          "desc": "Block a firing line 5 times by using a human shield."
+        },
+        "70": {
+          "api": "AC3Remaster_Ach_70",
+          "name": "Jager Bomb",
+          "desc": "After becoming fully Notorious, kill 10 Jagers before losing your notoriety."
+        },
+        "71": {
+          "api": "AC3Remaster_Ach_71",
+          "name": "Magna cum Laude",
+          "desc": "Have a Trainee reach the Assassin Rank."
+        },
+        "72": {
+          "api": "AC3Remaster_Ach_72",
+          "name": "Coureur des Bois",
+          "desc": "Exchange undamaged pelts at all different general stores."
+        },
+        "73": {
+          "api": "AC3Remaster_Ach_73",
+          "name": "Eye Witness",
+          "desc": "Witness a predator killing an enemy."
+        },
+        "74": {
+          "api": "AC3Remaster_Ach_74",
+          "name": "Fin",
+          "desc": "Complete each of the epilogue missions unlocked after the credits roll."
+        },
+        "75": {
+          "api": "AC3Remaster_Ach_75",
+          "name": "Uniquely Familiar",
+          "desc": "Receive an unexpected gift. (TOKW: Infamy)"
+        },
+        "76": {
+          "api": "AC3Remaster_Ach_76",
+          "name": "A Wolf in Sheep's Clothing",
+          "desc": "Kill 25 enemies while staying cloaked. (TOKW: Infamy)"
+        },
+        "77": {
+          "api": "AC3Remaster_Ach_77",
+          "name": "Frontiersman",
+          "desc": "Reach 100% synchronization in the Frontier. (TOKW: Infamy)"
+        },
+        "78": {
+          "api": "AC3Remaster_Ach_78",
+          "name": "West Point Payback",
+          "desc": "Defeat Benedict Arnold. (TOKW: Infamy)"
+        },
+        "79": {
+          "api": "AC3Remaster_Ach_79",
+          "name": "Frequent Flyer",
+          "desc": "Use Eagle Flight to travel 1 km. (TOKW: Betrayal)"
+        },
+        "80": {
+          "api": "AC3Remaster_Ach_80",
+          "name": "The New Tea Party",
+          "desc": "Reach 100% synchronization in Boston. (TOKW: Betrayal)"
+        },
+        "81": {
+          "api": "AC3Remaster_Ach_81",
+          "name": "Blindsided",
+          "desc": "Defeat Putnam. (TOKW: Betrayal)"
+        },
+        "82": {
+          "api": "AC3Remaster_Ach_82",
+          "name": "Aftershock",
+          "desc": "Kill 125 enemies using Bear Might. (TOKW: Redemption)"
+        },
+        "83": {
+          "api": "AC3Remaster_Ach_83",
+          "name": "If I Can Make It There",
+          "desc": "Reach 100% synchronization in New York. (TOKW: Redemption)"
+        },
+        "84": {
+          "api": "AC3Remaster_Ach_84",
+          "name": "First in the Hearts",
+          "desc": "Defeat George Washington. (TOKW: Redemption)"
+        }
+      }
+    },
+    {
+      "slug": "ac_liberation_hd",
+      "name": "Assassin's Creed Liberation HD",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "ac3lhd_32.exe",
+      "uplay_ids": [
+        "625",
+        "632"
+      ],
+      "steam_appid": "260210",
+      "key_prefix": "ACLiberation_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 30,
+      "notes": "Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "ACLiberation_Ach_1",
+          "name": "Sequence 1",
+          "desc": "Complete Sequence 1."
+        },
+        "2": {
+          "api": "ACLiberation_Ach_2",
+          "name": "Sequence 2",
+          "desc": "Complete Sequence 2."
+        },
+        "3": {
+          "api": "ACLiberation_Ach_3",
+          "name": "Sequence 4",
+          "desc": "Complete Sequence 4."
+        },
+        "4": {
+          "api": "ACLiberation_Ach_4",
+          "name": "Sequence 6",
+          "desc": "Complete Sequence 6."
+        },
+        "5": {
+          "api": "ACLiberation_Ach_5",
+          "name": "Sequence 8",
+          "desc": "Complete Sequence 8."
+        },
+        "6": {
+          "api": "ACLiberation_Ach_6",
+          "name": "Complete Aveline's Story",
+          "desc": "Complete the game (fake ending)."
+        },
+        "7": {
+          "api": "ACLiberation_Ach_7",
+          "name": "The Truth",
+          "desc": "Kill all Citizen E and experience the true ending."
+        },
+        "8": {
+          "api": "ACLiberation_Ach_8",
+          "name": "Complete 100% of all Mission Constraints",
+          "desc": "Achieve 100% Synchronization in all Sequences."
+        },
+        "9": {
+          "api": "ACLiberation_Ach_9",
+          "name": "Human Shields",
+          "desc": "Block 10 shots or firing lines with a human shield."
+        },
+        "10": {
+          "api": "ACLiberation_Ach_10",
+          "name": "Collector",
+          "desc": "Collect all diary pages, alligator eggs, Mayan statuettes, and mushrooms."
+        },
+        "11": {
+          "api": "ACLiberation_Ach_11",
+          "name": "Persona Collector",
+          "desc": "Collect every persona-specific collectible."
+        },
+        "12": {
+          "api": "ACLiberation_Ach_12",
+          "name": "Machete",
+          "desc": "Kill 5 guards in 15 seconds using only the Sugarcane Machete (without using the Chain Kill)."
+        },
+        "13": {
+          "api": "ACLiberation_Ach_13",
+          "name": "Survivor",
+          "desc": "Survive 10 animal encounters."
+        },
+        "14": {
+          "api": "ACLiberation_Ach_14",
+          "name": "Shipmaster",
+          "desc": "Buy the maximum number of ships (8)."
+        },
+        "15": {
+          "api": "ACLiberation_Ach_15",
+          "name": "Swamp Queen",
+          "desc": "Tree Run for 10 branches without touching the ground."
+        },
+        "16": {
+          "api": "ACLiberation_Ach_16",
+          "name": "Death by Poison",
+          "desc": "Kill an enemy with a poison dart."
+        },
+        "17": {
+          "api": "ACLiberation_Ach_17",
+          "name": "Secret Lives",
+          "desc": "Complete all persona-specific side missions."
+        },
+        "18": {
+          "api": "ACLiberation_Ach_18",
+          "name": "Umbrella",
+          "desc": "Kill 25 enemies with the Parasol Gun."
+        },
+        "19": {
+          "api": "ACLiberation_Ach_19",
+          "name": "My 1st Dressing Chamber",
+          "desc": "Buy your 1st Dressing Chamber."
+        },
+        "20": {
+          "api": "ACLiberation_Ach_20",
+          "name": "Buy All Dressing Chambers",
+          "desc": "Buy every Dressing Chamber."
+        },
+        "21": {
+          "api": "ACLiberation_Ach_21",
+          "name": "Thief",
+          "desc": "Pickpocket 5000 écu."
+        },
+        "22": {
+          "api": "ACLiberation_Ach_22",
+          "name": "Hangman",
+          "desc": "Perform 10 predator moves using the Whip."
+        },
+        "23": {
+          "api": "ACLiberation_Ach_23",
+          "name": "One Watch is not Enough",
+          "desc": "Collect all the pocket watches."
+        },
+        "24": {
+          "api": "ACLiberation_Ach_24",
+          "name": "Poison",
+          "desc": "Use berserk poison to force an enemy to kill 5 enemies."
+        },
+        "25": {
+          "api": "ACLiberation_Ach_25",
+          "name": "RHP Master",
+          "desc": "Synchronize all viewpoints."
+        },
+        "26": {
+          "api": "ACLiberation_Ach_26",
+          "name": "Business Woman",
+          "desc": "Complete every Business Rivals mission."
+        },
+        "27": {
+          "api": "ACLiberation_Ach_27",
+          "name": "Ship Crew",
+          "desc": "Complete every Ship Crew mission."
+        },
+        "28": {
+          "api": "ACLiberation_Ach_28",
+          "name": "Bayou Fever",
+          "desc": "Complete every Bayou Fever mission."
+        },
+        "29": {
+          "api": "ACLiberation_Ach_29",
+          "name": "Liberation",
+          "desc": "Complete every Free Slaves mission."
+        },
+        "30": {
+          "api": "ACLiberation_Ach_30",
+          "name": "Predator",
+          "desc": "Kill an enemy from a tree, with the blowpipe, while using eagle vision."
+        }
+      }
+    },
+    {
+      "slug": "ac_chronicles_china",
+      "name": "Assassin's Creed Chronicles: China",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "",
+      "uplay_ids": [
+        "1651",
+        "1841"
+      ],
+      "steam_appid": "354380",
+      "key_prefix": "ACCChina_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 18,
+      "notes": "All three Chronicles games use ACCGame-Win32-Shipping.exe, so the game must be selected by hand. Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "ACCChina_Ach_1",
+          "name": "Vengeance Begins",
+          "desc": "Assassinate Gao Feng"
+        },
+        "2": {
+          "api": "ACCChina_Ach_2",
+          "name": "The Assassin's Return",
+          "desc": "Complete Assassin's Creed® Chronicles: China"
+        },
+        "3": {
+          "api": "ACCChina_Ach_3",
+          "name": "The Way It's Meant To Be",
+          "desc": "Complete every memory in the Plus or Plus Hard Game Modes"
+        },
+        "4": {
+          "api": "ACCChina_Ach_4",
+          "name": "The Completionist",
+          "desc": "Achieve the highest score and fastest time in each memory"
+        },
+        "5": {
+          "api": "ACCChina_Ach_5",
+          "name": "I Fear No One",
+          "desc": "Kill 100 enemies using the Helix Kill"
+        },
+        "6": {
+          "api": "ACCChina_Ach_6",
+          "name": "Low Blow",
+          "desc": "Slide assassinate 25 enemies"
+        },
+        "7": {
+          "api": "ACCChina_Ach_7",
+          "name": "The Invisible Woman",
+          "desc": "Shadow Gold past 30 patrols"
+        },
+        "8": {
+          "api": "ACCChina_Ach_8",
+          "name": "Now You See Me…",
+          "desc": "Escape alerts 30 times"
+        },
+        "9": {
+          "api": "ACCChina_Ach_9",
+          "name": "Faster Than The Flame",
+          "desc": "Escape the burning port in under 5 minutes"
+        },
+        "10": {
+          "api": "ACCChina_Ach_10",
+          "name": "Not A Scratch",
+          "desc": "Assassinate all enemies in the ambush in Memory Sequence 8 without taking a single hit"
+        },
+        "11": {
+          "api": "ACCChina_Ach_11",
+          "name": "Concubine Savior",
+          "desc": "Save all the Concubines in Memory Sequence 9"
+        },
+        "12": {
+          "api": "ACCChina_Ach_12",
+          "name": "Master Of Stealth",
+          "desc": "Complete Memory Sequence 11 without being seen"
+        },
+        "13": {
+          "api": "ACCChina_Ach_13",
+          "name": "Clean Mind",
+          "desc": "Hide 50 bodies"
+        },
+        "14": {
+          "api": "ACCChina_Ach_14",
+          "name": "Shiny",
+          "desc": "Collect all the Animus Shards"
+        },
+        "15": {
+          "api": "ACCChina_Ach_15",
+          "name": "Tell Me A Story",
+          "desc": "Open all Scroll Chests"
+        },
+        "16": {
+          "api": "ACCChina_Ach_16",
+          "name": "No Witnesses",
+          "desc": "Assassinate 100 enemies"
+        },
+        "17": {
+          "api": "ACCChina_Ach_17",
+          "name": "Smash And Stab",
+          "desc": "Kill 100 enemies in combat"
+        },
+        "18": {
+          "api": "ACCChina_Ach_18",
+          "name": "Enemy Of My Enemy",
+          "desc": "Inflict friendly fire from projectiles on 50 enemies"
+        }
+      }
+    },
+    {
+      "slug": "ac_chronicles_india",
+      "name": "Assassin's Creed Chronicles: India",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "",
+      "uplay_ids": [
+        "1847",
+        "1849"
+      ],
+      "steam_appid": "359610",
+      "key_prefix": "ACCIndia_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 18,
+      "notes": "All three Chronicles games use ACCGame-Win32-Shipping.exe, so the game must be selected by hand. Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "ACCIndia_Ach_1",
+          "name": "Infiltrator",
+          "desc": "Complete Memory Sequence 1."
+        },
+        "2": {
+          "api": "ACCIndia_Ach_2",
+          "name": "The End?",
+          "desc": "Complete Assassin's Creed® Chronicles: India."
+        },
+        "3": {
+          "api": "ACCIndia_Ach_3",
+          "name": "Not Your Usual Assassin",
+          "desc": "Complete Assassin's Creed® Chronicles: India without killing anyone."
+        },
+        "4": {
+          "api": "ACCIndia_Ach_4",
+          "name": "Invisible Master",
+          "desc": "Complete Assassin's Creed® Chronicles: India in Plus Hard mode without being seen once."
+        },
+        "5": {
+          "api": "ACCIndia_Ach_5",
+          "name": "Thief",
+          "desc": "Pickpocket or Loot 100 enemies without being seen."
+        },
+        "6": {
+          "api": "ACCIndia_Ach_6",
+          "name": "Smoke Gets In Their Eyes",
+          "desc": "Use the Smoke to pass by 100 enemies."
+        },
+        "7": {
+          "api": "ACCIndia_Ach_7",
+          "name": "Two For One",
+          "desc": "Multi kill 200 enemies."
+        },
+        "8": {
+          "api": "ACCIndia_Ach_8",
+          "name": "Take Me Down",
+          "desc": "Take down 100 enemies."
+        },
+        "9": {
+          "api": "ACCIndia_Ach_9",
+          "name": "Gone In A Flash",
+          "desc": "Have 100 enemies pass by you whilst using Helix Blend."
+        },
+        "10": {
+          "api": "ACCIndia_Ach_10",
+          "name": "Leave No Trace",
+          "desc": "Dispose of 100 enemies using Helix Blade."
+        },
+        "11": {
+          "api": "ACCIndia_Ach_11",
+          "name": "Like A Shadow",
+          "desc": "Achieve Shadow Gold Style rating 30 times."
+        },
+        "12": {
+          "api": "ACCIndia_Ach_12",
+          "name": "Like An Assassin",
+          "desc": "Achieve Assassin Gold Style rating 30 times."
+        },
+        "13": {
+          "api": "ACCIndia_Ach_13",
+          "name": "Like A Silencer",
+          "desc": "Achieve Silencer Gold Style rating 30 times."
+        },
+        "14": {
+          "api": "ACCIndia_Ach_14",
+          "name": "Consistent Combo",
+          "desc": "Reach the maximum score multiplier in any memory sequence and maintain it for two more sections."
+        },
+        "15": {
+          "api": "ACCIndia_Ach_15",
+          "name": "A Speedy Rescue",
+          "desc": "In Memory Sequence 3, rescue Hamid in under 5 minutes."
+        },
+        "16": {
+          "api": "ACCIndia_Ach_16",
+          "name": "Faster Than Light",
+          "desc": "Complete Memory Sequence 4 in under 9 minutes."
+        },
+        "17": {
+          "api": "ACCIndia_Ach_17",
+          "name": "Sharp Shooter",
+          "desc": "Clear the Mortar Guards in Memory Sequence 8 without taking any damage."
+        },
+        "18": {
+          "api": "ACCIndia_Ach_18",
+          "name": "Faster Than An Elephant",
+          "desc": "Complete Memory Sequence 9 in under 7 minutes."
+        }
+      }
+    },
+    {
+      "slug": "ac_chronicles_russia",
+      "name": "Assassin's Creed Chronicles: Russia",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "",
+      "uplay_ids": [
+        "1848",
+        "1850"
+      ],
+      "steam_appid": "359600",
+      "key_prefix": "ACCRussia_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 17,
+      "notes": "All three Chronicles games use ACCGame-Win32-Shipping.exe, so the game must be selected by hand. Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "ACCRussia_Ach_1",
+          "name": "One Last Time",
+          "desc": "Complete Memory Sequence 1."
+        },
+        "2": {
+          "api": "ACCRussia_Ach_2",
+          "name": "The Girl Lives",
+          "desc": "Complete Memory Sequence 3."
+        },
+        "3": {
+          "api": "ACCRussia_Ach_3",
+          "name": "On Her Own",
+          "desc": "Complete Memory Sequence 6."
+        },
+        "4": {
+          "api": "ACCRussia_Ach_4",
+          "name": "The Choice",
+          "desc": "Complete Memory Sequence 8."
+        },
+        "5": {
+          "api": "ACCRussia_Ach_5",
+          "name": "Like A Shadow",
+          "desc": "Achieve a Shadow Gold rating 30 times."
+        },
+        "6": {
+          "api": "ACCRussia_Ach_6",
+          "name": "Like An Assassin",
+          "desc": "Achieve a Assassin Gold rating 30 times."
+        },
+        "7": {
+          "api": "ACCRussia_Ach_7",
+          "name": "Like A Silencer",
+          "desc": "Achieve a Silencer Gold rating 30 times."
+        },
+        "8": {
+          "api": "ACCRussia_Ach_8",
+          "name": "Mercy Shooter",
+          "desc": "Don't kill any enemies in the Orelov Sniping sections in Memory Sequence 7."
+        },
+        "9": {
+          "api": "ACCRussia_Ach_9",
+          "name": "My Brothers",
+          "desc": "Complete Memory Sequences 8 and 9 without killing anyone."
+        },
+        "10": {
+          "api": "ACCRussia_Ach_10",
+          "name": "Between The Eyes",
+          "desc": "Headshot 100 enemies."
+        },
+        "11": {
+          "api": "ACCRussia_Ach_11",
+          "name": "Shocking",
+          "desc": "Electrocute 25 enemies."
+        },
+        "12": {
+          "api": "ACCRussia_Ach_12",
+          "name": "Resourceful",
+          "desc": "Electrocute 3 enemies at the same time."
+        },
+        "13": {
+          "api": "ACCRussia_Ach_13",
+          "name": "Gone In A Flash",
+          "desc": "Use Helix Blade on 25 enemies."
+        },
+        "14": {
+          "api": "ACCRussia_Ach_14",
+          "name": "Ghost Train",
+          "desc": "Complete Memory Sequence 4 without alerting the enemies."
+        },
+        "15": {
+          "api": "ACCRussia_Ach_15",
+          "name": "Different Paths",
+          "desc": "Complete Assassin's Creed® Chronicles: Russia."
+        },
+        "16": {
+          "api": "ACCRussia_Ach_16",
+          "name": "Combo Master",
+          "desc": "Complete any Memory Sequence other than Memory Sequence 1 without losing your Score Combo once."
+        },
+        "17": {
+          "api": "ACCRussia_Ach_17",
+          "name": "A True Assassin",
+          "desc": "Complete Assassin's Creed® Chronicles: Russia in Plus Hard mode without alerting any enemy."
+        }
+      }
+    },
+    {
+      "slug": "ac_shadows",
+      "name": "Assassin's Creed Shadows",
+      "generation": "R2",
+      "arch": "x64",
+      "exe": "ACShadows.exe",
+      "uplay_ids": [
+        "8006",
+        "1081"
+      ],
+      "steam_appid": "3159330",
+      "key_prefix": "ACShadows_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 75,
+      "notes": "Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "ACShadows_Ach_1",
+          "name": "Prologue",
+          "desc": "Complete the Prologue"
+        },
+        "2": {
+          "api": "ACShadows_Ach_2",
+          "name": "A New League Rises",
+          "desc": "Complete Act 1 of the main story"
+        },
+        "3": {
+          "api": "ACShadows_Ach_3",
+          "name": "An Oath Fulfilled",
+          "desc": "Complete Act 2 of the main story"
+        },
+        "4": {
+          "api": "ACShadows_Ach_4",
+          "name": "Fall of the Shinbakufu",
+          "desc": "Complete Act 3 of the main story"
+        },
+        "5": {
+          "api": "ACShadows_Ach_5",
+          "name": "Epilogue",
+          "desc": "Complete the Epilogue"
+        },
+        "6": {
+          "api": "ACShadows_Ach_6",
+          "name": "Death Blossom",
+          "desc": "Defeat all Shinbakufu"
+        },
+        "7": {
+          "api": "ACShadows_Ach_7",
+          "name": "The Thief",
+          "desc": "Meet Gennojo"
+        },
+        "8": {
+          "api": "ACShadows_Ach_8",
+          "name": "The Toxin Master",
+          "desc": "Meet Oni-yuri"
+        },
+        "9": {
+          "api": "ACShadows_Ach_9",
+          "name": "The Eager Assassin",
+          "desc": "Meet Yagoro"
+        },
+        "10": {
+          "api": "ACShadows_Ach_10",
+          "name": "The Ronin",
+          "desc": "Meet Ibuki"
+        },
+        "11": {
+          "api": "ACShadows_Ach_11",
+          "name": "The Warrior Monk",
+          "desc": "Meet Yaya"
+        },
+        "12": {
+          "api": "ACShadows_Ach_12",
+          "name": "The Sharpshooter",
+          "desc": "Meet Katsuhime"
+        },
+        "13": {
+          "api": "ACShadows_Ach_13",
+          "name": "Build Your League",
+          "desc": "Recruit your first ally"
+        },
+        "14": {
+          "api": "ACShadows_Ach_14",
+          "name": "Front of the Pack",
+          "desc": "Fully train an ally"
+        },
+        "15": {
+          "api": "ACShadows_Ach_15",
+          "name": "Art of Ninjutsu",
+          "desc": "Master the way of the shinobi"
+        },
+        "16": {
+          "api": "ACShadows_Ach_16",
+          "name": "Art of Kenjutsu",
+          "desc": "Master the way of the samurai"
+        },
+        "17": {
+          "api": "ACShadows_Ach_17",
+          "name": "Make it Personal",
+          "desc": "Engrave your first weapon"
+        },
+        "18": {
+          "api": "ACShadows_Ach_18",
+          "name": "Better than a Bucket",
+          "desc": "Equip legendary gear in all slots"
+        },
+        "19": {
+          "api": "ACShadows_Ach_19",
+          "name": "Limitless",
+          "desc": "Find a legendary piece of gear of each type"
+        },
+        "20": {
+          "api": "ACShadows_Ach_20",
+          "name": "In Case of Trouble",
+          "desc": "Fully upgrade your tools and ammunition"
+        },
+        "21": {
+          "api": "ACShadows_Ach_21",
+          "name": "Suture Self",
+          "desc": "Fully upgrade your rations"
+        },
+        "22": {
+          "api": "ACShadows_Ach_22",
+          "name": "Sometimes",
+          "desc": "Perform a landing roll"
+        },
+        "23": {
+          "api": "ACShadows_Ach_23",
+          "name": "Reeding is Fundamental",
+          "desc": "Escape conflict by using a breathing reed to hide in shallow water"
+        },
+        "24": {
+          "api": "ACShadows_Ach_24",
+          "name": "Just Your Shadow",
+          "desc": "Distract the same enemy 3 times with shinobi bells"
+        },
+        "25": {
+          "api": "ACShadows_Ach_25",
+          "name": "Hook, Line, and Swinger",
+          "desc": "Stay airborne by swinging from one grappling hook point to another"
+        },
+        "26": {
+          "api": "ACShadows_Ach_26",
+          "name": "Acrobatics",
+          "desc": "Perform a leap of faith from a grappling hook swing"
+        },
+        "27": {
+          "api": "ACShadows_Ach_27",
+          "name": "Leap of Fail",
+          "desc": "Perform a leap of faith as Yasuke"
+        },
+        "28": {
+          "api": "ACShadows_Ach_28",
+          "name": "Adept Shinobi",
+          "desc": "Perform your first assassination"
+        },
+        "29": {
+          "api": "ACShadows_Ach_29",
+          "name": "Master Shinobi",
+          "desc": "Assassinate an enemy through a shoji door"
+        },
+        "30": {
+          "api": "ACShadows_Ach_30",
+          "name": "Unseen",
+          "desc": "Perform 5 assassinations in a row without being noticed or entering combat"
+        },
+        "31": {
+          "api": "ACShadows_Ach_31",
+          "name": "Giant Slayer",
+          "desc": "Assassinate a powerful guardian in one go"
+        },
+        "32": {
+          "api": "ACShadows_Ach_32",
+          "name": "Adept Samurai",
+          "desc": "Perform your first Finisher as Yasuke"
+        },
+        "33": {
+          "api": "ACShadows_Ach_33",
+          "name": "Master Samurai",
+          "desc": "Parry an incoming projectile"
+        },
+        "34": {
+          "api": "ACShadows_Ach_34",
+          "name": "Unstoppable",
+          "desc": "Use Samurai Stand before performing a Finisher on an enemy"
+        },
+        "35": {
+          "api": "ACShadows_Ach_35",
+          "name": "This is Japan, Actually",
+          "desc": "Kick an enemy from a high place"
+        },
+        "36": {
+          "api": "ACShadows_Ach_36",
+          "name": "Overdesign III",
+          "desc": "Perform a Finisher on an enemy that is both Poisoned and Dazed"
+        },
+        "37": {
+          "api": "ACShadows_Ach_37",
+          "name": "Final Hearing",
+          "desc": "Sheath your weapon immediately after an enemy dies from Bleed"
+        },
+        "38": {
+          "api": "ACShadows_Ach_38",
+          "name": "Adventurer",
+          "desc": "Shoot an enemy in the knee with an arrow"
+        },
+        "39": {
+          "api": "ACShadows_Ach_39",
+          "name": "Mortal Reminder",
+          "desc": "Complete an Objective Board"
+        },
+        "40": {
+          "api": "ACShadows_Ach_40",
+          "name": "Test Your Might",
+          "desc": "Defeat the final enemy in the tournament"
+        },
+        "41": {
+          "api": "ACShadows_Ach_41",
+          "name": "Kofun Raider",
+          "desc": "Complete your first kofun"
+        },
+        "42": {
+          "api": "ACShadows_Ach_42",
+          "name": "Good Form",
+          "desc": "Complete your first kata"
+        },
+        "43": {
+          "api": "ACShadows_Ach_43",
+          "name": "Zen Master",
+          "desc": "Complete all Kuji-kiri"
+        },
+        "44": {
+          "api": "ACShadows_Ach_44",
+          "name": "A Rare Occurrence",
+          "desc": "Complete all legendary sumi-e"
+        },
+        "45": {
+          "api": "ACShadows_Ach_45",
+          "name": "Collector",
+          "desc": "Complete a collection"
+        },
+        "46": {
+          "api": "ACShadows_Ach_46",
+          "name": "Sole Sanctum",
+          "desc": "Unlock the Hideout"
+        },
+        "47": {
+          "api": "ACShadows_Ach_47",
+          "name": "Chase the Morning",
+          "desc": "Add a sumi-e to the Hideout"
+        },
+        "48": {
+          "api": "ACShadows_Ach_48",
+          "name": "Against Wood and Stone",
+          "desc": "Fully upgrade a building in the Hideout"
+        },
+        "49": {
+          "api": "ACShadows_Ach_49",
+          "name": "Everybody Benefits!",
+          "desc": "Adopt a pet"
+        },
+        "50": {
+          "api": "ACShadows_Ach_50",
+          "name": "Happy Place",
+          "desc": "Reach the highest point on the map"
+        },
+        "51": {
+          "api": "ACShadows_Ach_51",
+          "name": "Pathfinder",
+          "desc": "Visit every province on the map"
+        },
+        "52": {
+          "api": "ACShadows_Ach_52",
+          "name": "Scouting Mission",
+          "desc": "Gather information using a scout"
+        },
+        "53": {
+          "api": "ACShadows_Ach_53",
+          "name": "Would You Kindly?",
+          "desc": "Complete a contract in each province"
+        },
+        "54": {
+          "api": "ACShadows_Ach_54",
+          "name": "Made You Look!",
+          "desc": "Look for treasure behind the waterfall in the Hideout"
+        },
+        "55": {
+          "api": "ACShadows_Ach_55",
+          "name": "Critical Hit!",
+          "desc": "Complete the Seta River Killers"
+        },
+        "56": {
+          "api": "ACShadows_Ach_56",
+          "name": "Enjoy the Ride",
+          "desc": "Reach Level 80"
+        },
+        "57": {
+          "api": "ACShadows_Ach_57",
+          "name": "Stars Unseen",
+          "desc": "Reach Knowledge Rank 10"
+        },
+        "58": {
+          "api": "ACShadows_Ach_58",
+          "name": "Worth Its Wait",
+          "desc": "Obtain two golden katana"
+        },
+        "59": {
+          "api": "ACShadows_Ach_59",
+          "name": "Ran",
+          "desc": "Escape Sumoto Castle (Claws of Awaji)"
+        },
+        "60": {
+          "api": "ACShadows_Ach_60",
+          "name": "Hunters Hunted",
+          "desc": "Defeat all three of Yukari's taisho (Claws of Awaji)"
+        },
+        "61": {
+          "api": "ACShadows_Ach_61",
+          "name": "Unity",
+          "desc": "Return the Regalia to the Emperor (Claws of Awaji)"
+        },
+        "62": {
+          "api": "ACShadows_Ach_62",
+          "name": "Clawless",
+          "desc": "Eliminate all targets in Awaji (Claws of Awaji)"
+        },
+        "63": {
+          "api": "ACShadows_Ach_63",
+          "name": "The Stick of Truth",
+          "desc": "Equip a Legendary Bo (Claws of Awaji)"
+        },
+        "64": {
+          "api": "ACShadows_Ach_64",
+          "name": "One, Two, Sweep",
+          "desc": "Eliminate an enemy after using all three postures of the Bo in a single combat (Claws of Awaji)"
+        },
+        "65": {
+          "api": "ACShadows_Ach_65",
+          "name": "Slice of Life",
+          "desc": "Kill 5 enemies with one single Wind Slash strike (Claws of Awaji)"
+        },
+        "66": {
+          "api": "ACShadows_Ach_66",
+          "name": "Backfire",
+          "desc": "Kill an enemy with a Tezutsu that you dropped after being hit by that enemy (Claws of Awaji)"
+        },
+        "67": {
+          "api": "ACShadows_Ach_67",
+          "name": "Assassin's Focus",
+          "desc": "Eliminate 7 enemies through one single use of Windstep (Claws of Awaji)"
+        },
+        "68": {
+          "api": "ACShadows_Ach_68",
+          "name": "Boat Rocked",
+          "desc": "Defeat the Old Ashigaru (Claws of Awaji)"
+        },
+        "69": {
+          "api": "ACShadows_Ach_69",
+          "name": "Breathtaking!",
+          "desc": "Complete all Landscape Sumi-e in Awaji (Claws of Awaji)"
+        },
+        "70": {
+          "api": "ACShadows_Ach_70",
+          "name": "Master Builder",
+          "desc": "Reach Hideout level 13"
+        },
+        "71": {
+          "api": "ACShadows_Ach_71",
+          "name": "Skill Swap",
+          "desc": "Train Kinu and Kane"
+        },
+        "72": {
+          "api": "ACShadows_Ach_72",
+          "name": "All Clear",
+          "desc": "Complete 5 Corrupted Castles"
+        },
+        "73": {
+          "api": "ACShadows_Ach_73",
+          "name": "End of Order",
+          "desc": "Defeat the Templars"
+        },
+        "74": {
+          "api": "ACShadows_Ach_74",
+          "name": "Infinite Introduction",
+          "desc": "Activate an Exploit"
+        },
+        "75": {
+          "api": "ACShadows_Ach_75",
+          "name": "MOD Runner",
+          "desc": "Complete a Challenge Level 10 Domain"
+        }
+      }
+    },
+    {
+      "slug": "valiant_hearts",
+      "name": "Valiant Hearts: The Great War",
+      "generation": "R1",
+      "arch": "x86",
+      "exe": "Valiant Hearts.exe",
+      "uplay_ids": [
+        "659",
+        "661"
+      ],
+      "steam_appid": "260230",
+      "key_prefix": "VHTGW_Ach_",
+      "zero_pad": 0,
+      "achievement_count": 20,
+      "notes": "Achievement data from Steam; not live-tested yet.",
+      "achievements": {
+        "1": {
+          "api": "VHTGW_Ach_1",
+          "name": "Forward, March",
+          "desc": "Raise the flag at the end of the basic training"
+        },
+        "2": {
+          "api": "VHTGW_Ach_2",
+          "name": "A new friendship is born",
+          "desc": "Shoot the tractor before it crushes Emile"
+        },
+        "3": {
+          "api": "VHTGW_Ach_3",
+          "name": "It's all fire and death now...",
+          "desc": "Witness the zeppelin crash"
+        },
+        "4": {
+          "api": "VHTGW_Ach_4",
+          "name": "A glimmer of hope",
+          "desc": "Rescue Karl from underneath the zeppelin"
+        },
+        "5": {
+          "api": "VHTGW_Ach_5",
+          "name": "Cease-fire?",
+          "desc": "Finish the Douaumont Fort mission"
+        },
+        "6": {
+          "api": "VHTGW_Ach_6",
+          "name": "Revenge never meant happiness",
+          "desc": "Defeat the Baron Von Dorf"
+        },
+        "7": {
+          "api": "VHTGW_Ach_7",
+          "name": "So close yet so far!",
+          "desc": "Escape the French army with Anna and Karl"
+        },
+        "8": {
+          "api": "VHTGW_Ach_8",
+          "name": "Some will survive...",
+          "desc": "Save Karl"
+        },
+        "9": {
+          "api": "VHTGW_Ach_9",
+          "name": "... Some will not",
+          "desc": "Finish the game"
+        },
+        "10": {
+          "api": "VHTGW_Ach_10",
+          "name": "Ypres' wake-up call",
+          "desc": "Ring the bell 3 times in Ypres"
+        },
+        "11": {
+          "api": "VHTGW_Ach_11",
+          "name": "Helpful Laundryman",
+          "desc": "Push all the laundry bags"
+        },
+        "12": {
+          "api": "VHTGW_Ach_12",
+          "name": "Brothers' Keeper",
+          "desc": "Save your entire platoon during the battle of Somme"
+        },
+        "13": {
+          "api": "VHTGW_Ach_13",
+          "name": "King of the hill 145",
+          "desc": "Shoot the German flag with the cannon at Vimy's ridge"
+        },
+        "14": {
+          "api": "VHTGW_Ach_14",
+          "name": "Healing Hero",
+          "desc": "Save Karl for the third time without making any mistakes"
+        },
+        "15": {
+          "api": "VHTGW_Ach_15",
+          "name": "Good doggy",
+          "desc": "Pet the dog"
+        },
+        "16": {
+          "api": "VHTGW_Ach_16",
+          "name": "Taxi Racer",
+          "desc": "Complete 1 taxi mission without damaging the car"
+        },
+        "17": {
+          "api": "VHTGW_Ach_17",
+          "name": "Never forget",
+          "desc": "Find 5 historical items"
+        },
+        "18": {
+          "api": "VHTGW_Ach_18",
+          "name": "To those who fell",
+          "desc": "Find 50 historical items"
+        },
+        "19": {
+          "api": "VHTGW_Ach_19",
+          "name": "They'll all be remembered",
+          "desc": "Find every single historical item"
+        },
+        "20": {
+          "api": "VHTGW_Ach_20",
+          "name": "Knowledge is power",
+          "desc": "Read 30 historical facts"
+        }
+      }
     }
   ]
 }

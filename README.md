@@ -30,7 +30,7 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs â
   - Every file write uses atomic replacement, SHA-256 hash verification, persistent manifests, antivirus quarantine detection (`WinError 225` / `Errno 22`), and 1-click full rollback.
   - Built-in UAC elevation fallback (`ShellExecuteW("runas")`) for titles requiring Administrator privileges (`WinError 740`).
 - **Built-in Catalog & Keyless Steam Schema Fetcher:**
-  - Ships with **27 pre-configured Ubisoft titles** (1,500+ Steam achievement schemas) plus 1-click **+ Fetch Game from Steam** (no Steam API key required).
+  - Ships with **35 pre-configured Ubisoft titles** (1,700+ Steam achievement schemas) plus 1-click **+ Fetch Game from Steam** (no Steam API key required).
 - **Local JSON Mirroring & Persistent Diagnostics (`core/app_logger.py`):**
   - Atomic writes to `GSE Saves` with optional **Local JSON mirroring to Achievement Watcher** (`Goldberg SteamEmu Saves`) for full compatibility with both Achievement Watcher Next and 1.6.8.
   - **Check Game Log** inside `Quick Play` parses both `uplay_ach_debug.log` (Light Proxy) and `LumaPlay.log` in one click.

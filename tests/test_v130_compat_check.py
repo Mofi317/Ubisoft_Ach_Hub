@@ -112,3 +112,25 @@ def test_library_folder_is_split_into_games_and_nothing_is_written(tmp_path: Pat
 def test_coverage_counts_every_known_game() -> None:
     games = cc.load_games_db()
     assert sum(n for _a, _b, n, _t in cc.coverage(games)) == len(games)
+
+
+def test_every_exe_name_points_to_one_game(tmp_path: Path) -> None:
+    """Two games with the same EXE name would silently get each other's achievements."""
+    from core.detector import match_game_by_exe
+
+    games = cc.load_games_db()
+    names = [g["exe"].lower() for g in games if g["exe"]]
+    assert len(names) == len(set(names))
+    assert {g["slug"] for g in games if not g["exe"]} == {
+        "ac_chronicles_china", "ac_chronicles_india", "ac_chronicles_russia"
+    }
+    (tmp_path / "ACCGame-Win32-Shipping.exe").write_bytes(b"MZ")
+    assert match_game_by_exe(tmp_path, {"games": games}) == (None, None)
+    (tmp_path / "fc3_blooddragon_d3d11.exe").write_bytes(b"MZ")
+    found, _exe = match_game_by_exe(tmp_path, {"games": games})
+    assert found is not None and found["slug"] == "far_cry_3_blood_dragon"
+
+
+def test_achievement_counts_match_the_entries() -> None:
+    for game in cc.load_games_db():
+        assert game["achievement_count"] == len(game["achievements"]), game["slug"]
