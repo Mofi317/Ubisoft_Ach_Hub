@@ -812,7 +812,7 @@ void RecordRuntimeProductId(uint32_t productId, UbiGeneration gen, const char* s
            << "\",\"module\":\"" << JsonEscape(modStr)
            << "\",\"product_id\":" << productId
            << ",\"timestamp\":" << ts << "}\n";
-        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), true);
+        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
     } catch (...) {}
 }
 
@@ -870,7 +870,7 @@ void RecordAchievementUnlockImmediate(
            << ",\"api_key\":\"" << JsonEscape(apiKey)
            << "\",\"status\":\"" << JsonEscape(writeStatus)
            << "\",\"earned_time\":" << nowTs << "}\n";
-        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), true);
+        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
     } catch (...) {}
 }
 
@@ -890,6 +890,7 @@ void RecordActionsCompletedImmediate(
         const std::string prodStr = EffectiveProductIdStringLocked();
 
         std::string joined;
+        std::string actionsBatch;
         for (uint32_t i = 0; i < clampedCount; ++i) {
             const char* rawPtr = actionIdsUtf8[i];
             if (!rawPtr) continue;
@@ -908,7 +909,7 @@ void RecordActionsCompletedImmediate(
                    << "\",\"product_id\":\"" << JsonEscape(prodStr)
                    << "\",\"action_id\":\"" << JsonEscape(actName)
                    << "\",\"timestamp\":" << nowTs << "}\n";
-                WriteAppendLineImmediateW(g_actionsJsonlPathW, al.str(), true);
+                actionsBatch += al.str();
 
                 // If [ActionMap] explicitly maps this Club Action to a Steam/GSE achievement key, persist it
                 auto mapIt = g_actionMap.find(actName);
@@ -918,6 +919,9 @@ void RecordActionsCompletedImmediate(
                     WriteDebugLogRaw("ActionMap match: " + actName + " -> " + mapIt->second + " (" + st + ")");
                 }
             }
+        }
+        if (!actionsBatch.empty()) {
+            WriteAppendLineImmediateW(g_actionsJsonlPathW, actionsBatch, false);
         }
         if (!joined.empty()) {
             WriteDebugLogRaw("UPLAY_WIN_SetActionsCompleted -> " + joined + " | Module=" + modStr);

@@ -847,71 +847,95 @@ bool TryInstallInlineOrHotpatchLocked(
     }
 #endif
 
-    // Tier 1A: Standard 5-byte Inline Hook
-    size_t stolenLen = 0;
-    uint8_t entryBytes[5] = {0};
-    if (maxAllowedBytes >= 5) {
+    auto tryInline5B = [&]() -> bool {
+        size_t stolenLen = 0;
+        uint8_t entryBytes[5] = {0};
+        if (maxAllowedBytes < 5) return false;
         std::memcpy(entryBytes, reinterpret_cast<const void*>(entryAddr), 5);
-    }
-    if (maxAllowedBytes >= 5 &&
-        BuildRelocatedTrampoline(entryAddr, 5, maxAllowedBytes, *arena, trampoline, stolenLen)) {
+        if (!BuildRelocatedTrampoline(entryAddr, 5, maxAllowedBytes, *arena, trampoline, stolenLen)) {
+            return false;
+        }
         callableOrig.store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
         uint64_t orig8 = 0;
-        if (AtomicWrite5ByteJmp(entryAddr, jmpDest, entryBytes, &orig8)) {
-            AppliedPatch rec{};
-            rec.kind = PatchKind::Inline8Bytes;
-            rec.address = entryAddr;
-            rec.origU64 = orig8;
-            g_appliedPatches.push_back(rec);
-            outMethodTag = "Stage1-Inline5B";
-            return true;
+        if (!AtomicWrite5ByteJmp(entryAddr, jmpDest, entryBytes, &orig8)) {
+            return false;
         }
-    }
+        AppliedPatch rec{};
+        rec.kind = PatchKind::Inline8Bytes;
+        rec.address = entryAddr;
+        rec.origU64 = orig8;
+        g_appliedPatches.push_back(rec);
+        outMethodTag = "Stage1-Inline5B";
+        return true;
+    };
 
-    // Tier 1B: Hotpatch Above (5 preceding 0x90/0xCC padding bytes + 2-byte EB F9 short jump)
-    if (maxAllowedBytes >= 2 && CheckHotpatchPaddingAbove(entryAddr, moduleBase)) {
+    auto tryHotpatchAbove = [&]() -> bool {
+        if (maxAllowedBytes < 2 || !CheckHotpatchPaddingAbove(entryAddr, moduleBase)) {
+            return false;
+        }
+        uintptr_t hpDest = jmpDest;
 #ifdef _WIN64
-        if (jmpDest == detourAddr) {
+        if (hpDest == detourAddr) {
             const intptr_t hpRel = static_cast<intptr_t>(detourAddr) - static_cast<intptr_t>(entryAddr);
             if (hpRel < INT32_MIN || hpRel > INT32_MAX) {
-                jmpDest = EmitRelayJumpStub(*arena, detourAddr);
-                if (jmpDest == 0) return false;
+                hpDest = EmitRelayJumpStub(*arena, detourAddr);
+                if (hpDest == 0) return false;
             }
         }
 #endif
+        size_t stolenLen = 0;
         SHORT entry16 = 0;
         std::memcpy(&entry16, reinterpret_cast<const void*>(entryAddr), sizeof(entry16));
         uint8_t padBytes[5];
         std::memcpy(padBytes, reinterpret_cast<const void*>(entryAddr - 5), 5);
-        if (BuildRelocatedTrampoline(entryAddr, 2, maxAllowedBytes, *arena, trampoline, stolenLen)) {
-            callableOrig.store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
-            // 1. Write 5-byte E9 jump into preceding padding [entryAddr - 5, entryAddr)
-            if (!AtomicWrite5ByteJmp(entryAddr - 5, jmpDest, padBytes, nullptr)) {
-                return false;
-            }
-            // 2. Atomically write 2-byte EB F9 (0xF9EB little-endian) at entryAddr
-            DWORD oldProt = 0;
-            if (!VirtualProtect(reinterpret_cast<LPVOID>(entryAddr), 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
-                return false;
-            }
-            auto* p16 = reinterpret_cast<volatile SHORT*>(entryAddr);
-            const SHORT ebF9 = static_cast<SHORT>(static_cast<uint16_t>(0xF9EBu));
-            const bool written = _InterlockedCompareExchange16(p16, ebF9, entry16) == entry16;
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(entryAddr), 2);
-            DWORD dummy = 0;
-            VirtualProtect(reinterpret_cast<LPVOID>(entryAddr), 4, oldProt, &dummy);
-            if (!written) {
-                return false; // Entry changed under us; the jump left in the padding is unreachable
-            }
-
-            AppliedPatch rec{};
-            rec.kind = PatchKind::Hotpatch2Bytes;
-            rec.address = entryAddr;
-            rec.origU16 = static_cast<uint16_t>(entry16);
-            g_appliedPatches.push_back(rec);
-            outMethodTag = "Stage1-HotpatchAbove";
-            return true;
+        if (!BuildRelocatedTrampoline(entryAddr, 2, maxAllowedBytes, *arena, trampoline, stolenLen)) {
+            return false;
         }
+        callableOrig.store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
+        // 1. Write 5-byte E9 jump into preceding padding [entryAddr - 5, entryAddr)
+        if (!AtomicWrite5ByteJmp(entryAddr - 5, hpDest, padBytes, nullptr)) {
+            return false;
+        }
+        // 2. Atomically write 2-byte EB F9 (0xF9EB little-endian) at entryAddr
+        DWORD oldProt = 0;
+        if (!VirtualProtect(reinterpret_cast<LPVOID>(entryAddr), 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            return false;
+        }
+        auto* p16 = reinterpret_cast<volatile SHORT*>(entryAddr);
+        const SHORT ebF9 = static_cast<SHORT>(static_cast<uint16_t>(0xF9EBu));
+        const bool written = _InterlockedCompareExchange16(p16, ebF9, entry16) == entry16;
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(entryAddr), 2);
+        DWORD dummy = 0;
+        VirtualProtect(reinterpret_cast<LPVOID>(entryAddr), 4, oldProt, &dummy);
+        if (!written) {
+            return false; // Entry changed under us; the jump left in the padding is unreachable
+        }
+
+        AppliedPatch rec{};
+        rec.kind = PatchKind::Hotpatch2Bytes;
+        rec.address = entryAddr;
+        rec.origU16 = static_cast<uint16_t>(entry16);
+        g_appliedPatches.push_back(rec);
+        outMethodTag = "Stage1-HotpatchAbove";
+        return true;
+    };
+
+    // When the first instruction is 2-4 bytes and hotpatch padding exists above the entry point,
+    // prefer Tier 1B (2-byte EB F9 inside the first instruction) over Tier 1A (5-byte inline) so
+    // live patching never crosses an instruction boundary while other threads may be executing.
+    const hde::DecodedInst firstInst = (maxAllowedBytes > 0)
+        ? hde::Decode(reinterpret_cast<const uint8_t*>(entryAddr), maxAllowedBytes, kIs64Bit)
+        : hde::DecodedInst{};
+    const bool preferHotpatch = firstInst.valid && !firstInst.unsupported &&
+        firstInst.length >= 2 && firstInst.length < 5 &&
+        CheckHotpatchPaddingAbove(entryAddr, moduleBase);
+
+    if (preferHotpatch) {
+        if (tryHotpatchAbove()) return true;
+        if (tryInline5B()) return true;
+    } else {
+        if (tryInline5B()) return true;
+        if (tryHotpatchAbove()) return true;
     }
 
     return false;

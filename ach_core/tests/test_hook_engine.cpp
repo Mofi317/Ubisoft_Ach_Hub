@@ -187,6 +187,7 @@ int main() {
     const uint8_t hotpatchCode[] = {0x33, 0xC0, 0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3}; // xor eax,eax; mov eax,42; ret
     TestCallersDuringInstall("inline", inlineCode, sizeof(inlineCode), 6, "Stage1-Inline5B");
     TestCallersDuringInstall("hotpatch", hotpatchCode, sizeof(hotpatchCode), 2, "Stage1-HotpatchAbove");
+    TestCallersDuringInstall("hotpatch-preferred", hotpatchCode, sizeof(hotpatchCode), sizeof(hotpatchCode), "Stage1-HotpatchAbove");
     TestChangedPrologueIsLeftAlone();
     TestSuccessMeansJumpIsWritten();
     std::printf("%s (%d failure(s))\n", g_failures ? "HOOK INSTALL TESTS FAILED" : "HOOK INSTALL TESTS PASSED", g_failures);
