@@ -113,6 +113,8 @@ foreach ($m in $Matrix) {
     $r2LdrObj = Join-Path $objDir "mock_r2_loader.obj"
     $compObj  = Join-Path $objDir "mock_companion.obj"
     $mainObj  = Join-Path $objDir "test_harness_main.obj"
+    $hookObj  = Join-Path $objDir "test_hook_engine.obj"
+    $hookExe  = Join-Path $sandbox "test_hook_engine.exe"
 
     $r1LdrLib = Join-Path $objDir "r1_loader.lib"
     $r2LdrLib = Join-Path $objDir "r2_loader.lib"
@@ -136,10 +138,23 @@ foreach ($m in $Matrix) {
         ('link.exe /nologo /DLL /IMPLIB:"{0}" /OUT:"{1}" "{2}" "{3}" "{4}" /DELAYLOAD:{5} delayimp.lib kernel32.lib' -f $compLib, (Join-Path $sandbox $m.CompanionDll), $compObj, $r1LdrLib, $r2LdrLib, $m.R2LoaderDll),
 
         ('cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /Fo"{0}" "ach_core\tests\test_harness_main.cpp"' -f $mainObj),
-        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f (Join-Path $sandbox $m.HarnessExe), $mainObj)
+        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f (Join-Path $sandbox $m.HarnessExe), $mainObj),
+
+        ('cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo"{0}" "ach_core\tests\test_hook_engine.cpp"' -f $hookObj),
+        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f $hookExe, $hookObj)
     )
 
     Invoke-VcBuildBatch -VcArch $m.VcArch -WorkDir $RepoRoot -BatchDir $objDir -Cmds $cmds
+
+    # White-box hook installer tests (callers racing the install, checked patch writes).
+    # The exe name must not contain "install"/"setup"/"update"/"patch": Windows would demand elevation for the
+    # x86 build and it would never run. The final PASSED line is required so that cannot go unnoticed.
+    $hookOut = @(& $hookExe)
+    $hookExit = $LASTEXITCODE
+    $hookOut | ForEach-Object { Write-Host $_ }
+    if ($hookExit -ne 0 -or -not ($hookOut -match '^HOOK INSTALL TESTS PASSED')) {
+        throw "test_hook_engine.exe failed or did not run for $($m.Arch) (exit code $hookExit)"
+    }
 
     # Stage ach_core as `version.dll` + isolated `ach_core.ini` inside sandbox
     Copy-Item -LiteralPath (Join-Path $RepoRoot $m.AchCoreDll) -Destination (Join-Path $sandbox "version.dll") -Force

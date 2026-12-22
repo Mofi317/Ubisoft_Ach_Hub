@@ -38,7 +38,7 @@ PVOID             g_ldrCookie       = nullptr;
 FnLdrUnregisterDllNotification g_pfnLdrUnregister = nullptr;
 
 using FnLoadLibraryExW = HMODULE(WINAPI*)(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags);
-std::atomic<FnLoadLibraryExW> g_origLoadLibraryExW{nullptr};
+std::atomic<void*> g_origLoadLibraryExW{nullptr}; // FnLoadLibraryExW trampoline
 
 std::wstring g_windowsDirLowerW;
 std::wstring g_system32DirLowerW;
@@ -753,7 +753,14 @@ bool BuildRelocatedTrampoline(
     return true;
 }
 
-bool AtomicWrite5ByteJmp(uintptr_t patchAddr, uintptr_t jmpTarget, uint64_t* outOrig8) noexcept {
+// Replaces the first 5 bytes at `patchAddr` with `E9 rel32`, but only while they still equal `expected5`
+// (the bytes the trampoline was built from). Returns true only if the jump was really written.
+bool AtomicWrite5ByteJmp(
+    uintptr_t patchAddr,
+    uintptr_t jmpTarget,
+    const uint8_t (&expected5)[5],
+    uint64_t* outOrig8
+) noexcept {
     const intptr_t rel = static_cast<intptr_t>(jmpTarget) - static_cast<intptr_t>(patchAddr + 5);
     if (!FitsInSignedRel32(rel)) {
         return false;
@@ -764,26 +771,34 @@ bool AtomicWrite5ByteJmp(uintptr_t patchAddr, uintptr_t jmpTarget, uint64_t* out
         return false;
     }
 
-    auto* p64 = reinterpret_cast<volatile LONGLONG*>(patchAddr);
-    LONGLONG cur = _InterlockedCompareExchange64(p64, 0, 0);
-    if (outOrig8) {
-        *outOrig8 = static_cast<uint64_t>(cur);
-    }
-
-    uint8_t patchedBytes[8];
-    std::memcpy(patchedBytes, &cur, 8);
-    patchedBytes[0] = 0xE9;
     const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patchedBytes + 1, &rel32, sizeof(int32_t));
+    auto* p64 = reinterpret_cast<volatile LONGLONG*>(patchAddr);
+    bool written = false;
+    // Retry when only the 3 trailing bytes (not ours) changed between the read and the swap.
+    for (int attempt = 0; attempt < 64 && !written; ++attempt) {
+        const LONGLONG cur = _InterlockedCompareExchange64(p64, 0, 0);
+        uint8_t patchedBytes[8];
+        std::memcpy(patchedBytes, &cur, 8);
+        if (std::memcmp(patchedBytes, expected5, 5) != 0) {
+            break; // Another hook engine changed the prologue: our trampoline would be stale
+        }
+        patchedBytes[0] = 0xE9;
+        std::memcpy(patchedBytes + 1, &rel32, sizeof(int32_t));
 
-    LONGLONG desired = 0;
-    std::memcpy(&desired, patchedBytes, 8);
-    _InterlockedCompareExchange64(p64, desired, cur);
+        LONGLONG desired = 0;
+        std::memcpy(&desired, patchedBytes, 8);
+        if (_InterlockedCompareExchange64(p64, desired, cur) == cur) {
+            written = true;
+            if (outOrig8) {
+                *outOrig8 = static_cast<uint64_t>(cur);
+            }
+        }
+    }
 
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), 8);
     DWORD dummy = 0;
     VirtualProtect(reinterpret_cast<LPVOID>(patchAddr), 8, oldProt, &dummy);
-    return true;
+    return written;
 }
 
 bool CheckHotpatchPaddingAbove(uintptr_t entryAddr, uintptr_t moduleBase) noexcept {
@@ -804,17 +819,20 @@ bool CheckHotpatchPaddingAbove(uintptr_t entryAddr, uintptr_t moduleBase) noexce
     return true;
 }
 
-// Generic Stage 1 inline / hotpatch installer (also used for kernelbase!LoadLibraryExW)
+// Generic Stage 1 inline / hotpatch installer (also used for kernelbase!LoadLibraryExW).
+// Stores the trampoline in `callableOrig` BEFORE the entry point is patched: other threads can reach the
+// detour the instant the jump is live. When this returns false the entry point is not hooked and the
+// caller must set `callableOrig` itself.
 bool TryInstallInlineOrHotpatchLocked(
     uintptr_t moduleBase,
     DWORD imageSize,
     uintptr_t entryAddr,
     size_t maxAllowedBytes,
     uintptr_t detourAddr,
-    uintptr_t& outTrampoline,
+    std::atomic<void*>& callableOrig,
     const char*& outMethodTag
 ) {
-    outTrampoline = 0;
+    uintptr_t trampoline = 0;
     outMethodTag = "none";
 
     ModuleArena* arena = GetOrCreateArenaLocked(moduleBase, imageSize, /*requireSigned2GB=*/true, /*requireEatRva=*/false);
@@ -831,10 +849,15 @@ bool TryInstallInlineOrHotpatchLocked(
 
     // Tier 1A: Standard 5-byte Inline Hook
     size_t stolenLen = 0;
+    uint8_t entryBytes[5] = {0};
+    if (maxAllowedBytes >= 5) {
+        std::memcpy(entryBytes, reinterpret_cast<const void*>(entryAddr), 5);
+    }
     if (maxAllowedBytes >= 5 &&
-        BuildRelocatedTrampoline(entryAddr, 5, maxAllowedBytes, *arena, outTrampoline, stolenLen)) {
+        BuildRelocatedTrampoline(entryAddr, 5, maxAllowedBytes, *arena, trampoline, stolenLen)) {
+        callableOrig.store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
         uint64_t orig8 = 0;
-        if (AtomicWrite5ByteJmp(entryAddr, jmpDest, &orig8)) {
+        if (AtomicWrite5ByteJmp(entryAddr, jmpDest, entryBytes, &orig8)) {
             AppliedPatch rec{};
             rec.kind = PatchKind::Inline8Bytes;
             rec.address = entryAddr;
@@ -856,9 +879,14 @@ bool TryInstallInlineOrHotpatchLocked(
             }
         }
 #endif
-        if (BuildRelocatedTrampoline(entryAddr, 2, maxAllowedBytes, *arena, outTrampoline, stolenLen)) {
+        SHORT entry16 = 0;
+        std::memcpy(&entry16, reinterpret_cast<const void*>(entryAddr), sizeof(entry16));
+        uint8_t padBytes[5];
+        std::memcpy(padBytes, reinterpret_cast<const void*>(entryAddr - 5), 5);
+        if (BuildRelocatedTrampoline(entryAddr, 2, maxAllowedBytes, *arena, trampoline, stolenLen)) {
+            callableOrig.store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
             // 1. Write 5-byte E9 jump into preceding padding [entryAddr - 5, entryAddr)
-            if (!AtomicWrite5ByteJmp(entryAddr - 5, jmpDest, nullptr)) {
+            if (!AtomicWrite5ByteJmp(entryAddr - 5, jmpDest, padBytes, nullptr)) {
                 return false;
             }
             // 2. Atomically write 2-byte EB F9 (0xF9EB little-endian) at entryAddr
@@ -867,24 +895,25 @@ bool TryInstallInlineOrHotpatchLocked(
                 return false;
             }
             auto* p16 = reinterpret_cast<volatile SHORT*>(entryAddr);
-            const SHORT orig16 = _InterlockedCompareExchange16(p16, 0, 0);
             const SHORT ebF9 = static_cast<SHORT>(static_cast<uint16_t>(0xF9EBu));
-            _InterlockedCompareExchange16(p16, ebF9, orig16);
+            const bool written = _InterlockedCompareExchange16(p16, ebF9, entry16) == entry16;
             FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(entryAddr), 2);
             DWORD dummy = 0;
             VirtualProtect(reinterpret_cast<LPVOID>(entryAddr), 4, oldProt, &dummy);
+            if (!written) {
+                return false; // Entry changed under us; the jump left in the padding is unreachable
+            }
 
             AppliedPatch rec{};
             rec.kind = PatchKind::Hotpatch2Bytes;
             rec.address = entryAddr;
-            rec.origU16 = static_cast<uint16_t>(orig16);
+            rec.origU16 = static_cast<uint16_t>(entry16);
             g_appliedPatches.push_back(rec);
             outMethodTag = "Stage1-HotpatchAbove";
             return true;
         }
     }
 
-    outTrampoline = 0;
     return false;
 }
 
@@ -1013,10 +1042,9 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
             stage1Method = "Stage0-AliasedSkipInline";
         } else {
             // --- Stage 1: Inline 5-Byte Hook / Hotpatch Above ---
-            uintptr_t trampoline = 0;
             if (TryInstallInlineOrHotpatchLocked(
-                    base, imageSize, entryAddr, maxBytesToNextExport, detourAddr, trampoline, stage1Method)) {
-                slot.callableOrig[fnId].store(reinterpret_cast<void*>(trampoline), std::memory_order_release);
+                    base, imageSize, entryAddr, maxBytesToNextExport, detourAddr,
+                    slot.callableOrig[fnId], stage1Method)) {
                 stage1Applied = true;
             } else {
                 // Short unpadded stub (< 5 bytes, e.g. 1-byte ret or 3-byte xor eax,eax; ret without padding)
@@ -1556,7 +1584,7 @@ VOID CALLBACK OnLdrNotifyTpWaitCallback(
 // --- Post-Call Hook on kernelbase!LoadLibraryExW (closes async worker microsecond race!) ---
 
 HMODULE WINAPI Hook_KernelBase_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    FnLoadLibraryExW orig = g_origLoadLibraryExW.load(std::memory_order_acquire);
+    const auto orig = reinterpret_cast<FnLoadLibraryExW>(g_origLoadLibraryExW.load(std::memory_order_acquire));
     if (!orig) {
         return nullptr;
     }
@@ -1604,7 +1632,6 @@ void InstallLoadLibraryExWPostHook() {
     std::lock_guard<std::mutex> lock(g_hookMtx);
     if (g_origLoadLibraryExW.load(std::memory_order_relaxed) != nullptr) return;
 
-    uintptr_t trampoline = 0;
     const char* method = "none";
     if (TryInstallInlineOrHotpatchLocked(
             base,
@@ -1612,11 +1639,11 @@ void InstallLoadLibraryExWPostHook() {
             targetAddr,
             32,
             reinterpret_cast<uintptr_t>(&Hook_KernelBase_LoadLibraryExW),
-            trampoline,
+            g_origLoadLibraryExW,
             method)) {
-        g_origLoadLibraryExW.store(reinterpret_cast<FnLoadLibraryExW>(trampoline), std::memory_order_release);
         LogDebug(std::string("Installed post-call hook on ") + hostName + "!LoadLibraryExW (" + method + ")");
     } else {
+        g_origLoadLibraryExW.store(nullptr, std::memory_order_release);
         LogDebug(std::string("WARNING: Could not inline-hook ") + hostName + "!LoadLibraryExW; relying on LdrRegisterDllNotification.");
     }
 }
@@ -1717,13 +1744,15 @@ void ShutdownHookEngineCleanly() noexcept {
             DWORD oldProt = 0;
             if (VirtualProtect(reinterpret_cast<LPVOID>(it->address), 8, PAGE_EXECUTE_READWRITE, &oldProt)) {
                 auto* p64 = reinterpret_cast<volatile LONGLONG*>(it->address);
-                LONGLONG cur = _InterlockedCompareExchange64(p64, 0, 0);
-                uint8_t restored[8];
-                std::memcpy(restored, &cur, 8);
-                std::memcpy(restored, &it->origU64, 5); // Restore only the 5 stolen bytes
+                LONGLONG cur = 0;
                 LONGLONG desired = 0;
-                std::memcpy(&desired, restored, 8);
-                _InterlockedCompareExchange64(p64, desired, cur);
+                do {
+                    cur = _InterlockedCompareExchange64(p64, 0, 0);
+                    uint8_t restored[8];
+                    std::memcpy(restored, &cur, 8);
+                    std::memcpy(restored, &it->origU64, 5); // Restore only the 5 stolen bytes
+                    std::memcpy(&desired, restored, 8);
+                } while (_InterlockedCompareExchange64(p64, desired, cur) != cur);
                 FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(it->address), 8);
                 DWORD dummy = 0;
                 VirtualProtect(reinterpret_cast<LPVOID>(it->address), 8, oldProt, &dummy);
@@ -1732,8 +1761,7 @@ void ShutdownHookEngineCleanly() noexcept {
             DWORD oldProt = 0;
             if (VirtualProtect(reinterpret_cast<LPVOID>(it->address), 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
                 auto* p16 = reinterpret_cast<volatile SHORT*>(it->address);
-                const SHORT cur = _InterlockedCompareExchange16(p16, 0, 0);
-                _InterlockedCompareExchange16(p16, static_cast<SHORT>(it->origU16), cur);
+                _InterlockedExchange16(p16, static_cast<SHORT>(it->origU16));
                 FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(it->address), 2);
                 DWORD dummy = 0;
                 VirtualProtect(reinterpret_cast<LPVOID>(it->address), 4, oldProt, &dummy);
