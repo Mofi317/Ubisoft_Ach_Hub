@@ -82,7 +82,7 @@ jobs:
           MSYS2_ROOT: "${{ steps.msys2.outputs.msys2-location }}"
         run: |
           $env:PATH = "$env:MSYS2_ROOT\mingw32\bin;$env:MSYS2_ROOT\ucrt64\bin;$env:PATH"
-          python -m pytest -q tests/test_beta_hardening.py tests/test_ali213_guard.py
+          python -m pytest -q tests/test_beta_hardening.py tests/test_ali213_guard.py tests/test_v130_native_proxy_options.py
 
       - name: Build clean Public --onedir ZIP
         shell: pwsh

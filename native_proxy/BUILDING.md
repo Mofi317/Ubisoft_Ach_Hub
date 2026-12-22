@@ -54,19 +54,19 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 1,391,104 | `46b32c9d4097d49c8988d7161978775d2c16dc8d43a2c6c5bdd6c96195636098` |
-| `uplay_r1_proxy64.dll` | 1,228,288 | `c0b11a73b6d584f7f1609ebba850139f8ff175b46c533d75ae00c357ccb53d1d` |
-| `uplay_r1_sideload32.dll` | 1,387,008 | `c14249e33f15e62c963674bb8572dc21bf3049fbe23a8a07579ab67d92b2b78a` |
-| `uplay_r1_sideload64.dll` | 1,223,680 | `379d356f3a22f930f4684672f9367d2e2bfdd676e667afe1815796baa834d202` |
-| `uplay_r2_proxy32.dll` | 1,381,376 | `863db85c3dad6e2b0c30d82d54197b73305f524caac4a43ea550354779935399` |
-| `uplay_r2_proxy64.dll` | 1,218,560 | `07f4f31ce437767d601079e1b14b5fc38160b956425504b4ee0bc49216bab815` |
+| `uplay_r1_proxy32.dll` | 1,399,296 | `47af8295e4d89122efc3356f828e4c7aa7831e59ccb3465f8bfe5b62d69e65b9` |
+| `uplay_r1_proxy64.dll` | 1,233,920 | `2a5317a50a5788508fdd169a733e1c6aa497594de0208aafa135a63c4dab7ca2` |
+| `uplay_r1_sideload32.dll` | 1,387,520 | `087b8bad177ec777e77c9da9230be8caac1f7c3ce0d32aa9d9d401a2bcae72be` |
+| `uplay_r1_sideload64.dll` | 1,223,680 | `226e64e48e2941edb855ec350126a18b1c1c38e442a67119b55a94231e2c55e6` |
+| `uplay_r2_proxy32.dll` | 1,387,008 | `b3dc29a8285cfa2ce365bbb207984cc6bcd8172c9f7ad1cb5f0129e7e049f841` |
+| `uplay_r2_proxy64.dll` | 1,222,144 | `b559e4dc8afd6371dc837e39b8e01871f3f31aaa9bf25913faa697ffc830a018` |
 
 **MSVC R1 proxies:** toolset 14.44.35207.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 318,976 | `f481b838586cc35fb25fe0dac7f465250083c2e6ca416d020203c9658de0dfc6` |
-| `uplay_r1_proxy64.dll` | 396,800 | `3593f6313bf3671862c11b87679c70a3f22ff496f75e7d43b62774afeee7b78c` |
+| `uplay_r1_proxy32.dll` | 322,048 | `eb4cadef2118f699b88c01ca66fdc8d4926672c4fe4b1d8b1236e7b94347508a` |
+| `uplay_r1_proxy64.dll` | 401,408 | `b2083f9579d60a1bd468f5e89a2158835e877621e8ec226125a43bad89fad557` |
 
 **ach_core:** toolset 14.44.35207.
 
@@ -101,3 +101,15 @@ The proxy takes the name of the game's Ubisoft loader. The original stays beside
 
 `uplay_ach_map.ini` beside the DLL holds the Steam AppID and the achievement names. The Hub creates all of
 this and can roll it back.
+
+### Optional `[Settings]` keys
+
+Both are off by default, and the Hub does not write them. They are for tools that ship the proxy themselves.
+
+| Key | Effect when set to `1` |
+|---|---|
+| `RecordOnlyAccepted` | Saves an unlock only if the original loader accepts the call: R1 returns a nonzero C `bool`, R2 returns `0` or higher. A missing original counts as a refusal. By default every unlock is saved, because some cracks report failure for valid unlocks. |
+| `RawUnmappedIds` | Saves an id that is missing from `[Map]` as its bare number instead of `Achievement_<id>`. `KeyPrefix` still wins when it is set. The Hub treats this key as a sign that Achievement Watcher Next installed the proxy. |
+
+`uplay_ach_debug.log` stops growing at 1 MiB and is started again the next time the game runs. Set
+`DebugLog=0` to turn it off.

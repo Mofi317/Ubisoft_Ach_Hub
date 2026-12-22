@@ -75,6 +75,15 @@ static bool g_writeGSE = true;
 static bool g_writeGoldberg = false;
 static bool g_writeCodex = false;
 static bool g_enableLog = true;
+// The debug log never grows past this. A log left full by an earlier run is restarted on the first write.
+static const LONGLONG kMaxLogBytes = 1024 * 1024;
+static bool g_logSizeChecked = false;
+// Optional [Settings] keys, both off by default:
+//   RawUnmappedIds=1      an id missing from [Map] is saved as its bare number instead of "Achievement_<id>"
+//   RecordOnlyAccepted=1  an unlock is saved only if the original loader accepts the call. Off by default
+//                         because some cracks report failure for valid unlocks.
+static bool g_rawUnmappedIds = false;
+static bool g_recordOnlyAccepted = false;
 static bool g_earlyLogReady = false;
 static bool g_initialized = false;
 static std::map<long long, std::string> g_achMap;
@@ -190,6 +199,23 @@ static void WriteLog(const std::string& msg) {
         nullptr
     );
     if (hFile == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER logSize{};
+    if (GetFileSizeEx(hFile, &logSize) && logSize.QuadPart >= kMaxLogBytes) {
+        CloseHandle(hFile);
+        if (g_logSizeChecked) return;
+        g_logSizeChecked = true;
+        hFile = CreateFileW(
+            logPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            TRUNCATE_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) return;
+    }
+    g_logSizeChecked = true;
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -259,6 +285,8 @@ static void LoadConfig() {
             else if (key == "WriteCodex") g_writeCodex = ParseBool(val);
             else if (key == "CustomJsonDir") g_customJsonDirW = Utf8ToWide(val);
             else if (key == "DebugLog") g_enableLog = ParseBool(val);
+            else if (key == "RawUnmappedIds") g_rawUnmappedIds = ParseBool(val);
+            else if (key == "RecordOnlyAccepted") g_recordOnlyAccepted = ParseBool(val);
             else if (key == "IdOffset") {
                 try { g_idOffset = std::stoi(val); } catch (...) {}
             }
@@ -740,6 +768,8 @@ static void RecordAchievementLocked(unsigned int achId, const char* sourceFn) {
         apiName = it->second;
     } else if (!g_keyPrefix.empty()) {
         apiName = g_keyPrefix + std::to_string(mappedId);
+    } else if (g_rawUnmappedIds) {
+        apiName = std::to_string(mappedId);
     } else {
         apiName = "Achievement_" + std::to_string(mappedId);
     }
@@ -771,13 +801,15 @@ static int CallOrig_Quit(HMODULE hOrig) {
     return fn ? fn() : 1;
 }
 
-static int CallOrig_EarnAchievement(HMODULE hOrig, unsigned int aAchievementId, void* aOverlapped) {
+static int CallOrig_EarnAchievement(HMODULE hOrig, unsigned int aAchievementId, void* aOverlapped, bool* reached = nullptr) {
     auto fn = LookupProc<FnEarnAchievement>(hOrig, "UPLAY_ACH_EarnAchievement");
+    if (reached) *reached = fn != nullptr;
     return fn ? fn(aAchievementId, aOverlapped) : 1;
 }
 
-static int CallOrig_AchWrite(HMODULE hOrig, unsigned int aAchievementId) {
+static int CallOrig_AchWrite(HMODULE hOrig, unsigned int aAchievementId, bool* reached = nullptr) {
     auto fn = LookupProc<FnAchWrite>(hOrig, "UPLAY_ACH_Write");
+    if (reached) *reached = fn != nullptr;
     return fn ? fn(aAchievementId) : 1;
 }
 
@@ -785,10 +817,37 @@ static int CallOrig_SetActionsCompleted(
     HMODULE hOrig,
     const char** aActionIdsUtf8,
     unsigned int aActionIdsCount,
-    void* aOverlapped
+    void* aOverlapped,
+    bool* reached = nullptr
 ) {
     auto fn = LookupProc<FnSetActionsCompleted>(hOrig, "UPLAY_WIN_SetActionsCompleted");
+    if (reached) *reached = fn != nullptr;
     return fn ? fn(aActionIdsUtf8, aActionIdsCount, aOverlapped) : 1;
+}
+
+// RecordOnlyAccepted: R1 calls return a C bool, so only the low byte is defined. A call with no original
+// behind it was not accepted either.
+static bool AcceptedOrLogLocked(const char* fnName, const std::string& what, bool reached, int res) {
+    if (reached && (res & 0xFF) != 0) return true;
+    WriteLog(std::string(fnName) + " refused by the original loader (" +
+             (reached ? "result " + std::to_string(res) : std::string("not exported")) + "), not recorded: " + what);
+    return false;
+}
+
+static void RecordActionsLocked(const char** aActionIdsUtf8, unsigned int aActionIdsCount) {
+    if (!aActionIdsUtf8 || aActionIdsCount == 0) return;
+    std::string joined;
+    for (unsigned int i = 0; i < aActionIdsCount; ++i) {
+        if (i > 0) joined += ", ";
+        std::string act = aActionIdsUtf8[i] ? aActionIdsUtf8[i] : "(null)";
+        joined += act;
+        auto it = g_actionMap.find(act);
+        if (it != g_actionMap.end()) {
+            WriteLog("ActionMap match: " + act + " -> " + it->second);
+            WriteAchievementTargetsLocked(it->second);
+        }
+    }
+    WriteLog("UPLAY_WIN_SetActionsCompleted -> " + joined);
 }
 
 // Untouched internal implementations (never exported, protected by thread_local ScopedReentryGuard)
@@ -841,12 +900,20 @@ static PROXY_NOINLINE int __cdecl Internal_UPLAY_ACH_EarnAchievement(
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
-        RecordAchievementLocked(aAchievementId, "UPLAY_ACH_EarnAchievement");
+        if (!g_recordOnlyAccepted) RecordAchievementLocked(aAchievementId, "UPLAY_ACH_EarnAchievement");
         ext = g_extEarnAchievement.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
-    if (ext) return ext(aAchievementId, aOverlapped);
-    return CallOrig_EarnAchievement(hOrig, aAchievementId, aOverlapped);
+    bool reached = ext != nullptr;
+    const int res = ext ? ext(aAchievementId, aOverlapped)
+                        : CallOrig_EarnAchievement(hOrig, aAchievementId, aOverlapped, &reached);
+    if (g_recordOnlyAccepted) {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (AcceptedOrLogLocked("UPLAY_ACH_EarnAchievement", "RawID=" + std::to_string(aAchievementId), reached, res)) {
+            RecordAchievementLocked(aAchievementId, "UPLAY_ACH_EarnAchievement");
+        }
+    }
+    return res;
 }
 
 static PROXY_NOINLINE int __cdecl Internal_UPLAY_ACH_Write(unsigned int aAchievementId) {
@@ -859,12 +926,19 @@ static PROXY_NOINLINE int __cdecl Internal_UPLAY_ACH_Write(unsigned int aAchieve
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
-        RecordAchievementLocked(aAchievementId, "UPLAY_ACH_Write");
+        if (!g_recordOnlyAccepted) RecordAchievementLocked(aAchievementId, "UPLAY_ACH_Write");
         ext = g_extAchWrite.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
-    if (ext) return ext(aAchievementId);
-    return CallOrig_AchWrite(hOrig, aAchievementId);
+    bool reached = ext != nullptr;
+    const int res = ext ? ext(aAchievementId) : CallOrig_AchWrite(hOrig, aAchievementId, &reached);
+    if (g_recordOnlyAccepted) {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (AcceptedOrLogLocked("UPLAY_ACH_Write", "RawID=" + std::to_string(aAchievementId), reached, res)) {
+            RecordAchievementLocked(aAchievementId, "UPLAY_ACH_Write");
+        }
+    }
+    return res;
 }
 
 static PROXY_NOINLINE int __cdecl Internal_UPLAY_WIN_SetActionsCompleted(
@@ -881,25 +955,20 @@ static PROXY_NOINLINE int __cdecl Internal_UPLAY_WIN_SetActionsCompleted(
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
-        if (aActionIdsUtf8 && aActionIdsCount > 0) {
-            std::string joined;
-            for (unsigned int i = 0; i < aActionIdsCount; ++i) {
-                if (i > 0) joined += ", ";
-                std::string act = aActionIdsUtf8[i] ? aActionIdsUtf8[i] : "(null)";
-                joined += act;
-                auto it = g_actionMap.find(act);
-                if (it != g_actionMap.end()) {
-                    WriteLog("ActionMap match: " + act + " -> " + it->second);
-                    WriteAchievementTargetsLocked(it->second);
-                }
-            }
-            WriteLog("UPLAY_WIN_SetActionsCompleted -> " + joined);
-        }
+        if (!g_recordOnlyAccepted) RecordActionsLocked(aActionIdsUtf8, aActionIdsCount);
         ext = g_extSetActionsCompleted.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
-    if (ext) return ext(aActionIdsUtf8, aActionIdsCount, aOverlapped);
-    return CallOrig_SetActionsCompleted(hOrig, aActionIdsUtf8, aActionIdsCount, aOverlapped);
+    bool reached = ext != nullptr;
+    const int res = ext ? ext(aActionIdsUtf8, aActionIdsCount, aOverlapped)
+                        : CallOrig_SetActionsCompleted(hOrig, aActionIdsUtf8, aActionIdsCount, aOverlapped, &reached);
+    if (g_recordOnlyAccepted) {
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (AcceptedOrLogLocked("UPLAY_WIN_SetActionsCompleted", std::to_string(aActionIdsCount) + " action(s)", reached, res)) {
+            RecordActionsLocked(aActionIdsUtf8, aActionIdsCount);
+        }
+    }
+    return res;
 }
 
 extern "C" {

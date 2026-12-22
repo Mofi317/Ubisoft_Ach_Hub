@@ -83,6 +83,9 @@ static bool g_writeGSE = true;
 static bool g_writeGoldberg = false;
 static bool g_writeCodex = false;
 static bool g_enableLog = true;
+// The debug log never grows past this. A log left full by an earlier run is restarted on the first write.
+static const LONGLONG kMaxLogBytes = 1024 * 1024;
+static bool g_logSizeChecked = false;
 static bool g_earlyLogReady = false;
 static std::map<long long, std::string> g_achMap;
 static std::map<std::string, std::string> g_actionMap;
@@ -210,6 +213,23 @@ static void WriteLog(const std::string& msg) {
         nullptr
     );
     if (hFile == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER logSize{};
+    if (GetFileSizeEx(hFile, &logSize) && logSize.QuadPart >= kMaxLogBytes) {
+        CloseHandle(hFile);
+        if (g_logSizeChecked) return;
+        g_logSizeChecked = true;
+        hFile = CreateFileW(
+            logPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            TRUNCATE_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) return;
+    }
+    g_logSizeChecked = true;
 
     SYSTEMTIME st{};
     GetLocalTime(&st);

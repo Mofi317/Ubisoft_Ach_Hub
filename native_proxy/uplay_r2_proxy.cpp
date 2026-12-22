@@ -44,6 +44,15 @@ static bool g_writeGSE = true;
 static bool g_writeGoldberg = false;
 static bool g_writeCodex = false;
 static bool g_enableLog = true;
+// The debug log never grows past this. A log left full by an earlier run is restarted on the first write.
+static const LONGLONG kMaxLogBytes = 1024 * 1024;
+static bool g_logSizeChecked = false;
+// Optional [Settings] keys, both off by default:
+//   RawUnmappedIds=1      an id missing from [Map] is saved as its bare number instead of "Achievement_<id>"
+//   RecordOnlyAccepted=1  an unlock is saved only if the original loader accepts the call. Off by default
+//                         because some cracks report failure for valid unlocks.
+static bool g_rawUnmappedIds = false;
+static bool g_recordOnlyAccepted = false;
 static bool g_earlyLogReady = false;
 static bool g_initialized = false;
 static std::map<long long, std::string> g_achMap;
@@ -154,6 +163,23 @@ static void WriteLog(const std::string& msg) {
         nullptr
     );
     if (hFile == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER logSize{};
+    if (GetFileSizeEx(hFile, &logSize) && logSize.QuadPart >= kMaxLogBytes) {
+        CloseHandle(hFile);
+        if (g_logSizeChecked) return;
+        g_logSizeChecked = true;
+        hFile = CreateFileW(
+            logPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            TRUNCATE_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        );
+        if (hFile == INVALID_HANDLE_VALUE) return;
+    }
+    g_logSizeChecked = true;
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -219,6 +245,8 @@ static void LoadConfig() {
             else if (key == "WriteCodex") g_writeCodex = ParseBool(val);
             else if (key == "CustomJsonDir") g_customJsonDirW = Utf8ToWide(val);
             else if (key == "DebugLog") g_enableLog = ParseBool(val);
+            else if (key == "RawUnmappedIds") g_rawUnmappedIds = ParseBool(val);
+            else if (key == "RecordOnlyAccepted") g_recordOnlyAccepted = ParseBool(val);
             else if (key == "IdOffset") {
                 try { g_idOffset = std::stoi(val); } catch (...) {}
             }
@@ -674,6 +702,8 @@ static void RecordAchievementLocked(unsigned int achId, const char* sourceFn) {
         apiName = it->second;
     } else if (!g_keyPrefix.empty()) {
         apiName = g_keyPrefix + std::to_string(mappedId);
+    } else if (g_rawUnmappedIds) {
+        apiName = std::to_string(mappedId);
     } else {
         apiName = "Achievement_" + std::to_string(mappedId);
     }
@@ -710,9 +740,11 @@ static int CallOrig_UpcAchUnlock(
     void* inContext,
     unsigned int inId,
     void* inOptCallback,
-    void* inOptCallbackData
+    void* inOptCallbackData,
+    bool* reached = nullptr
 ) {
     auto fn = LookupProc<FnUpcAchievementUnlock>(hOrig, "UPC_AchievementUnlock");
+    if (reached) *reached = fn != nullptr;
     return fn ? fn(inContext, inId, inOptCallback, inOptCallbackData) : 0;
 }
 
@@ -767,12 +799,26 @@ static __attribute__((noinline)) int __cdecl Internal_UPC_AchievementUnlock(
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
-        RecordAchievementLocked(inId, "UPC_AchievementUnlock");
+        if (!g_recordOnlyAccepted) RecordAchievementLocked(inId, "UPC_AchievementUnlock");
         ext = g_extUpcAchUnlock.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }
-    if (ext) return ext(inContext, inId, inOptCallback, inOptCallbackData);
-    return CallOrig_UpcAchUnlock(hOrig, inContext, inId, inOptCallback, inOptCallbackData);
+    bool reached = ext != nullptr;
+    const int res = ext ? ext(inContext, inId, inOptCallback, inOptCallbackData)
+                        : CallOrig_UpcAchUnlock(hOrig, inContext, inId, inOptCallback, inOptCallbackData, &reached);
+    if (g_recordOnlyAccepted) {
+        // UPC_Result: errors are negative; 0 or a pending request id means accepted. The callback is not
+        // awaited because some emulators never call it.
+        std::lock_guard<std::mutex> lock(g_mtx);
+        if (reached && res >= 0) {
+            RecordAchievementLocked(inId, "UPC_AchievementUnlock");
+        } else {
+            WriteLog("UPC_AchievementUnlock refused by the original loader (" +
+                     (reached ? "result " + std::to_string(res) : std::string("not exported")) +
+                     "), not recorded: RawID=" + std::to_string(inId));
+        }
+    }
+    return res;
 }
 
 extern "C" {

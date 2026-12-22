@@ -7,6 +7,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 ### Added
 - **AW Next achievement-proxy detection:** the Hub recognises a proxy installed by Achievement Watcher Next and asks before setting up the same game, instead of only recognising AW Next's older Uplay fix.
 - **R2 diagnostics in the bug report:** `R2_TICKET_EMPTY`, `R2_INI_SHADOWED`, and `R2_ACHSAVEPATH_UNSUPPORTED` explain common reasons an R2 game records nothing. Read-only; `Ticket` values are never exported or written.
+- **Proxy options for other tools:** `RecordOnlyAccepted` and `RawUnmappedIds` in `uplay_ach_map.ini`, both off by default. Based on shirow's changes in Achievement Watcher Next.
 - **[`native_proxy/BUILDING.md`](native_proxy/BUILDING.md):** build guide with reference SHA-256 hashes.
 
 ### Fixed
@@ -14,6 +15,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **MSVC build scripts** no longer stop on a harmless `vswhere.exe` message when run from a normal PowerShell window.
 
 ### Changed
+- **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
 - **Reproducible native builds:** the same source and toolchain version now give byte-identical DLLs from any folder.
 
 ## [1.2.0] - 2026-12-15
