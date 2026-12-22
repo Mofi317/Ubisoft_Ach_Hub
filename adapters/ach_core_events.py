@@ -52,6 +52,19 @@ R2_UNLOCK_FUNCTIONS: frozenset[str] = frozenset(
 _MAX_JSONL_READ_BYTES = 2 * 1024 * 1024  # 2 MiB bounded incremental read per poll
 _HEAD_SIGNATURE_BYTES = 64
 
+# AW Next drops the popup ("Outatime") when `earned_time` is older than its 10s default, and it
+# needs a few seconds itself. A live unlock the Hub sees this late is stamped with the write time.
+LIVE_LAG_RESTAMP_MIN_SEC = 3
+# Anything older is history (e.g. the watcher was started later) and keeps its original time.
+LIVE_LAG_RESTAMP_MAX_SEC = 60
+
+
+def live_earned_time(event_ts: int, now_ts: int) -> int:
+    """Return the `earned_time` to write for an unlock seen by the live watcher."""
+    if LIVE_LAG_RESTAMP_MIN_SEC <= now_ts - event_ts <= LIVE_LAG_RESTAMP_MAX_SEC:
+        return now_ts
+    return event_ts
+
 
 def _is_actions_channel_path(path: Path) -> bool:
     """Return True if `path` points to the isolated Ubisoft Club Actions journal."""
@@ -440,6 +453,20 @@ class AchCoreEventsAdapter(BaseAdapter):
                 found.append(cand)
         return found
 
+    def _record_live_unlock(self, writer: GSESavesWriter, kwargs: Dict[str, Any]) -> Optional[WriteResult]:
+        """Record a live unlock, re-stamping it if the Hub noticed it a few seconds late.
+
+        `kwargs` keeps the original event time, so a retried write is judged by its real age.
+        """
+        event_ts = int(kwargs["earned_time"])
+        now_ts = int(time.time())
+        effective_ts = live_earned_time(event_ts, now_ts)
+        res = self._safe_record_unlock(writer, **{**kwargs, "earned_time": effective_ts})
+        if res is not None and res.status in ("written", "dry_run") and now_ts > event_ts:
+            note = "; earned_time set to write time" if effective_ts != event_ts else ""
+            self.log(f"[ach_core] {res.api_key} reached the Hub {now_ts - event_ts}s after the game event{note}.")
+        return res
+
     def _load_local_ini_map(self, events_file: Path, game_dir: Optional[Path]) -> Dict[int, str]:
         search_dirs: List[Path] = [events_file.parent]
         if game_dir is not None:
@@ -481,7 +508,7 @@ class AchCoreEventsAdapter(BaseAdapter):
         tailer = self._tailer if incremental else AchCoreJsonlTailer(on_log=self.on_log)
 
         for pending_key, kwargs in list(self._pending_writes.items()):
-            res = self._safe_record_unlock(writer, **kwargs)
+            res = self._record_live_unlock(writer, kwargs)
             if res is None:
                 continue
             self._pending_writes.pop(pending_key, None)
@@ -548,7 +575,10 @@ class AchCoreEventsAdapter(BaseAdapter):
                     "display_name": disp_name,
                     "description": desc,
                 }
-                res = self._safe_record_unlock(writer, **write_kwargs)
+                if incremental:
+                    res = self._record_live_unlock(writer, write_kwargs)
+                else:
+                    res = self._safe_record_unlock(writer, **write_kwargs)
                 if res is None:
                     if incremental:
                         self._pending_writes[(eff_appid, api_key)] = write_kwargs
