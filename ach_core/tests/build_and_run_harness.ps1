@@ -46,6 +46,8 @@ function Invoke-VcBuildBatch {
     $lines = @(
         "@echo off",
         "setlocal",
+        # See Invoke-IsolatedVcCmd in build_ach_core.ps1: avoids a harmless vswhere.exe stderr line.
+        'set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"',
         "call `"$VcVarsAll`" $VcArch >nul",
         "if errorlevel 1 exit /b %errorlevel%",
         "cd /d `"$WorkDir`"",
@@ -57,13 +59,16 @@ function Invoke-VcBuildBatch {
     }
     $lines += "exit /b 0"
     [System.IO.File]::WriteAllLines($cmdPath, $lines, [System.Text.Encoding]::ASCII)
+    $prevErrorAction = $ErrorActionPreference
     try {
+        $ErrorActionPreference = "Continue"
         $out = & cmd.exe /d /c $cmdPath 2>&1
         if ($LASTEXITCODE -ne 0) {
             $out | ForEach-Object { Write-Host $_ -ForegroundColor Red }
             throw "Harness build failed for $VcArch (exit code $LASTEXITCODE)"
         }
     } finally {
+        $ErrorActionPreference = $prevErrorAction
         Remove-Item -LiteralPath $cmdPath -Force -ErrorAction SilentlyContinue
     }
 }

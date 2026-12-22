@@ -52,7 +52,11 @@ $CommonFlags = @(
     "-Wextra",
     "-static",
     "-static-libgcc",
-    "-static-libstdc++"
+    "-static-libstdc++",
+    # Same source + same toolchain = byte-identical DLLs: no build time in the PE header, and no
+    # preferred image base derived from the output path (ASLR relocates the DLL at load time anyway).
+    "-Wl,--no-insert-timestamp",
+    "-Wl,--disable-auto-image-base"
 )
 $X86LinkerFlags = @(
     "-Wl,--enable-stdcall-fixup",

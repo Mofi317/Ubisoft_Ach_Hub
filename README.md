@@ -22,8 +22,8 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs â
   - Performs **Non-standard / Modified PE section inspection**, Ubisoft Authenticode signature verification, and forwarded-proxy detection on existing loader DLLs.
   - Automatically skips non-game helper executables (`IGE_WPF64.exe`, `QuickSFV.EXE`, updaters, installers, editors) and warns when an unpacked binary has no achievement API imports compiled in.
 - **Offline / Legacy Uplay R1 & R2 Achievement Tracking (`native_proxy/`):**
-  - **Uplay R1 / `upc_r1` Bridge Proxy (`x86` & `x64`):** Intercepts `UPLAY_Init`, `UPLAY_Quit`, `UPLAY_ACH_EarnAchievement`, `UPLAY_ACH_Write`, and `UPLAY_WIN_SetActionsCompleted` while forwarding all remaining 134 exports straight to the preserved original loader (`uplay_r1_orig32/64.dll`).
-  - **Uplay R2 / `upc_r2` Bridge Proxy (`x86` & `x64`):** Intercepts `UPC_Init`, `UPC_Uninit`, and `UPC_AchievementUnlock` while forwarding all remaining 99 exports straight to `uplay_r2_orig32/64.dll` â€” enabling local achievement tracking without altering existing game saves.
+  - **Uplay R1 / `upc_r1` Bridge Proxy (`x86` & `x64`):** Intercepts `UPLAY_Init`, `UPLAY_Quit`, `UPLAY_ACH_EarnAchievement`, `UPLAY_ACH_Write`, and `UPLAY_WIN_SetActionsCompleted` while forwarding the other 139 exports straight to the preserved original loader (`uplay_r1_orig32/64.dll`).
+  - **Uplay R2 / `upc_r2` Bridge Proxy (`x86` & `x64`):** Intercepts `UPC_Init`, `UPC_Uninit`, and `UPC_AchievementUnlock` while forwarding the other 109 exports straight to `uplay_r2_orig32/64.dll` â€” enabling local achievement tracking without altering existing game saves.
 - **LumaPlay Registry Bridge Integration (`adapters/lumaplay.py`):**
   - Clean loader selection (`2011` / `2013` / `2018` / `x64` + 100% export coverage verification), `UbiAPI.dll` Authenticode checks, automatic `LumaPlay.ini` generation, event-driven Win32 Registry live watching, and `LumaPlay.log` `UplayGameID` mismatch detection.
 - **Safe Deployment & 1-Click Rollback (`core/file_deployer.py`):**
@@ -54,6 +54,26 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs â
 
 ---
 
+## Using with Achievement Watcher Next
+
+[Achievement Watcher Next](https://github.com/Shirowwww/Achievement-Watcher-Next) reads `%APPDATA%\GSE Saves\<SteamAppId>\achievements.json` out of the box, so unlocks recorded by the Hub show up there with no extra setup. Keep *Also Mirror Goldberg Saves* **off** with AW Next; it is only needed for Achievement Watcher 1.6.8.
+
+AW Next also offers its own fixes for Ubisoft games, including an achievement proxy built from this project's `native_proxy/` source. **Use one tool per game:**
+
+- If AW Next's Uplay fix or achievement proxy is already in the game folder, the Hub detects it and asks before changing anything.
+- To switch to the Hub, turn the fix off in AW Next first so it can restore the original loader.
+
+If an R2 game launches but never records anything, use **Export Bug Report** and look at `AUTO_FLAGS` in `summary.txt`:
+
+| Flag | Meaning |
+|---|---|
+| `R2_TICKET_EMPTY` | The R2 loader has an empty `Ticket`, so some games act as signed out. The Hub reports this but never fills it in. |
+| `R2_INI_SHADOWED` | Both `upc_r2.ini` and `uplay_r2.ini` exist; the first one is read first. |
+| `R2_ACHSAVEPATH_UNSUPPORTED` | The loader looks too old for `AchSavePath`, so unlocks may stay in its own save folder. |
+| `AW_NEXT_FIX_ACTIVE` / `AW_NEXT_PROXY_ACTIVE` | AW Next already handles this game. |
+
+---
+
 ## Quick Start
 
 ### Option A â€” Standalone Portable Release ZIP (Recommended)
@@ -75,6 +95,9 @@ pip install -r requirements.txt
 python main.py
 ```
 *(Or double-click `Run_Hub.bat`.)*
+
+### Building the Native DLLs
+See [`native_proxy/BUILDING.md`](native_proxy/BUILDING.md) for the toolchains, exact commands, and reference SHA-256 hashes.
 
 ### Building Portable `--onedir` `.zip` Packages (PyInstaller)
 ```powershell

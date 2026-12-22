@@ -2275,7 +2275,8 @@ def resolve_quick_play_plan(
     return replace(
         plan,
         aw_next_warning=aw.message,
-        status_line=f"{plan.status_line}  |  WARNING: AW Next Uplay fix also applied here",
+        status_line=f"{plan.status_line}  |  WARNING: "
+        + ("AW Next achievement proxy already installed here" if aw.proxy_installed else "AW Next Uplay fix also applied here"),
         badge_tone="amber" if plan.badge_tone == "sky" else plan.badge_tone,
     )
 

@@ -97,6 +97,10 @@ function Invoke-IsolatedVcCmd {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("@echo off")
     $lines.Add("setlocal")
+    # vcvarsall.bat prints a harmless "'vswhere.exe' is not recognized" line to stderr when the VS Installer
+    # folder is not on PATH. Under $ErrorActionPreference = "Stop" + 2>&1, Windows PowerShell 5.1 turns that line
+    # into a terminating error, so put the folder on PATH and judge the batch by its exit code only.
+    $lines.Add('set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"')
     $lines.Add(("call ""{0}"" {1} >nul" -f $VcVarsAll, $VcArch))
     $lines.Add("if errorlevel 1 exit /b %errorlevel%")
     $lines.Add(("cd /d ""{0}""" -f $WorkDir))
@@ -108,7 +112,9 @@ function Invoke-IsolatedVcCmd {
     $lines.Add("exit /b 0")
 
     [System.IO.File]::WriteAllLines($batchFile, $lines, [System.Text.Encoding]::ASCII)
+    $prevErrorAction = $ErrorActionPreference
     try {
+        $ErrorActionPreference = "Continue"
         $output = & cmd.exe /d /c $batchFile 2>&1
         $exitCode = $LASTEXITCODE
         return [PSCustomObject]@{
@@ -116,6 +122,7 @@ function Invoke-IsolatedVcCmd {
             Output   = @($output | ForEach-Object { $_.ToString() })
         }
     } finally {
+        $ErrorActionPreference = $prevErrorAction
         if (Test-Path -LiteralPath $batchFile) {
             Remove-Item -LiteralPath $batchFile -Force -ErrorAction SilentlyContinue
         }
@@ -365,14 +372,16 @@ foreach ($item in $BuildMatrix) {
             $resPath,
             $item.RcRel
         )
+        # /Brepro + /pathmap: same source and toolchain give byte-identical DLLs from any checkout folder.
         $clCmd = (
-            'cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/Fo{0}" "{1}"' -f
+            'cl.exe /nologo /c /Brepro /experimental:deterministic "/pathmap:{2}=." /O2 /MT /std:c++17 /EHsc /W4 /DWIN32_LEAN_AND_MEAN /DNOMINMAX "/Fo{0}" "{1}"' -f
             $objPath,
-            $item.SourceRel
+            $item.SourceRel,
+            $RepoRoot
         )
         $extraFlags = if ($item.ExtraLinkFlags) { " " + $item.ExtraLinkFlags } else { "" }
         $linkCmd = (
-            'link.exe /nologo /DLL "/DEF:{0}" /OPT:REF /OPT:NOICF /DYNAMICBASE /NXCOMPAT{1} "/IMPLIB:{2}" "/OUT:{3}" "{4}" "{5}"{6} kernel32.lib shell32.lib' -f
+            'link.exe /nologo /Brepro /DLL "/DEF:{0}" /OPT:REF /OPT:NOICF /DYNAMICBASE /NXCOMPAT{1} "/IMPLIB:{2}" "/OUT:{3}" "{4}" "{5}"{6} kernel32.lib shell32.lib' -f
             $item.DefRel,
             $extraFlags,
             $libPath,

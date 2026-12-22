@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.atomic_io import replace_with_retry
-from core.detector import STRICT_DLL_SIGNATURE_EXES
+from core.detector import STRICT_DLL_SIGNATURE_EXES, detect_aw_next_uplay_fix
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
+from core.ini_manager import IniDocument
 from core.pe_detector import inspect_game_folder, is_ach_core_binary, resolve_known_game_exe
 from core.proxy_deployer import (
     canonical_game_dir_key,
@@ -322,6 +323,80 @@ def diagnose_early_exit(
         "DllMain attach (often caused by OS/CPU launch faults such as Intel 13th/14th-gen hybrid "
         "P/E-core scheduling issues, e.g. Far Cry 6, or missing game runtime dependencies)"
     )
+
+
+# R2 emulators read upc_r2.ini first and only fall back to uplay_r2.ini (AW Next docs, 2026-12).
+_R2_INI_PRECEDENCE = ("upc_r2.ini", "uplay_r2.ini")
+_R2_LOADER_NAMES = (
+    "upc_r2_loader64.dll",
+    "upc_r2_loader.dll",
+    "uplay_r2_loader64.dll",
+    "uplay_r2_loader.dll",
+    "uplay_r2_orig64.dll",
+    "uplay_r2_orig32.dll",
+)
+
+
+def diagnose_r2_ini(exe_dir: Path | str) -> List[str]:
+    """Return read-only AUTO_FLAGS for R2 emulator INI files that explain missing unlocks.
+
+    Reports the cause only: the Hub never writes a `Ticket`, because a made-up session token
+    breaks some games. Key values are never included, since a Ticket may be a real session token.
+    """
+    folder = Path(exe_dir)
+    present: List[Path] = []
+    for name in _R2_INI_PRECEDENCE:
+        cand = folder / name
+        try:
+            if cand.is_file():
+                present.append(cand)
+        except OSError:
+            continue
+    if not present:
+        return []
+
+    flags: List[str] = []
+    active = present[0]
+    if len(present) > 1:
+        flags.append(
+            f"R2_INI_SHADOWED: both '{present[0].name}' and '{present[1].name}' exist; the R2 loader reads "
+            f"'{active.name}' first, so save path and account settings in '{present[1].name}' may be ignored"
+        )
+    try:
+        doc = IniDocument.from_file(active)
+    except (OSError, ValueError):
+        flags.append(f"R2_INI_UNREADABLE: '{active.name}' could not be read or parsed")
+        return flags
+
+    ticket = doc.get("Settings", "Ticket")
+    if ticket is not None and not ticket.strip():
+        flags.append(
+            f"R2_TICKET_EMPTY: '{active.name}' has an empty [Settings] Ticket; some R2 games (e.g. Avatar: "
+            "Frontiers of Pandora) then act as signed out and never call the achievement API. The Hub does not "
+            "fill it in, because a placeholder breaks some games"
+        )
+
+    if (doc.get("Settings", "AchSavePath") or "").strip():
+        loaders: List[str] = []
+        supported = False
+        for name in _R2_LOADER_NAMES:
+            dll = folder / name
+            try:
+                if not dll.is_file():
+                    continue
+                blob = dll.read_bytes().lower()
+            except OSError:
+                continue
+            loaders.append(name)
+            if b"achsavepath" in blob or "achsavepath".encode("utf-16-le") in blob:
+                supported = True
+        if loaders and not supported:
+            flags.append(
+                f"R2_ACHSAVEPATH_UNSUPPORTED: '{active.name}' sets AchSavePath, but {', '.join(loaders)} does not "
+                "mention that key (older or packed loader); unlocks may stay in "
+                "'%APPDATA%\\Goldberg UplayEmu Saves' instead of GSE Saves"
+            )
+    return flags
 
 
 @dataclass
@@ -712,6 +787,13 @@ def export_diagnostic_bundle(
             )
     except Exception:
         pass
+
+    # 7. R2 emulator INI problems and AW Next coexistence (non-blocking, read-only)
+    if exe_dir is not None and exe_dir.is_dir():
+        auto_flags.extend(diagnose_r2_ini(exe_dir))
+        aw = detect_aw_next_uplay_fix(gdir if gdir is not None else exe_dir, exe_dir)
+        if aw.detected:
+            auto_flags.append(f"{'AW_NEXT_PROXY_ACTIVE' if aw.proxy_installed else 'AW_NEXT_FIX_ACTIVE'}: {aw.message}")
 
     lines: List[str] = [
         "=== AUTO_FLAGS ===",

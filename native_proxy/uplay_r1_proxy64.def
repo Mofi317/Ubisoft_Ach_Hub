@@ -138,3 +138,9 @@ EXPORTS
     UPLAY_WIN_ReleaseRewardList = uplay_r1_orig64.UPLAY_WIN_ReleaseRewardList
     UPLAY_WIN_SetActionsCompleted
     UPLAY_PROXY_IsUniversalBridge
+    UPLAY_GetInstallationError = uplay_r1_orig64.UPLAY_GetInstallationError
+    UPLAY_PRESENCE_SetRichPresenceLine = uplay_r1_orig64.UPLAY_PRESENCE_SetRichPresenceLine
+    UPLAY_PRESENCE_SetRichPresencePropertyInt32 = uplay_r1_orig64.UPLAY_PRESENCE_SetRichPresencePropertyInt32
+    UPLAY_PRESENCE_SetRichPresencePropertyString = uplay_r1_orig64.UPLAY_PRESENCE_SetRichPresencePropertyString
+    UPLAY_SetLocale = uplay_r1_orig64.UPLAY_SetLocale
+    UPLAY_StartPlatform = uplay_r1_orig64.UPLAY_StartPlatform

@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import re
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -37,6 +38,8 @@ GAME_CONFIG_FILES = (
     "LumaPlay.ini",
     "uplay_r1.ini",
     "upc.ini",
+    "upc_r1.ini",
+    "upc_r2.ini",
     "uplay_r2.ini",
     "uplay_ach_map.ini",
     "achievements_schema.json",
@@ -709,6 +712,19 @@ def detect_emulator_save_sources(
 # --- v1.3.0: Achievement Watcher Next "Uplay fix" coexistence check ---
 
 AW_NEXT_BACKUP_DIR_NAME = ".aw-backups"
+# AW Next's optional "achievement proxy" (built from this project's native_proxy/) keeps its snapshots here.
+AW_NEXT_PROXY_BACKUP_DIR_NAME = ".aw-uplay-proxy-backups"
+_AW_PROXY_INI_KEY_RE = re.compile(rb"(?im)^[ \t]*RawUnmappedIds[ \t]*=")
+_AW_PROXY_LOADER_TO_ORIG = {
+    "uplay_r1_loader.dll": "uplay_r1_orig32.dll",
+    "uplay_r1_loader64.dll": "uplay_r1_orig64.dll",
+    "upc_r1_loader.dll": "uplay_r1_orig32.dll",
+    "upc_r1_loader64.dll": "uplay_r1_orig64.dll",
+    "upc_r2_loader.dll": "uplay_r2_orig32.dll",
+    "upc_r2_loader64.dll": "uplay_r2_orig64.dll",
+    "uplay_r2_loader.dll": "uplay_r2_orig32.dll",
+    "uplay_r2_loader64.dll": "uplay_r2_orig64.dll",
+}
 
 
 @dataclass(frozen=True)
@@ -720,6 +736,7 @@ class AwNextUplayFixReport:
     backed_up_files: Tuple[str, ...] = ()
     replaced_loaders: Tuple[str, ...] = ()
     message: str = ""
+    proxy_installed: bool = False  # AW Next's achievement proxy is active (not its Goldberg fix)
 
 
 def detect_aw_next_uplay_fix(
@@ -732,6 +749,10 @@ def detect_aw_next_uplay_fix(
     Ubisoft loader that still exists in the EXE folder with different content, AW's loader
     is the one currently active. Running the Hub's capture engine on top would make two
     tools write unlocks for the same game, so callers should warn and let the user pick one.
+
+    Also recognises AW Next's achievement proxy: a loader whose original sits beside it as
+    `uplay_r<1|2>_orig<32|64>.dll`, plus a `uplay_ach_map.ini` with `RawUnmappedIds`. The Hub uses
+    the same file names but never writes that key, so its own proxy is not mistaken for AW's.
     Never modifies anything.
     """
     roots: List[Path] = []
@@ -772,6 +793,37 @@ def detect_aw_next_uplay_fix(
                         replaced.append(entry.name)
             except OSError:
                 continue
+
+    proxied: List[str] = []
+    proxy_dirs: List[Path] = []
+    for root in roots:
+        try:
+            cand = root / AW_NEXT_PROXY_BACKUP_DIR_NAME
+            if cand.is_dir() and not cand.is_symlink():
+                proxy_dirs.append(cand)
+            map_ini = root / "uplay_ach_map.ini"
+            if not map_ini.is_file() or not _AW_PROXY_INI_KEY_RE.search(map_ini.read_bytes()):
+                continue
+            for loader, orig in _AW_PROXY_LOADER_TO_ORIG.items():
+                if loader not in proxied and (root / loader).is_file() and (root / orig).is_file():
+                    proxied.append(loader)
+        except OSError:
+            continue
+
+    if proxied:
+        return AwNextUplayFixReport(
+            detected=True,
+            backup_dirs=tuple(backup_dirs + proxy_dirs),
+            backed_up_files=tuple(names),
+            replaced_loaders=tuple(dict.fromkeys(replaced + proxied)),
+            message=(
+                "Achievement Watcher Next's achievement proxy is already installed in this game "
+                f"({', '.join(proxied)}). It is built from this project and records the same unlocks, so the "
+                "Hub setup is not needed here. To use the Hub instead, turn the proxy off in AW Next first; "
+                "that lets AW Next restore the original loader from its own backup."
+            ),
+            proxy_installed=True,
+        )
 
     if not backup_dirs:
         return AwNextUplayFixReport(detected=False)
