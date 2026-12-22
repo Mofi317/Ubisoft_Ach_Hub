@@ -240,7 +240,7 @@
         },
         "45": {
           "api": "ACBF_Ach_45",
-          "name": "Excavarrr!",
+          "name": "Excavator",
           "desc": "Find a buried treasure."
         },
         "46": {
@@ -6624,7 +6624,9 @@
       "exe": "SouthPark_TFBW.exe",
       "uplay_ids": [
         "2047",
-        "3607"
+        "3607",
+        "3088",
+        "4502"
       ],
       "steam_appid": "488790",
       "key_prefix": "spc_",

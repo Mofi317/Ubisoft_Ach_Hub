@@ -14,6 +14,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 ### Fixed
 - **Missing proxy exports:** added 6 Uplay R1 and 10 Uplay R2 forwarders. A game importing one of them could not start with the proxy installed. Found by shirow (Achievement Watcher Next).
 - **MSVC build scripts** no longer stop on a harmless `vswhere.exe` message when run from a normal PowerShell window.
+- **Game data:** added Uplay IDs `3088` and `4502` for South Park: The Fractured But Whole, and corrected one Assassin's Creed IV achievement title.
 
 ### Changed
 - **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
