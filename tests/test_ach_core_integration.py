@@ -152,8 +152,8 @@ def test_runtime_paths_resolves_ach_core_and_legacy_proxies_dev_and_frozen(
     assert ACH_CORE64_DLL == rp.ach_core64_dll
     assert UPLAY_R1_PROXY32_DLL == rp.uplay_r1_proxy32_dll
     assert UPLAY_R1_PROXY64_DLL == rp.uplay_r1_proxy64_dll
-    assert rp.ach_core_dll("x86").is_file()
-    assert rp.ach_core_dll("x64").is_file()
+    assert rp.ach_core_dll("x86") == rp.ach_core32_dll
+    assert rp.ach_core_dll("x64") == rp.ach_core64_dll
     assert resolve_ach_core_dll("x86").name == "ach_core32.dll"
     assert resolve_ach_core_dll("x64").name == "ach_core64.dll"
     assert resolve_uplay_r1_proxy_dll("x86").name == "uplay_r1_proxy32.dll"
@@ -229,16 +229,6 @@ def test_pe_detector_matches_x86_x64_and_verifies_ach_core_ownership(tmp_path: P
     assert match_ach_core_for_exe(some_dll, proxy_dir=proxy_dir).ok is False
     assert match_ach_core_for_exe(not_pe, proxy_dir=proxy_dir).ok is False
 
-    # Verify real compiled runtime/proxy/ach_core32.dll & ach_core64.dll exports & ownership
-    for real_dll, exp_arch in ((ACH_CORE32_DLL, "x86"), (ACH_CORE64_DLL, "x64")):
-        pe_real = parse_pe(real_dll)
-        assert pe_real.is_pe and pe_real.is_dll and pe_real.arch == exp_arch
-        assert ACH_CORE_DIAGNOSTIC_EXPORTS.issubset(set(pe_real.export_names))
-        own_real = inspect_ach_core_ownership(real_dll)
-        assert own_real.is_ach_core is True
-        assert own_real.has_marker_export is True
-        assert own_real.sha256_matched is True
-
     # Older/rebuilt ach_core DLL (different bytes/SHA-256, still exports ACH_CORE_IsUniversalEngine)
     older_carrier = tmp_path / "version.dll"
     older_carrier.write_bytes(_make_ach_core_dll("x64", extra_export="ACH_CORE_LegacyExtra"))
@@ -251,6 +241,20 @@ def test_pe_detector_matches_x86_x64_and_verifies_ach_core_ownership(tmp_path: P
     foreign_ver = tmp_path / "foreign_version.dll"
     foreign_ver.write_bytes(_make_third_party_dll("x64"))
     assert is_ach_core_binary(foreign_ver, bundled_proxy_dir=proxy_dir) is False
+
+
+@pytest.mark.parametrize("real_dll,exp_arch", [(ACH_CORE32_DLL, "x86"), (ACH_CORE64_DLL, "x64")])
+def test_compiled_ach_core_exports_and_ownership(real_dll: Path, exp_arch: str) -> None:
+    # DLLs are never committed, so a clean checkout (such as CI) does not have them.
+    if not real_dll.is_file():
+        pytest.skip(f"{real_dll.name} is not built")
+    pe_real = parse_pe(real_dll)
+    assert pe_real.is_pe and pe_real.is_dll and pe_real.arch == exp_arch
+    assert ACH_CORE_DIAGNOSTIC_EXPORTS.issubset(set(pe_real.export_names))
+    own_real = inspect_ach_core_ownership(real_dll)
+    assert own_real.is_ach_core is True
+    assert own_real.has_marker_export is True
+    assert own_real.sha256_matched is True
 
 
 # --- 3. Conflict-Safe Carrier Deployment, Idempotent Update & Manifest Rollback ---
