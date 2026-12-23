@@ -2690,8 +2690,7 @@ class UbisoftAchHubGUI:
             game_dir=gdir,
             carrier=carrier_pref,
             main_exe=resolved_exe,
-            standalone=False,
-            write_gse=False,
+            write_gse=True,
             write_goldberg=False,
             dry_run=dry,
             on_log=self._log_threadsafe,
@@ -2714,7 +2713,7 @@ class UbisoftAchHubGUI:
             f"Arch / Profile: {report.arch} / {report.inspection.profile}\n"
             f"Engine / Carrier: ach_core ({report.carrier})\n"
             f"Carrier Path: {report.target_loader_path}\n"
-            f"Config INI: {report.ini_path} (WriteGSE=0, WriteGoldberg=0 -> single-writer Hub JSONL pipeline)\n"
+            f"Config INI: {report.ini_path} (WriteGSE=1 -> the game saves unlocks itself; the Hub is the backup)\n"
             f"Hub Output: GSE Saves{' + Goldberg SteamEmu Saves' if mirror_gb else ''}\n"
             f"Mode: {'DRY RUN (no files changed)' if dry else 'APPLIED'}"
         )

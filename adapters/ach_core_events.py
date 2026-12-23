@@ -13,6 +13,7 @@ Ingests live and historical telemetry from `ach_core_events.jsonl`:
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,10 @@ R2_UNLOCK_FUNCTIONS: frozenset[str] = frozenset(
 _MAX_JSONL_READ_BYTES = 2 * 1024 * 1024  # 2 MiB bounded incremental read per poll
 _HEAD_SIGNATURE_BYTES = 64
 
+# Some games keep the EXE deeper than one level (Splinter Cell: Blacklist uses `src/SYSTEM`).
+_DEEP_SEARCH_MAX_DEPTH = 4
+_DEEP_SEARCH_RETRY_SEC = 5.0
+
 # AW Next drops the popup ("Outatime") when `earned_time` is older than its 10s default, and it
 # needs a few seconds itself. A live unlock the Hub sees this late is stamped with the write time.
 LIVE_LAG_RESTAMP_MIN_SEC = 3
@@ -69,6 +74,19 @@ def live_earned_time(event_ts: int, now_ts: int) -> int:
 def _is_actions_channel_path(path: Path) -> bool:
     """Return True if `path` points to the isolated Ubisoft Club Actions journal."""
     return path.name.strip().lower() == ACH_CORE_ACTIONS_FILENAME
+
+
+def _read_ini_steam_appid(ini_path: Path) -> str:
+    """Return `SteamAppId` from an `ach_core.ini`, or an empty string."""
+    try:
+        text = ini_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        name, sep, value = line.partition("=")
+        if sep and name.strip().lower() == "steamappid":
+            return value.strip()
+    return ""
 
 
 def _parse_optional_nonneg_int(val: Any) -> Optional[int]:
@@ -360,6 +378,8 @@ class AchCoreEventsAdapter(BaseAdapter):
             duplicate_window_ms=DUPLICATE_UNLOCK_MS,
         )
         self._known_files: Set[Path] = set()
+        # (game folder, steam_appid) -> (deep install folders, time of that search)
+        self._deep_dirs: Dict[Tuple[Path, str], Tuple[List[Path], float]] = {}
         self._discovered_product_ids: List[str] = []
         self._latest_product_id: Optional[str] = None
         self._unlocked_by_scope: Dict[str, Set[str]] = {}
@@ -378,6 +398,7 @@ class AchCoreEventsAdapter(BaseAdapter):
     def reset(self) -> None:
         self._tailer.reset()
         self._known_files.clear()
+        self._deep_dirs.clear()
         self._discovered_product_ids.clear()
         self._latest_product_id = None
         self._unlocked_by_scope.clear()
@@ -405,7 +426,39 @@ class AchCoreEventsAdapter(BaseAdapter):
                 except Exception:
                     pass
 
-    def _discover_events_files(self, game_dir: Optional[Path]) -> List[Path]:
+    def _deep_install_dirs(self, root: Path, steam_appid: str) -> List[Path]:
+        """Folders 2+ levels below `root` whose `ach_core.ini` belongs to this game.
+
+        The SteamAppId check keeps a folder holding several games (Far Cry 3 Duology) from
+        crediting one game's unlocks to another. The INI exists before the game starts, so a
+        hit is cached; a miss is searched again only after a pause, to keep polling cheap.
+        """
+        if not steam_appid:
+            return []
+        key = (root, steam_appid)
+        cached = self._deep_dirs.get(key)
+        now = time.monotonic()
+        if cached is not None and (cached[0] or now - cached[1] < _DEEP_SEARCH_RETRY_SEC):
+            return cached[0]
+
+        found: List[Path] = []
+        for current, dirs, files in os.walk(root):
+            folder = Path(current)
+            depth = len(folder.relative_to(root).parts)
+            dirs.sort()
+            if depth >= _DEEP_SEARCH_MAX_DEPTH:
+                dirs[:] = []
+            if depth < 2:
+                continue
+            ini_name = next((f for f in files if f.lower() == ACH_CORE_INI_FILENAME), None)
+            if ini_name and _read_ini_steam_appid(folder / ini_name) == steam_appid:
+                found.append(folder)
+        self._deep_dirs[key] = (found, now)
+        return found
+
+    def _discover_events_files(
+        self, game_dir: Optional[Path], steam_appid: str = ""
+    ) -> List[Path]:
         """Locate `ach_core_events.jsonl` candidates while strictly excluding `ach_core_actions.jsonl`."""
         if self.explicit_events_path is not None:
             if _is_actions_channel_path(self.explicit_events_path):
@@ -438,6 +491,9 @@ class AchCoreEventsAdapter(BaseAdapter):
                             candidates.append(asi_cand)
         except OSError:
             pass
+        candidates.extend(
+            folder / ACH_CORE_EVENTS_FILENAME for folder in self._deep_install_dirs(root, steam_appid)
+        )
 
         found: List[Path] = []
         seen_resolved: Set[Path] = set()
@@ -589,6 +645,8 @@ class AchCoreEventsAdapter(BaseAdapter):
                     self.log(
                         f"[ach_core] {rec.generation} {rec.source_fn} (ID={id_tag}) -> {res.api_key} ({res.status})"
                     )
+                elif incremental and rec.status == "written":
+                    self.log(f"[ach_core] {res.api_key} was already saved by the game DLL.")
 
         return results
 
@@ -598,7 +656,7 @@ class AchCoreEventsAdapter(BaseAdapter):
         writer: GSESavesWriter,
         game_dir: Optional[Path] = None,
     ) -> List[WriteResult]:
-        files = self._discover_events_files(game_dir)
+        files = self._discover_events_files(game_dir, str(game.get("steam_appid", "") or "").strip())
         return self._ingest_files(files, game, writer, game_dir=game_dir, incremental=False)
 
     def poll_once(
@@ -607,5 +665,5 @@ class AchCoreEventsAdapter(BaseAdapter):
         writer: GSESavesWriter,
         game_dir: Optional[Path] = None,
     ) -> List[WriteResult]:
-        files = self._discover_events_files(game_dir)
+        files = self._discover_events_files(game_dir, str(game.get("steam_appid", "") or "").strip())
         return self._ingest_files(files, game, writer, game_dir=game_dir, incremental=True)

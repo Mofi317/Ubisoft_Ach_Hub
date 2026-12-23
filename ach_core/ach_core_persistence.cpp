@@ -1,4 +1,5 @@
 #include "ach_core_persistence.h"
+#include "ach_core_json.h"
 #include <shlobj.h>
 
 #include <atomic>
@@ -375,110 +376,83 @@ void TryResolveFromGamesDbLocked() {
     }
 }
 
-struct ExistingAchEntry {
-    bool        earned     = false;
-    long long   earnedTime = 0;
-    std::string rawExtraFields; // Preserves displayName / description if present
+// Lock shared with the Hub (`interprocess_dir_lock` in core/atomic_io.py): whoever holds
+// `.ach_write.lock` open without sharing may read and replace achievements.json in that folder.
+// Windows closes and deletes it when the holder exits or crashes, so it can never go stale.
+class SaveDirLock {
+public:
+    SaveDirLock(const std::wstring& dir, DWORD timeoutMs) {
+        const std::wstring path = dir + L"\\.ach_write.lock";
+        const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            h_ = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                             FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (h_ != INVALID_HANDLE_VALUE) return;
+            const DWORD err = GetLastError();
+            // ACCESS_DENIED / DELETE_PENDING: the previous holder's file is just being deleted.
+            const bool busy = err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED ||
+                              err == ERROR_DELETE_PENDING;
+            if (!busy || GetTickCount64() >= deadline) return;
+            Sleep(5);
+        }
+    }
+    ~SaveDirLock() {
+        if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
+    }
+    SaveDirLock(const SaveDirLock&) = delete;
+    SaveDirLock& operator=(const SaveDirLock&) = delete;
+    bool held() const { return h_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
-bool ReadGoldbergJsonExisting(const std::wstring& filePath, std::map<std::string, ExistingAchEntry>& outMap) {
-    outMap.clear();
-    if (!FileExistsW(filePath)) return true;
+// The hooked game thread waits here, so keep this short; the Hub saves the unlock if it runs out.
+constexpr DWORD kSaveLockTimeoutMs = 1000;
 
-    std::ifstream f(filePath.c_str(), std::ios::binary);
-    if (!f.is_open()) return true;
-
-    std::stringstream ss;
-    ss << f.rdbuf();
-    std::string raw = ss.str();
-    StripUtf8Bom(raw);
-    const std::string content = Trim(raw);
-    if (content.empty()) return true;
-    if (content.front() != '{' || content.back() != '}') {
-        return false; // Corrupt JSON envelope
+// Reads the whole file. A missing file is an empty text. Returns false if the file exists but cannot
+// be read: treating that as empty would erase the player's earlier achievements.
+bool ReadSaveFileW(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return true;
+        Sleep(static_cast<DWORD>(10 * (attempt + 1)));
     }
+    if (h == INVALID_HANDLE_VALUE) return false;
 
-    size_t pos = 1;
-    while (pos < content.size()) {
-        const size_t q1 = content.find('"', pos);
-        if (q1 == std::string::npos) break;
-        size_t q2 = q1 + 1;
-        while (q2 < content.size()) {
-            if (content[q2] == '\\') { q2 += 2; continue; }
-            if (content[q2] == '"') break;
-            ++q2;
+    char buf[16384];
+    DWORD got = 0;
+    bool ok = true;
+    for (;;) {
+        if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) {
+            ok = false;
+            break;
         }
-        if (q2 >= content.size()) return false;
-        const std::string key = content.substr(q1 + 1, q2 - q1 - 1);
-
-        const size_t colon = content.find(':', q2 + 1);
-        const size_t braceOpen = content.find('{', q2 + 1);
-        if (colon == std::string::npos || braceOpen == std::string::npos || colon > braceOpen) {
-            pos = q2 + 1;
-            continue;
-        }
-
-        // Match closing '}' ignoring braces inside quoted strings
-        int depth = 0;
-        bool inStr = false;
-        size_t braceClose = std::string::npos;
-        for (size_t k = braceOpen; k < content.size(); ++k) {
-            const char ch = content[k];
-            if (inStr) {
-                if (ch == '\\') { ++k; continue; }
-                if (ch == '"') inStr = false;
-            } else {
-                if (ch == '"') inStr = true;
-                else if (ch == '{') ++depth;
-                else if (ch == '}') {
-                    --depth;
-                    if (depth == 0) {
-                        braceClose = k;
-                        break;
-                    }
-                }
-            }
-        }
-        if (braceClose == std::string::npos) return false;
-
-        const std::string block = content.substr(braceOpen + 1, braceClose - braceOpen - 1);
-        ExistingAchEntry entry{};
-        const size_t earnedPos = block.find("\"earned\"");
-        if (earnedPos != std::string::npos) {
-            const size_t ec = block.find(':', earnedPos);
-            if (ec != std::string::npos) {
-                const std::string tail = Trim(block.substr(ec + 1));
-                if (tail.compare(0, 4, "true") == 0 || tail.compare(0, 1, "1") == 0) {
-                    entry.earned = true;
-                }
-            }
-        }
-        const size_t etPos = block.find("\"earned_time\"");
-        if (etPos != std::string::npos) {
-            const size_t tc = block.find(':', etPos);
-            if (tc != std::string::npos) {
-                try {
-                    entry.earnedTime = std::stoll(Trim(block.substr(tc + 1)));
-                } catch (...) {}
-            }
-        }
-        outMap[key] = entry;
-        pos = braceClose + 1;
+        if (got == 0) break;
+        out.append(buf, got);
     }
-    return true;
+    CloseHandle(h);
+    return ok;
 }
 
 bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPath) {
+    DWORD err = ERROR_SUCCESS;
     for (int attempt = 0; attempt < 6; ++attempt) {
         if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return true;
         }
-        const DWORD err = GetLastError();
+        err = GetLastError();
         if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
             return false;
         }
         Sleep(static_cast<DWORD>(10 * (attempt + 1)));
     }
+    SetLastError(err); // Sleep may have changed it; callers log it
     return false;
 }
 
@@ -525,19 +499,26 @@ enum class SaveStatus {
 
 SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string& apiKey, long long unlockTs) {
     EnsureDirectoriesW(dir);
-    const std::wstring filePath = dir + L"\\achievements.json";
-    wchar_t tmpSuffix[64] = {0};
-    std::swprintf(
-        tmpSuffix,
-        64,
-        L"\\.ach_core_%lu_%lu.tmp",
-        static_cast<unsigned long>(GetCurrentProcessId()),
-        static_cast<unsigned long>(GetCurrentThreadId())
-    );
-    const std::wstring tmpPath = dir + tmpSuffix;
+    const SaveDirLock lock(dir, kSaveLockTimeoutMs);
+    if (!lock.held()) {
+        WriteDebugLogRaw("WARNING: " + WideToUtf8(dir) + " is locked by another program; left " + apiKey +
+                         " to the Hub.");
+        return SaveStatus::Failed;
+    }
 
-    std::map<std::string, ExistingAchEntry> entries;
-    if (!ReadGoldbergJsonExisting(filePath, entries)) {
+    const std::wstring filePath = dir + L"\\achievements.json";
+    std::string existing;
+    if (!ReadSaveFileW(filePath, existing)) {
+        WriteDebugLogRaw("ERROR: Could not read " + WideToUtf8(filePath) + "; left " + apiKey +
+                         " to the Hub instead of overwriting it.");
+        return SaveStatus::Failed;
+    }
+    StripUtf8Bom(existing);
+
+    const std::string key = JsonEscape(apiKey);
+    std::string merged;
+    JsonMergeResult res = MergeUnlockIntoJson(existing, key, unlockTs, merged);
+    if (res == JsonMergeResult::Corrupt) {
         std::wstring quarantinePath = filePath + L".corrupt-" + std::to_wstring(unlockTs);
         if (FileExistsW(quarantinePath)) {
             quarantinePath += L"-" + std::to_wstring(GetTickCount64());
@@ -548,38 +529,29 @@ SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string
             return SaveStatus::Failed;
         }
         WriteDebugLogRaw("WARNING: Quarantined corrupt achievements.json to " + WideToUtf8(quarantinePath));
-        entries.clear();
+        res = MergeUnlockIntoJson("", key, unlockTs, merged);
     }
-
-    auto it = entries.find(apiKey);
-    if (it != entries.end() && it->second.earned) {
+    if (res == JsonMergeResult::AlreadyEarned) {
         return SaveStatus::AlreadyEarned;
     }
 
-    ExistingAchEntry updated{};
-    updated.earned = true;
-    updated.earnedTime = unlockTs;
-    entries[apiKey] = updated;
-
-    std::ostringstream out;
-    out << "{\n";
-    size_t idx = 0;
-    for (const auto& kv : entries) {
-        out << "  \"" << JsonEscape(kv.first) << "\": {\n";
-        out << "    \"earned\": " << (kv.second.earned ? "true" : "false") << ",\n";
-        out << "    \"earned_time\": " << kv.second.earnedTime << "\n";
-        out << "  }" << (++idx < entries.size() ? "," : "") << "\n";
-    }
-    out << "}\n";
-
-    if (!WriteAllAndFlushTempFileW(tmpPath, out.str())) {
+    wchar_t tmpSuffix[64] = {0};
+    std::swprintf(
+        tmpSuffix,
+        64,
+        L"\\.ach_core_%lu_%lu.tmp",
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long>(GetCurrentThreadId())
+    );
+    const std::wstring tmpPath = dir + tmpSuffix;
+    if (!WriteAllAndFlushTempFileW(tmpPath, merged)) {
+        WriteDebugLogRaw("ERROR: Could not write " + WideToUtf8(tmpPath) + "; left " + apiKey + " to the Hub.");
         return SaveStatus::Failed;
     }
+    // Swap only, never copy over the target: a copy cut short would leave a broken file.
     if (!AtomicMoveWithRetryW(tmpPath, filePath)) {
-        if (CopyFileW(tmpPath.c_str(), filePath.c_str(), FALSE)) {
-            DeleteFileW(tmpPath.c_str());
-            return SaveStatus::Wrote;
-        }
+        WriteDebugLogRaw("ERROR: Could not replace " + WideToUtf8(filePath) + " (error " +
+                         std::to_string(GetLastError()) + "); left " + apiKey + " to the Hub.");
         DeleteFileW(tmpPath.c_str());
         return SaveStatus::Failed;
     }

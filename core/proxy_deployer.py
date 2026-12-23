@@ -259,7 +259,7 @@ def generate_ach_core_ini(
     game: Dict[str, Any],
     *,
     product_id: Optional[str] = None,
-    write_gse: bool = False,
+    write_gse: bool = True,
     write_goldberg: bool = False,
     write_codex: bool = False,
     custom_json_dir: str = "",
@@ -271,9 +271,9 @@ def generate_ach_core_ini(
 ) -> str:
     """Generate `ach_core.ini` matching the `ach_core/ach_core_persistence.cpp` runtime contract.
 
-    Defaults to `WriteGSE = 0` and `WriteGoldberg = 0` so Python's locked `GSESavesWriter`
-    remains the single writer to `achievements.json` while the Hub watcher is active.
-    Enable `write_gse=True` / `write_goldberg=True` only for standalone/headless mode.
+    Defaults to `WriteGSE = 1`: the DLL saves each unlock at once, so the Achievement Watcher
+    popup does not depend on the Hub. The Hub watcher fills in anything the DLL could not save;
+    both take the same lock (`interprocess_dir_lock`). `WriteGoldberg` stays off by default.
     """
     steam_appid = str(game.get("steam_appid", "") or "").strip()
     resolved_pid = str(product_id or "").strip()
@@ -1178,8 +1178,8 @@ def deploy_ach_core(
 
     - Never overwrites third-party `version.dll` / `dinput8.dll` / `.asi` binaries.
     - Updates existing `ach_core`-owned carrier binaries idempotently.
-    - Defaults to `WriteGSE=0` and `WriteGoldberg=0` when `standalone=False` so Python's
-      locked `GSESavesWriter` remains the single writer to `achievements.json`.
+    - Defaults to `WriteGSE=1` (the DLL saves unlocks itself, the Hub is the backup) and
+      `WriteGoldberg=0`.
     - Records every deployed artifact (`carrier` + `ach_core.ini` + SHA-256 + `engine="ach_core"`)
       in `deploy_backups/deployment_manifest.json` for clean rollback.
     """
@@ -1259,7 +1259,7 @@ def deploy_ach_core(
             on_log(f"[ach_core Deploy] BLOCKED: {err_msg}")
         return report
 
-    eff_write_gse = (True if standalone else False) if write_gse is None else bool(write_gse)
+    eff_write_gse = True if write_gse is None else bool(write_gse)
     eff_write_goldberg = False if write_goldberg is None else bool(write_goldberg)
 
     ini_target = exe_dir / "ach_core.ini"

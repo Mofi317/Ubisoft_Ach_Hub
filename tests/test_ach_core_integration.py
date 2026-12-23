@@ -272,7 +272,7 @@ def test_ach_core_clean_deploy_third_party_fallback_idempotency_and_rollback(tmp
     manifest_path = tmp_path / "writable_data" / "deploy_backups" / "deployment_manifest.json"
     game = _sample_game()
 
-    # Case A: Clean deploy (mode="auto" prefers ach_core -> version.dll + ach_core.ini with WriteGSE=0)
+    # Case A: Clean deploy (mode="auto" prefers ach_core -> version.dll + ach_core.ini with WriteGSE=1)
     clean_dir = tmp_path / "GameClean"
     clean_dir.mkdir()
     (clean_dir / "farcry3_d3d11.exe").write_bytes(_make_game_exe("x64"))
@@ -292,7 +292,7 @@ def test_ach_core_clean_deploy_third_party_fallback_idempotency_and_rollback(tmp
     assert (clean_dir / "version.dll").read_bytes() == ach64_v1
     assert (clean_dir / "ach_core.ini").is_file()
     ini_text = (clean_dir / "ach_core.ini").read_text(encoding="utf-8")
-    assert "WriteGSE = 0" in ini_text
+    assert "WriteGSE = 1" in ini_text
     assert "WriteGoldberg = 0" in ini_text
 
     # Verify manifest entry records carrier + ach_core.ini + SHA-256 + engine="ach_core"
@@ -480,7 +480,7 @@ def test_ach_core_ini_contract_parity_with_cpp_persistence() -> None:
     assert generated_settings_keys.issubset(cpp_keys)
     assert parser["Settings"]["SteamAppId"] == "220240"
     assert parser["Settings"]["ProductId"] == "46"
-    assert parser["Settings"]["WriteGSE"] == "0"
+    assert parser["Settings"]["WriteGSE"] == "1"
     assert parser["Settings"]["WriteGoldberg"] == "0"
     assert parser["Settings"]["DebugLog"] == "1"
     assert parser["Map"]["1"] == "FC3_FIRST_BLOOD"

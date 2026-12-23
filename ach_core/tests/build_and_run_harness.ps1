@@ -120,6 +120,8 @@ foreach ($m in $Matrix) {
     $mainObj  = Join-Path $objDir "test_harness_main.obj"
     $hookObj  = Join-Path $objDir "test_hook_engine.obj"
     $hookExe  = Join-Path $sandbox "test_hook_engine.exe"
+    $saveObj  = Join-Path $objDir "test_save_writer.obj"
+    $saveExe  = Join-Path $sandbox "test_save_writer.exe"
 
     $r1LdrLib = Join-Path $objDir "r1_loader.lib"
     $r2LdrLib = Join-Path $objDir "r2_loader.lib"
@@ -146,7 +148,10 @@ foreach ($m in $Matrix) {
         ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f (Join-Path $sandbox $m.HarnessExe), $mainObj),
 
         ('cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo"{0}" "ach_core\tests\test_hook_engine.cpp"' -f $hookObj),
-        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f $hookExe, $hookObj)
+        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib' -f $hookExe, $hookObj),
+
+        ('cl.exe /nologo /c /O2 /MT /std:c++17 /EHsc /W4 /WX /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo"{0}" "ach_core\tests\test_save_writer.cpp"' -f $saveObj),
+        ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib shell32.lib' -f $saveExe, $saveObj)
     )
 
     Invoke-VcBuildBatch -VcArch $m.VcArch -WorkDir $RepoRoot -BatchDir $objDir -Cmds $cmds
@@ -159,6 +164,14 @@ foreach ($m in $Matrix) {
     $hookOut | ForEach-Object { Write-Host $_ }
     if ($hookExit -ne 0 -or -not ($hookOut -match '^HOOK INSTALL TESTS PASSED')) {
         throw "test_hook_engine.exe failed or did not run for $($m.Arch) (exit code $hookExit)"
+    }
+
+    # achievements.json writer tests. tests/test_v130_direct_save.py also runs this exe against the Hub writer.
+    $saveOut = @(& $saveExe (Join-Path $sandbox "save_writer"))
+    $saveExit = $LASTEXITCODE
+    $saveOut | ForEach-Object { Write-Host $_ }
+    if ($saveExit -ne 0 -or -not ($saveOut -match '^SAVE WRITER TESTS PASSED')) {
+        throw "test_save_writer.exe failed or did not run for $($m.Arch) (exit code $saveExit)"
     }
 
     # Stage ach_core as `version.dll` + isolated `ach_core.ini` inside sandbox

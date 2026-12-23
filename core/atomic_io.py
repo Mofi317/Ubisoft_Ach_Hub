@@ -7,28 +7,72 @@ Provides:
 - `atomic_write_text` / `atomic_write_json` / `atomic_copy_file`: writes to a sibling
   temp file, calls `flush()` + `os.fsync()` before closing, and swaps atomically via
   `replace_with_retry`.
+- `interprocess_dir_lock`: keeps the Hub and `ach_core` (inside the game) from replacing the
+  same `achievements.json` at once.
 - `quarantine_corrupt_file`: isolates corrupt JSON/data files to a timestamped
   `*.corrupt-<timestamp>` sibling so user data is never silently wiped.
 """
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 DEFAULT_REPLACE_ATTEMPTS = 5
 DEFAULT_RETRY_BASE_DELAY = 0.05
 
 _RETRYABLE_WINERRORS = frozenset({5, 32})
 _RETRYABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM})
+
+
+DIR_LOCK_FILENAME = ".ach_write.lock"
+_DIR_LOCK_BUSY_WINERRORS = frozenset({5, 32, 303})  # being deleted, held by someone, delete pending
+
+
+@contextmanager
+def interprocess_dir_lock(folder: Path, *, timeout: float = 2.0) -> Iterator[None]:
+    """Hold the lock that `SaveDirLock` in ach_core/ach_core_persistence.cpp also takes.
+
+    The lock is a file opened without sharing; Windows deletes it when the holder closes it or
+    crashes, so it cannot go stale. Raises `OSError` if it stays busy for `timeout` seconds.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    create_file.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    path = os.path.abspath(str(Path(folder) / DIR_LOCK_FILENAME))
+    deadline = time.monotonic() + timeout
+    while True:
+        # GENERIC_WRITE | DELETE, no sharing, OPEN_ALWAYS, HIDDEN | DELETE_ON_CLOSE
+        handle = create_file(path, 0x40010000, 0, None, 4, 0x04000002, None)
+        if handle != ctypes.c_void_p(-1).value:
+            break
+        code = ctypes.get_last_error()
+        if code not in _DIR_LOCK_BUSY_WINERRORS or time.monotonic() >= deadline:
+            raise ctypes.WinError(code)
+        time.sleep(0.005)
+    try:
+        yield
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def clear_readonly_attribute(path: Path) -> None:

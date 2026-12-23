@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterator, Optional
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     clear_readonly_attribute,
+    interprocess_dir_lock,
     quarantine_corrupt_file,
 )
 
@@ -49,6 +50,18 @@ def _locked_target_paths(*paths: Optional[Path]) -> Iterator[None]:
     finally:
         for lk in reversed(locks):
             lk.release()
+
+
+@contextmanager
+def _file_update_lock(path: Path, *, dry_run: bool, create_folder: bool = False) -> Iterator[None]:
+    """Keep `ach_core` in a running game from replacing `path` while the Hub updates it."""
+    if create_folder and not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if dry_run or not path.parent.is_dir():
+        yield
+        return
+    with interprocess_dir_lock(path.parent):
+        yield
 
 
 class CorruptAchievementsError(ValueError):
@@ -255,28 +268,29 @@ class GSESavesWriter:
         description: Optional[str],
         force: bool,
     ) -> tuple[str, int]:
-        existing = self._read_existing(path)
-        prev = existing.get(api_key)
+        with _file_update_lock(path, dry_run=self.dry_run, create_folder=True):
+            existing = self._read_existing(path)
+            prev = existing.get(api_key)
 
-        if self._is_earned(prev) and not force:
-            raw_prev_ts = prev.get("earned_time", ts)
-            kept_ts = normalize_unix_timestamp(raw_prev_ts, fallback=ts)
-            return "already_earned", kept_ts
+            if self._is_earned(prev) and not force:
+                raw_prev_ts = prev.get("earned_time", ts)
+                kept_ts = normalize_unix_timestamp(raw_prev_ts, fallback=ts)
+                return "already_earned", kept_ts
 
-        entry: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {}
-        entry["earned"] = True
-        entry["earned_time"] = ts
-        if display_name and ("displayName" not in entry or force):
-            entry["displayName"] = display_name
-        if description and ("description" not in entry or force):
-            entry["description"] = description
+            entry: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {}
+            entry["earned"] = True
+            entry["earned_time"] = ts
+            if display_name and ("displayName" not in entry or force):
+                entry["displayName"] = display_name
+            if description and ("description" not in entry or force):
+                entry["description"] = description
 
-        if self.dry_run:
-            return "dry_run", ts
+            if self.dry_run:
+                return "dry_run", ts
 
-        existing[api_key] = entry
-        self._atomic_write_json(path, existing)
-        return "written", ts
+            existing[api_key] = entry
+            self._atomic_write_json(path, existing)
+            return "written", ts
 
     def record_unlock(
         self,
@@ -376,20 +390,21 @@ class GSESavesWriter:
             raise ValueError("api_key must not be empty")
 
         def _apply(path: Path) -> str:
-            existing = self._read_existing(path)
-            if key not in existing:
-                return "not_found"
-            if self.dry_run:
-                return "dry_run"
-            if remove_entry:
-                del existing[key]
-            else:
-                entry = dict(existing[key]) if isinstance(existing[key], dict) else {}
-                entry["earned"] = False
-                entry["earned_time"] = 0
-                existing[key] = entry
-            self._atomic_write_json(path, existing)
-            return "relocked"
+            with _file_update_lock(path, dry_run=self.dry_run):
+                existing = self._read_existing(path)
+                if key not in existing:
+                    return "not_found"
+                if self.dry_run:
+                    return "dry_run"
+                if remove_entry:
+                    del existing[key]
+                else:
+                    entry = dict(existing[key]) if isinstance(existing[key], dict) else {}
+                    entry["earned"] = False
+                    entry["earned_time"] = 0
+                    existing[key] = entry
+                self._atomic_write_json(path, existing)
+                return "relocked"
 
         target = self.target_path_for(appid)
         mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
@@ -422,25 +437,26 @@ class GSESavesWriter:
         appid = self._validate_appid(steam_appid)
 
         def _reset_target(path: Path) -> int:
-            existing = self._read_existing(path)
-            count = len(existing)
-            if self.dry_run:
+            with _file_update_lock(path, dry_run=self.dry_run):
+                existing = self._read_existing(path)
+                count = len(existing)
+                if self.dry_run:
+                    return count
+                if remove_file:
+                    if path.is_file():
+                        clear_readonly_attribute(path)
+                        path.unlink()
+                    return count
+                if not existing:
+                    return 0
+                relocked: Dict[str, Any] = {}
+                for k, val in existing.items():
+                    entry = dict(val) if isinstance(val, dict) else {}
+                    entry["earned"] = False
+                    entry["earned_time"] = 0
+                    relocked[k] = entry
+                self._atomic_write_json(path, relocked)
                 return count
-            if remove_file:
-                if path.is_file():
-                    clear_readonly_attribute(path)
-                    path.unlink()
-                return count
-            if not existing:
-                return 0
-            relocked: Dict[str, Any] = {}
-            for k, val in existing.items():
-                entry = dict(val) if isinstance(val, dict) else {}
-                entry["earned"] = False
-                entry["earned_time"] = 0
-                relocked[k] = entry
-            self._atomic_write_json(path, relocked)
-            return count
 
         target = self.target_path_for(appid)
         mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
@@ -461,11 +477,14 @@ class GSESavesWriter:
             raise ValueError("achievements payload must be a JSON object")
         target = self.target_path_for(appid)
         mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
+
+        def _write(path: Path) -> None:
+            with _file_update_lock(path, dry_run=False, create_folder=True):
+                self._atomic_write_json(path, payload)
+
         if not self.dry_run:
             with _locked_target_paths(target, mirror_opt):
-                self._atomic_write_json(target, payload)
+                _write(target)
                 if self.mirror_goldberg_steam and mirror_opt is not None:
-                    self._mirror_safely(
-                        "raw write", mirror_opt, lambda: self._atomic_write_json(mirror_opt, payload)
-                    )
+                    self._mirror_safely("raw write", mirror_opt, lambda: _write(mirror_opt))
         return target
