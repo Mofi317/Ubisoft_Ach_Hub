@@ -28,9 +28,11 @@ from core.pe_detector import (
     PROFILE_ORBIT_ONLY,
     PROFILE_UPC_R2,
     GameFolderInspection,
+    _BIN_DIR_NAMES,
     _iter_files_bounded,
     analyze_ach_core_carrier_imports,
     can_sideload_version_iat_hook,
+    find_anti_cheat,
     inspect_ach_core_ownership,
     inspect_game_folder,
 )
@@ -50,15 +52,13 @@ LIVE_TESTED: Dict[Tuple[str, str, str], str] = {
     ("R1", "x86", LIGHT_PROXY): "Far Cry 3",
     ("R1", "x86", ACH_CORE): "Far Cry 3",
     ("R1", "x64", SIDELOAD): "Assassin's Creed Rogue",
+    ("R1", "x64", ACH_CORE): "Assassin's Creed Rogue",
     ("R2", "x64", LIGHT_PROXY): "Scott Pilgrim vs. The World: Complete Edition",
 }
 
 _ACH_FUNCTIONS = frozenset(
     {"UPLAY_ACH_EarnAchievement", "UPLAY_ACH_Write", "UPLAY_WIN_SetActionsCompleted", "UPC_AchievementUnlock"}
 )
-_ANTI_CHEAT_DIRS = {"easyanticheat": "Easy Anti-Cheat", "easyanticheat_eos": "Easy Anti-Cheat", "battleye": "BattlEye"}
-_ANTI_CHEAT_FILES = {"start_protected_game.exe": "Easy Anti-Cheat", "beservice.exe": "BattlEye", "beservice_x64.exe": "BattlEye"}
-_BIN_DIR_NAMES = frozenset({"bin", "bin_plus", "binaries", "win64", "win32", "x64", "x86", "system"})
 
 
 @dataclass(frozen=True)
@@ -89,23 +89,6 @@ def _match_db(folder: Path, games: Sequence[Dict[str, Any]]) -> Tuple[Optional[D
             if candidate in exes:
                 return game, exes[candidate]
     return None, None
-
-
-def _find_anti_cheat(folder: Path, exe_dir: Path) -> Optional[str]:
-    roots = {folder, exe_dir}
-    if exe_dir.name.lower() in _BIN_DIR_NAMES:
-        roots.add(exe_dir.parent)
-    for root in roots:
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            low = entry.name.lower()
-            hit = _ANTI_CHEAT_DIRS.get(low) if entry.is_dir() else _ANTI_CHEAT_FILES.get(low)
-            if hit:
-                return hit
-    return None
 
 
 def _mentions_loader(path: Path) -> bool:
@@ -172,7 +155,7 @@ def check_game_folder(folder: Path | str, games: Optional[Sequence[Dict[str, Any
     def done(verdict: str, reasons: List[str], methods: Optional[List[str]] = None) -> CompatReport:
         return CompatReport(str(root), verdict, title, str(exe), api, insp.arch, methods or [], reasons)
 
-    anti_cheat = _find_anti_cheat(root, exe.parent)
+    anti_cheat = find_anti_cheat(root, exe.parent)
     if anti_cheat:
         return done(UNSUPPORTED, [f"{anti_cheat} found. Do not add DLLs to this game: it can lead to a ban."])
     if insp.arch not in ("x86", "x64"):

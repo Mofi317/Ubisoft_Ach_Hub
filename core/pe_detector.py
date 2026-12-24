@@ -119,6 +119,39 @@ _UBIAPI_ARCH_SPECIFIC_NAMES = {
 MIN_UBIAPI_EXPORTS = 100
 
 # Non-game helper executable name patterns deprioritized during folder scanning
+_ANTI_CHEAT_DIRS = {"easyanticheat": "Easy Anti-Cheat", "easyanticheat_eos": "Easy Anti-Cheat", "battleye": "BattlEye"}
+_ANTI_CHEAT_FILES = {
+    "start_protected_game.exe": "Easy Anti-Cheat",
+    "beservice.exe": "BattlEye",
+    "beservice_x64.exe": "BattlEye",
+}
+_BIN_DIR_NAMES = frozenset({"bin", "bin_plus", "binaries", "win64", "win32", "x64", "x86", "system"})
+
+
+def find_anti_cheat(folder: Path, exe_dir: Path) -> Optional[str]:
+    """Name of the anti-cheat beside the game, or None. Every setup path must refuse such a game."""
+    roots = {folder, exe_dir}
+    if exe_dir.name.lower() in _BIN_DIR_NAMES:
+        roots.add(exe_dir.parent)
+    for root in roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            low = entry.name.lower()
+            hit = _ANTI_CHEAT_DIRS.get(low) if entry.is_dir() else _ANTI_CHEAT_FILES.get(low)
+            if hit:
+                return hit
+    return None
+
+
+def anti_cheat_block_reason(folder: Path, exe_dir: Path) -> Optional[str]:
+    """Message for a setup refused because of anti-cheat, or None if the game may be set up."""
+    name = find_anti_cheat(folder, exe_dir)
+    return f"{name} found in this game. The Hub does not add files to it: that can lead to a ban." if name else None
+
+
 _IGNORED_EXE_SUBSTRINGS = (
     "unins",
     "uninstall",

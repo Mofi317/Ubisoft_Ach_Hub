@@ -40,6 +40,7 @@ from core.pe_detector import (
     UPC_R2_LOADER_NAMES,
     GameFolderInspection,
     analyze_ach_core_carrier_imports,
+    anti_cheat_block_reason,
     can_sideload_version_iat_hook,
     inspect_ach_core_ownership,
     inspect_game_folder,
@@ -351,6 +352,114 @@ def generate_ach_core_ini(
     return "\n".join(lines) + "\n"
 
 
+def _parse_ini_line(line: str) -> Optional[Tuple[str, str]]:
+    text = line.strip()
+    if not text or text[0] in ";#[" or "=" not in text:
+        return None
+    key, _, value = text.partition("=")
+    return key.strip(), value.strip()
+
+
+def _ini_section(line: str) -> Optional[str]:
+    """Section name of a header line, with the aliases the DLL accepts folded together."""
+    text = line.strip()
+    if not (text.startswith("[") and text.endswith("]")):
+        return None
+    name = text[1:-1].strip()
+    return {"AchCore": "Settings", "Achievements": "Map"}.get(name, name)
+
+
+def _ini_value(text: str, section: str, key: str) -> str:
+    current, found = "Settings", ""
+    for line in text.splitlines():
+        header = _ini_section(line)
+        if header is not None:
+            current = header
+            continue
+        pair = _parse_ini_line(line)
+        if pair and current == section and pair[0] == key:
+            found = pair[1]
+    return found
+
+
+def merge_ach_core_ini(existing: str, generated: str, *, force: Set[str]) -> str:
+    """Add what `generated` has and `existing` lacks; keep the user's lines, comments and values.
+
+    Only the `[Settings]` keys in `force` are overwritten.
+    """
+    wanted: Dict[str, Dict[str, str]] = {}
+    current = "Settings"
+    for line in generated.splitlines():
+        header = _ini_section(line)
+        if header is not None:
+            current = header
+            wanted.setdefault(current, {})
+            continue
+        pair = _parse_ini_line(line)
+        if pair:
+            wanted.setdefault(current, {})[pair[0]] = pair[1]
+
+    out: List[str] = []
+    section_end: Dict[str, int] = {}
+    seen: Set[Tuple[str, str]] = set()
+    current = "Settings"
+    for line in existing.splitlines():
+        header = _ini_section(line)
+        pair = _parse_ini_line(line)
+        if header is not None:
+            current = header
+        elif pair:
+            key = pair[0]
+            if current == "Settings" and key in force and key in wanted.get(current, {}):
+                line = f"{key} = {wanted[current][key]}"
+            seen.add((current, key))
+        out.append(line)
+        if line.strip():
+            section_end[current] = len(out)
+
+    additions: List[Tuple[int, List[str]]] = []
+    for section, values in wanted.items():
+        missing = [f"{k} = {v}" for k, v in values.items() if (section, k) not in seen]
+        if section in section_end:
+            additions.append((section_end[section], missing))
+        elif missing:
+            additions.append((len(out), ["", f"[{section}]", *missing]))
+    # Insert from the end; at equal positions the later section goes in first and so ends up last.
+    for at, lines in sorted(reversed(additions), key=lambda item: item[0], reverse=True):
+        out[at:at] = lines
+    return "\n".join(out) + "\n"
+
+
+def _ini_unchanged_since_install(ini_path: Path, game_dir: Path, manifest_path: Path) -> bool:
+    """True only if the manifest proves that nobody edited the INI after the Hub wrote it."""
+    entry, _ = get_deployment_manifest_entry(game_dir, manifest_path=manifest_path)
+    for item in (entry or {}).get("deployed_artifacts") or []:
+        if isinstance(item, dict) and _path_key(str(item.get("path") or "")) == _path_key(ini_path):
+            return str(item.get("sha256") or "").lower() == compute_sha256(ini_path).lower()
+    return False
+
+
+def _save_ini_history(ini_path: Path, backup_root: Path) -> Path:
+    """Copy the INI aside. Not a FileDeployer backup: rollback must remove the Hub's INI, not restore it."""
+    folder = backup_root / "ini_history"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    target = folder / f"{stamp}_ach_core.ini"
+    target.write_bytes(ini_path.read_bytes())
+    return target
+
+
+def is_ach_core_outdated(carrier_path: Path, main_exe: Path, *, proxy_dir: Path) -> bool:
+    """True if the installed ach_core differs from the build shipped with this Hub."""
+    match = match_ach_core_for_exe(main_exe, proxy_dir=proxy_dir)
+    if not match.ok or match.source_path is None or not match.source_path.is_file():
+        return False
+    try:
+        return compute_sha256(carrier_path) != compute_sha256(match.source_path)
+    except OSError:
+        return False
+
+
 def generate_proxy_map_ini(
     game: Dict[str, Any],
     *,
@@ -511,6 +620,11 @@ def deploy_r1_proxy(
 
     if inspection.main_exe is None or inspection.exe_report is None or not inspection.exe_report.is_valid_pe:
         report.errors.append("Cannot deploy R1 proxy: no valid game executable found.")
+        return report
+
+    blocked = anti_cheat_block_reason(folder, inspection.main_exe.parent)
+    if blocked:
+        report.errors.append(blocked)
         return report
 
     imported_fns = set(inspection.exe_report.imported_uplay_functions or [])
@@ -1178,6 +1292,9 @@ def deploy_ach_core(
 
     - Never overwrites third-party `version.dll` / `dinput8.dll` / `.asi` binaries.
     - Updates existing `ach_core`-owned carrier binaries idempotently.
+    - Keeps the user's edits in an existing `ach_core.ini` and copies it to `ini_history` before changing it.
+      `write_gse` / `write_goldberg` left at None keep the user's value, except that `WriteGSE` is
+      switched on when an older DLL is replaced (older installs had it off by default).
     - Defaults to `WriteGSE=1` (the DLL saves unlocks itself, the Hub is the backup) and
       `WriteGoldberg=0`.
     - Records every deployed artifact (`carrier` + `ach_core.ini` + SHA-256 + `engine="ach_core"`)
@@ -1211,6 +1328,11 @@ def deploy_ach_core(
 
     if inspection.main_exe is None or inspection.exe_report is None or not inspection.exe_report.is_valid_pe:
         report.errors.append("Cannot deploy ach_core: no valid game executable found.")
+        return report
+
+    blocked = anti_cheat_block_reason(folder, inspection.main_exe.parent)
+    if blocked:
+        report.errors.append(blocked)
         return report
 
     match = match_ach_core_for_exe(inspection.main_exe, proxy_dir=proxy_dir)
@@ -1288,6 +1410,7 @@ def deploy_ach_core(
     )
 
     src_sha = compute_sha256(ach_src)
+    updating_dll = False
     if already_ach_core:
         # Double-verify ownership right before touching an existing file
         if not is_ach_core_binary(carrier_path, bundled_proxy_dir=proxy_dir):
@@ -1296,7 +1419,8 @@ def deploy_ach_core(
             )
             return report
         cur_sha = compute_sha256(carrier_path)
-        if cur_sha == src_sha:
+        updating_dll = cur_sha != src_sha
+        if not updating_dll:
             report.deployments.append(
                 DeploymentResult(
                     action="update",
@@ -1357,11 +1481,45 @@ def deploy_ach_core(
         same_ini = False
         if ini_existed:
             try:
-                same_ini = ini_target.read_text(encoding="utf-8", errors="replace") == ini_text
-            except OSError:
-                same_ini = False
+                raw_ini = ini_target.read_bytes()
+            except OSError as exc:
+                report.errors.append(f"Could not read the existing '{ini_target}'; it was left unchanged: {exc}")
+                return report
+            try:
+                old_ini = raw_ini.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                old_ini = raw_ini.decode("cp1252", errors="replace")
+            old_ini = old_ini.replace("\r\n", "\n")
+            if already_ach_core and not _ini_unchanged_since_install(ini_target, folder, eff_manifest_path):
+                old_appid = _ini_value(old_ini, "Settings", "SteamAppId")
+                new_appid = str(game.get("steam_appid") or "").strip()
+                if old_appid and old_appid != new_appid:
+                    report.warnings.append(
+                        f"ach_core.ini was for another game (SteamAppId {old_appid}); it was written again."
+                    )
+                else:
+                    force = {
+                        name
+                        for name, given in (
+                            ("WriteGSE", write_gse is not None or updating_dll),
+                            ("WriteGoldberg", write_goldberg is not None),
+                            ("WriteCodex", write_codex),
+                            ("ProductId", bool(product_id)),
+                            ("CustomJsonDir", bool(custom_json_dir)),
+                            ("GamesDbPath", bool(games_db_path)),
+                            ("IdOffset", id_offset != 0),
+                        )
+                        if given
+                    }
+                    ini_text = merge_ach_core_ini(old_ini, ini_text, force=force)
+                    report.warnings.append("Kept your own settings in ach_core.ini.")
+            same_ini = old_ini == ini_text
 
         if not same_ini:
+            if ini_existed and already_ach_core:
+                saved = _save_ini_history(ini_target, bkp_root)
+                if on_log:
+                    on_log(f"[ach_core] Previous ach_core.ini saved to {saved}")
             if ini_existed and not already_ach_core:
                 bkp = deployer.backup_file(
                     ini_target,
@@ -1428,8 +1586,9 @@ def deploy_ach_core(
     if on_log:
         on_log(
             f"[ach_core] Installed {ach_src.name} -> {carrier_label} "
-            f"(SteamAppId={game.get('steam_appid', '')}, WriteGSE={int(eff_write_gse)}, "
-            f"WriteGoldberg={int(eff_write_goldberg)})."
+            f"(SteamAppId={game.get('steam_appid', '')}, "
+            f"WriteGSE={_ini_value(ini_text, 'Settings', 'WriteGSE')}, "
+            f"WriteGoldberg={_ini_value(ini_text, 'Settings', 'WriteGoldberg')})."
         )
 
     report.ok = True
@@ -2296,8 +2455,36 @@ def _resolve_quick_play_plan_impl(
     profile = insp.profile or "?"
     p_dir = Path(proxy_runtime_dir) if proxy_runtime_dir is not None else DEFAULT_PROXY_RUNTIME_DIR
 
+    blocked = anti_cheat_block_reason(insp.game_dir, exe_dir)
+    if blocked:
+        return QuickPlayPlan(
+            action="block_anti_cheat",
+            status_line=f"BLOCKED: {blocked}",
+            badge_text="  BLOCKED • ANTI-CHEAT  ",
+            badge_tone="amber",
+            cta_text="▶   Anti-Cheat Game (Blocked)",
+        )
+
     installed_ach = find_installed_ach_core_carrier(exe_dir, bundled_proxy_dir=p_dir)
     ach_core_ready = installed_ach is not None and (exe_dir / "ach_core.ini").is_file()
+    if (
+        ach_core_ready
+        and installed_ach is not None
+        and insp.main_exe is not None
+        and is_ach_core_outdated(installed_ach[1], insp.main_exe, proxy_dir=p_dir)
+    ):
+        return QuickPlayPlan(
+            action="update_ach_core",
+            status_line=(
+                f"Mode: ach_core ({installed_ach[0]}) is an older build -> will update it and keep your settings"
+            ),
+            badge_text="  UPDATE AVAILABLE  ",
+            badge_tone="amber",
+            cta_text="▶   Update & Play Now",
+            ach_core_ready=True,
+            ach_core_carrier=installed_ach[0],
+            luma_ready=luma_ready,
+        )
     if ach_core_ready and installed_ach is not None:
         return QuickPlayPlan(
             action="launch_ach_core",

@@ -27,6 +27,7 @@ from core.game_ids import game_uplay_ids
 from core.gse_writer import GSESavesWriter, WriteResult
 from core.mapper import get_achievement_metadata, load_custom_mappings_for_game, map_achievement_id
 from core.pe_detector import (
+    anti_cheat_block_reason,
     DLL_STATUS_CLEAN_ORIGINAL,
     ExeImportReport,
     GameFolderInspection,
@@ -1147,6 +1148,11 @@ def deploy_lumaplay_runtime(
         return report
 
     exe_dir = inspection.main_exe.parent
+    blocked = anti_cheat_block_reason(folder, exe_dir)
+    if blocked:
+        report.errors.append(blocked)
+        return report
+
     arch = inspection.exe_report.arch
     if arch not in ("x86", "x64"):
         report.errors.append(

@@ -13,6 +13,9 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **[`native_proxy/BUILDING.md`](native_proxy/BUILDING.md):** build guide with reference SHA-256 hashes.
 
 ### Fixed
+- **Anti-cheat games are refused:** Quick Play and every setup button (`ach_core`, Light Proxy, LumaPlay) now stop when Easy Anti-Cheat or BattlEye is found. Before, only the compatibility check reported it.
+- **Old `ach_core` builds showed READY:** Quick Play now shows UPDATE AVAILABLE and updates the game before starting it.
+- **Your `ach_core.ini` edits are kept:** reinstalling or updating no longer overwrites them, and the previous file is saved in `deploy_backups/ach_core/ini_history`.
 - **Achievements could be erased by `ach_core`:** when `WriteGSE=1` and another program had `achievements.json` open, the DLL treated the file as empty and overwrote it. It also dropped names and descriptions. It now changes only the new unlock and never overwrites a file it cannot read.
 - **Lost `ach_core` unlocks:** the Hub now finds the event file when the game EXE is up to four folders below the selected folder. Splinter Cell: Blacklist (`src\SYSTEM`) showed READY, but its unlocks were not saved when the main game folder was selected.
 - **Missing proxy exports:** added 6 Uplay R1 and 10 Uplay R2 forwarders. A game importing one of them could not start with the proxy installed. Found by shirow (Achievement Watcher Next).
@@ -20,7 +23,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **Game data:** added Uplay IDs `3088` and `4502` for South Park: The Fractured But Whole, and corrected one Assassin's Creed IV achievement title.
 
 ### Changed
-- **`ach_core` saves unlocks itself:** new installs use `WriteGSE=1`, so notifications no longer depend on the Hub. The Hub stays as a backup, and both use a shared lock. Reinstall `ach_core` in a game to switch it over.
+- **`ach_core` saves unlocks itself:** new installs use `WriteGSE=1`, so notifications no longer depend on the Hub. The Hub stays as a backup, and both use a shared lock. Updating `ach_core` in a game switches it over.
 - **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
 - **Reproducible native builds:** the same source and toolchain version now give byte-identical DLLs from any folder.
 

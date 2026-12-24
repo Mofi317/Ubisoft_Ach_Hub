@@ -1927,6 +1927,16 @@ class UbisoftAchHubGUI:
             ach_core_carrier=self.ach_core_carrier_var.get(),
         )
 
+        if plan.action == "block_anti_cheat":
+            self._log_threadsafe(f"[Quick Play] {plan.status_line}")
+            messagebox.showwarning(
+                "Anti-Cheat Game",
+                f"{plan.status_line}\n\nIf the Hub's files are already in this game, "
+                "click 'Rollback Last Setup' to remove them.",
+            )
+            self._refresh_quick_play_status()
+            return
+
         if plan.aw_next_warning and plan.action != "block_ach_core_conflict":
             self._log_threadsafe(f"[AW Next Guard] {plan.aw_next_warning}")
             if not messagebox.askyesno(
@@ -1943,9 +1953,11 @@ class UbisoftAchHubGUI:
             self._refresh_quick_play_status()
             return
 
-        if plan.action in ("setup_ach_core", "launch_ach_core"):
-            if plan.action == "setup_ach_core":
-                rep_ach = self._one_click_setup_ach_core(silent_success=True)
+        if plan.action in ("setup_ach_core", "update_ach_core", "launch_ach_core"):
+            if plan.action != "launch_ach_core":
+                # An update must replace the installed file, not add a second one in another slot.
+                installed = plan.ach_core_carrier if plan.action == "update_ach_core" else None
+                rep_ach = self._one_click_setup_ach_core(silent_success=True, carrier=installed)
                 if rep_ach is None or rep_ach.dry_run:
                     self._refresh_quick_play_status()
                     return
@@ -2673,7 +2685,9 @@ class UbisoftAchHubGUI:
             return True, launcher, None
         return False, launcher if launcher.is_file() else None, "LumaPlay files incomplete or cracked loader detected."
 
-    def _one_click_setup_ach_core(self, *, silent_success: bool = False) -> Optional[ProxyDeploymentReport]:
+    def _one_click_setup_ach_core(
+        self, *, silent_success: bool = False, carrier: Optional[str] = None
+    ) -> Optional[ProxyDeploymentReport]:
         raw_dir = self.game_dir_var.get().strip()
         if not raw_dir or not Path(raw_dir).is_dir():
             messagebox.showinfo("1-Click ach_core Setup", "Please select a valid game folder first.")
@@ -2681,7 +2695,9 @@ class UbisoftAchHubGUI:
 
         game = self._current_game()
         dry = bool(self.dry_run_var.get())
-        carrier_pref = self.ach_core_carrier_var.get().strip() or "auto"
+        carrier_pref = carrier or self.ach_core_carrier_var.get().strip() or "auto"
+        if carrier_pref.endswith(".asi"):
+            carrier_pref = "asi"
         gdir = Path(raw_dir)
         resolved_exe = self._resolve_main_exe_for_game(gdir)
 
@@ -2690,8 +2706,6 @@ class UbisoftAchHubGUI:
             game_dir=gdir,
             carrier=carrier_pref,
             main_exe=resolved_exe,
-            write_gse=True,
-            write_goldberg=False,
             dry_run=dry,
             on_log=self._log_threadsafe,
         )
@@ -2713,7 +2727,7 @@ class UbisoftAchHubGUI:
             f"Arch / Profile: {report.arch} / {report.inspection.profile}\n"
             f"Engine / Carrier: ach_core ({report.carrier})\n"
             f"Carrier Path: {report.target_loader_path}\n"
-            f"Config INI: {report.ini_path} (WriteGSE=1 -> the game saves unlocks itself; the Hub is the backup)\n"
+            f"Config INI: {report.ini_path}\n"
             f"Hub Output: GSE Saves{' + Goldberg SteamEmu Saves' if mirror_gb else ''}\n"
             f"Mode: {'DRY RUN (no files changed)' if dry else 'APPLIED'}"
         )

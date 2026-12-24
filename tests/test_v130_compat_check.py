@@ -37,8 +37,8 @@ def test_supported_when_same_kind_was_live_tested(tmp_path: Path) -> None:
 
 
 def test_unconfirmed_when_kind_has_no_live_test(tmp_path: Path) -> None:
-    folder = _game(tmp_path / "g", arch="x64", loader="uplay_r1_loader64.dll")
-    r = cc.check_game_folder(folder, [{**KNOWN, "arch": "x64"}])
+    folder = _game(tmp_path / "g", loader="upc_r2_loader.dll", funcs=["UPC_AchievementUnlock"])
+    r = cc.check_game_folder(folder, [{**KNOWN, "generation": "R2"}])
     assert r.verdict == cc.UNCONFIRMED and "live test" in " ".join(r.reasons)
 
 
