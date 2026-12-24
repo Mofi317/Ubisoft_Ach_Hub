@@ -132,6 +132,46 @@ void TestSaveIsFast(const std::wstring& dir) {
               Has(text, "\"T0\""), "unlocks in quick succession are all saved");
 }
 
+ULONGLONG FileTimeOf(const std::wstring& file) {
+    HANDLE h = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    const ULONGLONG t = LastWriteTime(h);
+    CloseHandle(h);
+    return t;
+}
+
+// A slow achievement watcher gets one more change notice; the content must stay the same.
+void TestSecondSignal(const std::wstring& dir) {
+    const std::wstring once = dir + L"\\once";
+    const std::wstring removed = dir + L"\\removed";
+    const std::wstring edited = dir + L"\\edited";
+    for (const std::wstring& d : {once, removed, edited}) {
+        Check(SaveGoldbergJsonImmediateW(d, "K", 7) == SaveStatus::Wrote, "unlock saved");
+    }
+    const std::wstring file = once + L"\\achievements.json";
+    const ULONGLONG first = FileTimeOf(file);
+    std::string before;
+    ReadSaveFileW(file, before);
+    Sleep(kFlushDelayMs + 400); // the flush is done, the second signal is still to come
+    Check(FileTimeOf(file) == first, "the flush does not change the file time");
+    DeleteFileW((removed + L"\\achievements.json").c_str());
+    Check(WriteAllTempFileW(edited + L"\\achievements.json", "{}"), "another program replaces the file");
+    const ULONGLONG editedTime = FileTimeOf(edited + L"\\achievements.json");
+
+    Sleep(kSecondSignalDelayMs);
+    const ULONGLONG second = FileTimeOf(file);
+    const ULONGLONG afterMs = (second - first) / 10000;
+    std::printf("  second signal after %llu ms\n", afterMs);
+    Check(second > first && afterMs >= 1500 && afterMs < 5000, "the file time is renewed once after about 2 s");
+    std::string after;
+    Check(ReadSaveFileW(file, after) && after == before, "the content is unchanged");
+    Check(!FileExistsW(removed + L"\\achievements.json"), "a removed file is not created again");
+    Check(FileTimeOf(edited + L"\\achievements.json") == editedTime, "a file changed by another program is left alone");
+    Sleep(kSecondSignalDelayMs);
+    Check(FileTimeOf(file) == second, "there is no third signal");
+}
+
 int CountCorruptCopies(const std::wstring& dir) {
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir + L"\\achievements.json.corrupt-*").c_str(), &fd);
@@ -227,6 +267,7 @@ int wmain(int argc, wchar_t** argv) {
     TestMerge();
     TestFiles(argv[1]);
     TestSaveIsFast(std::wstring(argv[1]) + L"\\fast");
+    TestSecondSignal(std::wstring(argv[1]) + L"\\signal");
     TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
     TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
     if (g_failures != 0) {

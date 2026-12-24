@@ -72,8 +72,8 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `ach_core32.dll` | 431,104 | `5706f0a6abd7131206eb83425a1249c23f9fbadfd39911e6cfe90f533df6fb13` |
-| `ach_core64.dll` | 526,336 | `369ee8086ac953275f8dd9e0bc27b8bda7268546a64e850cb45c7e1407af7281` |
+| `ach_core32.dll` | 431,616 | `62e6a0f006cdd4a81122c3e2ff6a2bfc143f1deb776c1323b9a10e9600a09e16` |
+| `ach_core64.dll` | 526,848 | `2415618cd5a9454e5c90aab066c7d456a296077c727703829d5d7246b03aa02e` |
 
 Update these tables whenever native source, `.def` files, flags, or the version resource change.
 

@@ -416,22 +416,52 @@ constexpr DWORD kSaveLockTimeoutMs = 1000;
 // Lets the game thread finish its log and journal lines first; a running flush slows those down too.
 constexpr DWORD kFlushDelayMs = 200;
 
+// Achievement Watcher Next ignores a change that it handles more than 1 s after the file's time, which
+// happens on a slow PC when it first has to be paged back in. So the time is renewed once, after this
+// delay. It must stay well below the 10 s after which AW Next considers an unlock too old to show.
+constexpr DWORD kSecondSignalDelayMs = 2000;
+
 struct FlushJob {
     std::wstring dir;
     std::wstring file;
     HMODULE      self = nullptr; // keeps this DLL loaded until the thread is done
 };
 
+ULONGLONG LastWriteTime(HANDLE h) {
+    FILETIME t{};
+    if (!GetFileTime(h, nullptr, nullptr, &t)) return 0;
+    return (static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+}
+
 // Holds the save lock: Windows refuses to replace a file that is open, so an unlock or a Hub save that
-// arrives meanwhile has to wait for the flush instead of failing.
-void FlushSavedFile(const FlushJob& job) {
+// arrives meanwhile has to wait for the flush instead of failing. Returns the file's time, 0 if unknown.
+ULONGLONG FlushSavedFile(const FlushJob& job) {
     const SaveDirLock lock(job.dir, kSaveLockTimeoutMs);
-    if (!lock.held()) return; // Windows writes the file out by itself a little later
+    if (!lock.held()) return 0; // Windows writes the file out by itself a little later
     HANDLE h = CreateFileW(job.file.c_str(), GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return 0;
     FlushFileBuffers(h);
+    const ULONGLONG savedTime = LastWriteTime(h);
+    CloseHandle(h);
+    return savedTime;
+}
+
+// Renews the time of a saved file without touching its content. Does nothing if the file was changed or
+// removed since: a newer save gives its own signal.
+void SignalSavedFileAgain(const FlushJob& job, ULONGLONG savedTime) {
+    const SaveDirLock lock(job.dir, kSaveLockTimeoutMs);
+    if (!lock.held()) return;
+    HANDLE h = CreateFileW(job.file.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    if (LastWriteTime(h) == savedTime) {
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(h, nullptr, nullptr, &now);
+    }
     CloseHandle(h);
 }
 
@@ -442,7 +472,11 @@ DWORD WINAPI FlushThread(LPVOID param) {
         self = job->self;
         Sleep(kFlushDelayMs);
         try {
-            FlushSavedFile(*job);
+            const ULONGLONG savedTime = FlushSavedFile(*job);
+            if (savedTime != 0) {
+                Sleep(kSecondSignalDelayMs - kFlushDelayMs);
+                SignalSavedFileAgain(*job, savedTime);
+            }
         } catch (...) {}
     }
     FreeLibraryAndExitThread(self, 0);

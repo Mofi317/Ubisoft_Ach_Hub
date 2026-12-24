@@ -30,6 +30,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 
 ### Changed
 - **Shorter pause at an unlock:** `ach_core` no longer makes the game wait while the disk confirms the save. That now happens in the background, so only a power failure or Windows crash within a moment of the unlock could affect the file.
+- **Fewer late notifications on slow PCs:** about 2 seconds after saving an unlock, `ach_core` renews the time of `achievements.json` once. Achievement Watcher Next ignores a change that it notices more than a second late, so it now gets a second chance. The content does not change.
 - **`ach_core` saves unlocks itself:** new installs use `WriteGSE=1`, so notifications no longer depend on the Hub. The Hub stays as a backup, and both use a shared lock. Updating `ach_core` in a game switches it over.
 - **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
 - **Reproducible native builds:** the same source and toolchain version now give byte-identical DLLs from any folder.
