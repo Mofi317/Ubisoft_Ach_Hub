@@ -272,6 +272,27 @@ int main(int argc, char** argv) {
                 eventsJsonl.find("\"product_id\":5266") != std::string::npos,
                 "Structured event journal ach_core_events.jsonl flushed synchronously");
 
+    // 8. A Ubisoft DLL is unloaded and loaded again: its unlocks must still be captured.
+    int reloads = 0;
+    int sameAddress = 0;
+    int captured = 0;
+    void* blocker = nullptr;
+    for (uint32_t i = 0; i < 12; ++i) {
+        HMODULE hOld = GetModuleHandleW(kR1CoreName);
+        for (int n = 0; n < 50 && GetModuleHandleW(kR1CoreName) != nullptr; ++n) FreeLibrary(GetModuleHandleW(kR1CoreName));
+        if (GetModuleHandleW(kR1CoreName) == nullptr) ++reloads;
+        if (i == 8) blocker = VirtualAlloc(hOld, 0x1000, MEM_RESERVE, PAGE_NOACCESS); // forces another address
+        if (i % 2 == 1) Sleep(30); // the unload notice is sometimes handled before, sometimes after the reload
+        const uint32_t before = pGetCount();
+        pFwdEarn(1000 + i); // loads the DLL again and unlocks through it
+        if (pGetCount() == before + 1) ++captured;
+        if (GetModuleHandleW(kR1CoreName) == hOld) ++sameAddress;
+    }
+    std::printf("  reloads=%d same address=%d captured=%d\n", reloads, sameAddress, captured);
+    ASSERT_TRUE(reloads == 12 && sameAddress > 0 && sameAddress < 12, "R1 Core was reloaded at the same and at another address");
+    ASSERT_TRUE(captured == 12, "Unlocks through a reloaded R1 Core are all captured");
+    if (blocker) VirtualFree(blocker, 0, MEM_RELEASE);
+
     if (g_failures > 0) {
         std::fprintf(stderr, "=== Harness FAILED with %d failure(s) ===\n", g_failures);
         return 1;
@@ -280,6 +301,10 @@ int main(int argc, char** argv) {
     if (testExplicitUnload) {
         BOOL freed = FreeLibrary(hAchCore);
         ASSERT_TRUE(freed != FALSE, "Explicit FreeLibrary(ach_core) unhooked and unloaded cleanly without deadlock");
+        // A save still being flushed keeps the DLL loaded a moment longer.
+        for (int n = 0; n < 500 && GetModuleHandleW((dir + L"\\version.dll").c_str()) != nullptr; ++n) Sleep(10);
+        ASSERT_TRUE(GetModuleHandleW((dir + L"\\version.dll").c_str()) == nullptr, "ach_core left the process");
+        ASSERT_TRUE(pFwdEarn(2000) == 1, "The original function still works after the unload");
         std::printf("=== Harness PASSED (%s, explicit FreeLibrary mode) ===\n", kArchTag);
         return (g_failures == 0) ? 0 : 1;
     }

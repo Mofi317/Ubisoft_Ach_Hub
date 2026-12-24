@@ -9,6 +9,7 @@
 #include <ctime>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -171,7 +172,7 @@ std::wstring GetPublicDocsPathW() {
 }
 
 // True only if the whole line reached the file.
-bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line, bool flushBuffers) {
+bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line) {
     if (filePath.empty()) return false;
     HANDLE hFile = CreateFileW(
         filePath.c_str(),
@@ -186,9 +187,6 @@ bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& 
     DWORD written = 0;
     const bool ok = WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
                     written == line.size();
-    if (flushBuffers) {
-        FlushFileBuffers(hFile);
-    }
     CloseHandle(hFile);
     return ok;
 }
@@ -211,7 +209,7 @@ void WriteDebugLogRaw(const std::string& msg) {
         kArchName
     );
     std::string line = std::string(tsBuf) + msg + "\r\n";
-    WriteAppendLineImmediateW(g_debugLogPathW, line, false);
+    WriteAppendLineImmediateW(g_debugLogPathW, line);
 }
 
 bool LoadAchCoreIniFromPath(const std::wstring& cfgPath) {
@@ -415,6 +413,65 @@ private:
 // The hooked game thread waits here, so keep this short; the Hub saves the unlock if it runs out.
 constexpr DWORD kSaveLockTimeoutMs = 1000;
 
+// Lets the game thread finish its log and journal lines first; a running flush slows those down too.
+constexpr DWORD kFlushDelayMs = 200;
+
+struct FlushJob {
+    std::wstring dir;
+    std::wstring file;
+    HMODULE      self = nullptr; // keeps this DLL loaded until the thread is done
+};
+
+// Holds the save lock: Windows refuses to replace a file that is open, so an unlock or a Hub save that
+// arrives meanwhile has to wait for the flush instead of failing.
+void FlushSavedFile(const FlushJob& job) {
+    const SaveDirLock lock(job.dir, kSaveLockTimeoutMs);
+    if (!lock.held()) return; // Windows writes the file out by itself a little later
+    HANDLE h = CreateFileW(job.file.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
+DWORD WINAPI FlushThread(LPVOID param) {
+    HMODULE self = nullptr;
+    {
+        const std::unique_ptr<FlushJob> job(static_cast<FlushJob*>(param));
+        self = job->self;
+        Sleep(kFlushDelayMs);
+        try {
+            FlushSavedFile(*job);
+        } catch (...) {}
+    }
+    FreeLibraryAndExitThread(self, 0);
+}
+
+// Waiting for the disk takes about 50 ms, the write itself about 1 ms. A saved file already survives a
+// crash or exit of the game; the flush only matters if Windows crashes or the power fails, so it does not
+// have to hold up the game thread.
+void FlushInBackground(const std::wstring& dir, const std::wstring& file) noexcept {
+    std::unique_ptr<FlushJob> job;
+    try {
+        job.reset(new FlushJob{dir, file});
+    } catch (...) {
+        return; // the file itself is already saved
+    }
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&FlushThread),
+                            &job->self)) {
+        return;
+    }
+    const HMODULE self = job->self;
+    HANDLE thread = CreateThread(nullptr, 0, &FlushThread, job.get(), 0, nullptr);
+    if (thread == nullptr) {
+        FreeLibrary(self);
+        return;
+    }
+    (void)job.release(); // the thread deletes it
+    CloseHandle(thread);
+}
+
 // Reads the whole file. A missing file is an empty text. Returns false if the file exists but cannot
 // be read: treating that as empty would erase the player's earlier achievements.
 bool ReadSaveFileW(const std::wstring& path, std::string& out) {
@@ -448,7 +505,7 @@ bool ReadSaveFileW(const std::wstring& path, std::string& out) {
 bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPath) {
     DWORD err = ERROR_SUCCESS;
     for (int attempt = 0; attempt < 6; ++attempt) {
-        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             return true;
         }
         err = GetLastError();
@@ -461,7 +518,7 @@ bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPa
     return false;
 }
 
-bool WriteAllAndFlushTempFileW(const std::wstring& tmpPath, const std::string& payload) {
+bool WriteAllTempFileW(const std::wstring& tmpPath, const std::string& payload) {
     HANDLE hFile = CreateFileW(
         tmpPath.c_str(),
         GENERIC_WRITE,
@@ -485,9 +542,6 @@ bool WriteAllAndFlushTempFileW(const std::wstring& tmpPath, const std::string& p
             break;
         }
         totalWritten += chunkWritten;
-    }
-    if (ok && !FlushFileBuffers(hFile)) {
-        ok = false;
     }
     CloseHandle(hFile);
     if (!ok) {
@@ -574,7 +628,7 @@ SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string
         static_cast<unsigned long>(GetCurrentThreadId())
     );
     const std::wstring tmpPath = dir + tmpSuffix;
-    if (!WriteAllAndFlushTempFileW(tmpPath, merged)) {
+    if (!WriteAllTempFileW(tmpPath, merged)) {
         WriteDebugLogRaw("ERROR: Could not write " + WideToUtf8(tmpPath) + "; left " + apiKey + " to the Hub.");
         return SaveStatus::Failed;
     }
@@ -585,6 +639,7 @@ SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string
         DeleteFileW(tmpPath.c_str());
         return SaveStatus::Failed;
     }
+    FlushInBackground(dir, filePath);
     return SaveStatus::Wrote;
 }
 
@@ -610,7 +665,7 @@ void SaveCodexIniImmediate(const std::string& apiKey, long long unlockTs) {
           << "CurProgress=0\r\n"
           << "MaxProgress=0\r\n"
           << "UnlockTime=" << unlockTs << "\r\n\r\n";
-    WriteAppendLineImmediateW(filePath, block.str(), true);
+    if (WriteAppendLineImmediateW(filePath, block.str())) FlushInBackground(dir, filePath);
 }
 
 // An unlock that could not be stored is tried again when the game repeats it, but not on every call: some
@@ -829,7 +884,7 @@ void RecordRuntimeProductId(uint32_t productId, UbiGeneration gen, const char* s
            << "\",\"module\":\"" << JsonEscape(modStr)
            << "\",\"product_id\":" << productId
            << ",\"timestamp\":" << ts << "}\n";
-        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
+        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str());
     } catch (...) {}
 }
 
@@ -886,7 +941,7 @@ void RecordAchievementUnlockImmediate(
            << ",\"api_key\":\"" << JsonEscape(apiKey)
            << "\",\"status\":\"" << JsonEscape(writeStatus)
            << "\",\"earned_time\":" << nowTs << "}\n";
-        const bool journaled = WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
+        const bool journaled = WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str());
 
         // Forget the unlock only once it is stored somewhere: the save file, or the journal the Hub reads.
         const bool stored = journaled || writeStatus == "written" || writeStatus == "already_earned";
@@ -951,7 +1006,7 @@ void RecordActionsCompletedImmediate(
             }
         }
         if (!actionsBatch.empty()) {
-            WriteAppendLineImmediateW(g_actionsJsonlPathW, actionsBatch, false);
+            WriteAppendLineImmediateW(g_actionsJsonlPathW, actionsBatch);
         }
         if (!joined.empty()) {
             WriteDebugLogRaw("UPLAY_WIN_SetActionsCompleted -> " + joined + " | Module=" + modStr);

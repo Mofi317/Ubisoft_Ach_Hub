@@ -10,7 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace ach_core {
@@ -68,7 +68,33 @@ struct AppliedPatch {
     uint64_t  origU64 = 0;
     uint32_t  origU32 = 0;
     uint16_t  origU16 = 0;
+    uint64_t  written = 0; // what the patched bytes became, see PatchBytes()
 };
+
+size_t PatchSize(PatchKind kind) noexcept {
+    switch (kind) {
+        case PatchKind::Inline8Bytes:   return 5; // only 5 of the 8 swapped bytes are ours
+        case PatchKind::Hotpatch2Bytes: return 2;
+        case PatchKind::EatRva4Bytes:   return 4;
+        default:                        return sizeof(uintptr_t);
+    }
+}
+
+uint64_t PatchBytes(const AppliedPatch& p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(p.address), PatchSize(p.kind));
+    return v;
+}
+
+uint64_t OriginalPatchBytes(const AppliedPatch& p) noexcept {
+    uint64_t v = 0;
+    switch (p.kind) {
+        case PatchKind::Hotpatch2Bytes: v = p.origU16; break;
+        case PatchKind::EatRva4Bytes:   v = p.origU32; break;
+        default: std::memcpy(&v, &p.origU64, PatchSize(p.kind)); break;
+    }
+    return v;
+}
 
 std::vector<AppliedPatch> g_appliedPatches;
 
@@ -91,7 +117,13 @@ struct ModuleArena {
 };
 
 std::vector<ModuleArena>      g_arenas;
-std::unordered_set<uintptr_t> g_hookedUbiModuleBases;
+
+struct HookedModule {
+    DWORD    imageSize  = 0;
+    uint64_t generation = 0; // differs for every load, even at the same address
+};
+std::unordered_map<uintptr_t, HookedModule> g_hookedUbiModules;
+uint64_t g_nextModuleGeneration = 0;
 
 std::string FormatHex(uintptr_t val) {
     char buf[32] = {0};
@@ -188,7 +220,7 @@ struct SlotDetours {
             return orig ? orig(aAchievementId, aOverlapped) : 1;
         }
         ScopedReentryGuard guard;
-        // Record & synchronously flush BEFORE calling original/crack stub!
+        // Save BEFORE calling original/crack stub!
         RecordAchievementUnlockImmediate(
             aAchievementId, UbiGeneration::R1, "UPLAY_ACH_EarnAchievement", g_slots[SlotIdx].moduleName
         );
@@ -864,6 +896,7 @@ bool TryInstallInlineOrHotpatchLocked(
         rec.kind = PatchKind::Inline8Bytes;
         rec.address = entryAddr;
         rec.origU64 = orig8;
+        rec.written = PatchBytes(rec);
         g_appliedPatches.push_back(rec);
         outMethodTag = "Stage1-Inline5B";
         return true;
@@ -915,6 +948,7 @@ bool TryInstallInlineOrHotpatchLocked(
         rec.kind = PatchKind::Hotpatch2Bytes;
         rec.address = entryAddr;
         rec.origU16 = static_cast<uint16_t>(entry16);
+        rec.written = PatchBytes(rec);
         g_appliedPatches.push_back(rec);
         outMethodTag = "Stage1-HotpatchAbove";
         return true;
@@ -941,6 +975,63 @@ bool TryInstallInlineOrHotpatchLocked(
     return false;
 }
 
+// --- Unloaded and reloaded Ubisoft modules ---
+
+// Counts our patches inside a module, and how many of them now hold the original or our own bytes.
+struct PatchCheck {
+    size_t total    = 0;
+    size_t original = 0;
+    size_t ours     = 0;
+};
+
+PatchCheck CheckModulePatchesLocked(uintptr_t base, DWORD imageSize) noexcept {
+    PatchCheck c;
+    for (const AppliedPatch& p : g_appliedPatches) {
+        if (p.address < base || p.address >= base + imageSize) continue;
+        ++c.total;
+        const uint64_t now = PatchBytes(p);
+        if (now == p.written) ++c.ours;
+        else if (now == OriginalPatchBytes(p)) ++c.original;
+    }
+    return c;
+}
+
+// Drops everything known about a module that is gone. Never writes to its memory.
+void ForgetModuleLocked(uintptr_t base) {
+    const auto it = g_hookedUbiModules.find(base);
+    if (it == g_hookedUbiModules.end()) return;
+    const uintptr_t end = base + it->second.imageSize;
+    g_hookedUbiModules.erase(it);
+
+    g_appliedPatches.erase(
+        std::remove_if(g_appliedPatches.begin(), g_appliedPatches.end(),
+                       [&](const AppliedPatch& p) { return p.address >= base && p.address < end; }),
+        g_appliedPatches.end());
+
+    for (int s = 0; s < SLOT_IAT_EXT_R1; ++s) {
+        SlotState& slot = g_slots[s];
+        if (reinterpret_cast<uintptr_t>(slot.hModule.load(std::memory_order_acquire)) != base) continue;
+        slot.hModule.store(nullptr, std::memory_order_release);
+        for (int fn = 0; fn < FN_COUNT; ++fn) {
+            void* const orig = slot.callableOrig[fn].exchange(nullptr, std::memory_order_acq_rel);
+            // The external slots may hold the same trampoline.
+            for (int ext = SLOT_IAT_EXT_R1; ext < SLOT_COUNT; ++ext) {
+                void* expected = orig;
+                if (orig) g_slots[ext].callableOrig[fn].compare_exchange_strong(expected, nullptr);
+            }
+            slot.exportEntry[fn] = 0;
+            slot.eatRelayAddr[fn] = 0;
+        }
+    }
+    // ... or a plain address inside the module.
+    for (int ext = SLOT_IAT_EXT_R1; ext < SLOT_COUNT; ++ext) {
+        for (auto& orig : g_slots[ext].callableOrig) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(orig.load(std::memory_order_acquire));
+            if (addr >= base && addr < end) orig.store(nullptr, std::memory_order_release);
+        }
+    }
+}
+
 // --- Stage 0 + Stage 1 + Stage 2: Hook Target Ubisoft R1/R2 Module Exports ---
 
 void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const char* modDisplayName) {
@@ -950,9 +1041,17 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
     if (!ValidateModulePeHeaders(hMod, base, imageSize, nt)) {
         return;
     }
-    if (!g_hookedUbiModuleBases.insert(base).second) {
-        return; // Already processed this exact module instance
+    const auto known = g_hookedUbiModules.find(base);
+    if (known != g_hookedUbiModules.end()) {
+        const DWORD knownSize = known->second.imageSize;
+        const PatchCheck c = CheckModulePatchesLocked(base, (knownSize < imageSize) ? knownSize : imageSize);
+        if (c.total == 0 || c.original != c.total) {
+            return; // Already processed this exact module instance
+        }
+        // Every patch is back to its original bytes: the DLL was unloaded and loaded again at this address.
+        ForgetModuleLocked(base);
     }
+    g_hookedUbiModules[base] = HookedModule{imageSize, ++g_nextModuleGeneration};
 
     SlotState& slot = g_slots[match.slot];
     slot.hModule.store(hMod, std::memory_order_release);
@@ -1111,6 +1210,7 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
                             eatPatch.kind = PatchKind::EatRva4Bytes;
                             eatPatch.address = reinterpret_cast<uintptr_t>(&funcsRva[ordIdx]);
                             eatPatch.origU32 = prevRva;
+                            eatPatch.written = newRva;
                             g_appliedPatches.push_back(eatPatch);
                             stage2Applied = true;
                         }
@@ -1213,6 +1313,12 @@ bool WriteIatFunctionPointer(IMAGE_THUNK_DATA* thunkIAT, uintptr_t newFnAddr) no
     p.kind = PatchKind::IatPtr;
     p.address = reinterpret_cast<uintptr_t>(&thunkIAT->u1.Function);
     p.origU64 = static_cast<uint64_t>(prevVal);
+    p.written = static_cast<uint64_t>(newFnAddr);
+    // The slot was reset since we last patched it (its DLL was reloaded): the older value is stale.
+    g_appliedPatches.erase(
+        std::remove_if(g_appliedPatches.begin(), g_appliedPatches.end(),
+                       [&](const AppliedPatch& old) { return old.address == p.address; }),
+        g_appliedPatches.end());
     g_appliedPatches.push_back(p);
     return true;
 }
@@ -1316,7 +1422,7 @@ void PatchImporterModuleIatAndDelayLoadLocked(HMODULE hImporter, const char* imp
     if (!ValidateModulePeHeaders(hImporter, base, imageSize, nt)) {
         return;
     }
-    if (g_hookedUbiModuleBases.find(base) != g_hookedUbiModuleBases.end()) {
+    if (g_hookedUbiModules.find(base) != g_hookedUbiModules.end()) {
         return; // Do not patch a Ubisoft R1/R2 loader's own internal import table as a game module
     }
 
@@ -1546,6 +1652,42 @@ void InspectSingleModuleHandle(HMODULE hMod, const wchar_t* optKnownBaseNameW) {
     }
 }
 
+// An unload notice can be handled late, when the DLL is already loaded (and maybe hooked) again.
+void HandleModuleUnloaded(uintptr_t base) {
+    uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_hookMtx);
+        const auto it = g_hookedUbiModules.find(base);
+        if (it == g_hookedUbiModules.end()) return;
+        generation = it->second.generation;
+    }
+    // Takes the loader lock, so not under g_hookMtx. A module found here stays loaded until FreeLibrary.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(base), &pinned)) {
+        pinned = nullptr;
+    }
+    bool rehook = false;
+    {
+        std::lock_guard<std::mutex> lock(g_hookMtx);
+        const auto it = g_hookedUbiModules.find(base);
+        if (it != g_hookedUbiModules.end() && it->second.generation == generation &&
+            !g_hooksShuttingDown.load(std::memory_order_acquire)) {
+            uintptr_t pinnedBase = 0;
+            DWORD pinnedSize = 0;
+            const IMAGE_NT_HEADERS* nt = nullptr;
+            const bool sameBase = pinned != nullptr && ValidateModulePeHeaders(pinned, pinnedBase, pinnedSize, nt) &&
+                                  pinnedBase == base;
+            const DWORD size = (pinnedSize < it->second.imageSize) ? pinnedSize : it->second.imageSize;
+            if (!sameBase || CheckModulePatchesLocked(base, size).ours == 0) {
+                ForgetModuleLocked(base);
+                rehook = sameBase;
+            }
+        }
+    }
+    if (rehook) InspectSingleModuleHandle(pinned, nullptr);
+    if (pinned) FreeLibrary(pinned);
+}
+
 void DrainRingBufferInternal() noexcept {
     if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
 
@@ -1555,6 +1697,8 @@ void DrainRingBufferInternal() noexcept {
         if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
         if (item.reason == kLdrDllNotificationReasonLoaded && item.dllBase != nullptr) {
             InspectSingleModuleHandle(static_cast<HMODULE>(item.dllBase), item.baseName);
+        } else if (item.reason == kLdrDllNotificationReasonUnloaded) {
+            HandleModuleUnloaded(reinterpret_cast<uintptr_t>(item.dllBase));
         }
     }
     if (sawOverflow && !g_hooksShuttingDown.load(std::memory_order_acquire)) {
@@ -1572,7 +1716,13 @@ VOID CALLBACK OnLdrDllNotificationCallback(
     if (g_hooksShuttingDown.load(std::memory_order_relaxed) || !NotificationData) {
         return;
     }
-    if (NotificationReason == kLdrDllNotificationReasonLoaded) {
+    bool relevant = NotificationReason == kLdrDllNotificationReasonLoaded;
+    if (NotificationReason == kLdrDllNotificationReasonUnloaded) {
+        for (int s = 0; s < SLOT_IAT_EXT_R1 && !relevant; ++s) {
+            relevant = g_slots[s].hModule.load(std::memory_order_acquire) == NotificationData->Unloaded.DllBase;
+        }
+    }
+    if (relevant) { // both reasons use the same data layout
         g_ldrRing.TryPushFromLoaderLock(
             NotificationReason,
             NotificationData->Loaded.DllBase,

@@ -26,7 +26,10 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **MSVC build scripts** no longer stop on a harmless `vswhere.exe` message when run from a normal PowerShell window.
 - **Game data:** added Uplay IDs `3088` and `4502` for South Park: The Fractured But Whole, and corrected one Assassin's Creed IV achievement title.
 
+- **Unlocks after a Ubisoft DLL reload:** if a game unloads a Uplay DLL and loads it again, `ach_core` hooks it again. Before, later unlocks through that DLL could be missed.
+
 ### Changed
+- **Shorter pause at an unlock:** `ach_core` no longer makes the game wait while the disk confirms the save. That now happens in the background, so only a power failure or Windows crash within a moment of the unlock could affect the file.
 - **`ach_core` saves unlocks itself:** new installs use `WriteGSE=1`, so notifications no longer depend on the Hub. The Hub stays as a backup, and both use a shared lock. Updating `ach_core` in a game switches it over.
 - **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
 - **Reproducible native builds:** the same source and toolchain version now give byte-identical DLLs from any folder.

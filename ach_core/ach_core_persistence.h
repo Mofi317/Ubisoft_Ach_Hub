@@ -15,7 +15,8 @@ void LogDebug(const std::string& msg) noexcept;
 // Captures authoritative runtime ProductId from UPLAY_Start, UPLAY_Startup, or UPC_Init.
 void RecordRuntimeProductId(uint32_t productId, UbiGeneration gen, const char* sourceFn, const char* moduleName) noexcept;
 
-// Immediately records and synchronously flushes an unlocked achievement to disk (before calling original/crack stub).
+// Saves an unlocked achievement before the original/crack stub is called. Waiting for the disk to confirm the
+// save file happens on a background thread.
 // Deduplicates per session so repeated calls or loader->core chains never double-write.
 void RecordAchievementUnlockImmediate(
     uint32_t rawAchId,

@@ -4,6 +4,8 @@
 //   test_save_writer.exe --stress <folder> <prefix> <n>    save n unlocks, print those left to the Hub
 #include "../ach_core_persistence.cpp"
 
+#include <algorithm>
+
 namespace ach_core {
 HMODULE GetSelfModule() noexcept { return GetModuleHandleW(nullptr); }
 } // namespace ach_core
@@ -104,6 +106,32 @@ void TestFiles(const std::wstring& dir) {
     Check(ReadSaveFileW(file, after) && Has(after, "FIRST") && Has(after, "SECOND"), "both unlocks are present");
 }
 
+// The game thread must not wait for the disk; an unlock right behind another one must still be saved.
+void TestSaveIsFast(const std::wstring& dir) {
+    EnsureDirectoriesW(dir);
+    std::vector<double> ms;
+    LARGE_INTEGER freq{}, a{}, b{};
+    QueryPerformanceFrequency(&freq);
+    bool allWritten = true;
+    for (int i = 0; i < 15; ++i) {
+        QueryPerformanceCounter(&a);
+        allWritten &= SaveGoldbergJsonImmediateW(dir, "T" + std::to_string(i), i) == SaveStatus::Wrote;
+        QueryPerformanceCounter(&b);
+        ms.push_back(1000.0 * static_cast<double>(b.QuadPart - a.QuadPart) / static_cast<double>(freq.QuadPart));
+        Sleep(kFlushDelayMs + 150); // let the background flush finish
+    }
+    std::sort(ms.begin(), ms.end());
+    std::printf("  save time: median %.1f ms, longest %.1f ms\n", ms[ms.size() / 2], ms.back());
+    Check(allWritten, "every timed save is written");
+    Check(ms[ms.size() / 2] < 20.0, "a save does not wait for the disk");
+
+    bool burst = true;
+    for (int i = 0; i < 8; ++i) burst &= SaveGoldbergJsonImmediateW(dir, "B" + std::to_string(i), i) == SaveStatus::Wrote;
+    std::string text;
+    Check(burst && ReadSaveFileW(dir + L"\\achievements.json", text) && Has(text, "\"B0\"") && Has(text, "\"B7\"") &&
+              Has(text, "\"T0\""), "unlocks in quick succession are all saved");
+}
+
 int CountCorruptCopies(const std::wstring& dir) {
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir + L"\\achievements.json.corrupt-*").c_str(), &fd);
@@ -118,7 +146,7 @@ void TestCorruptFileStays(const std::wstring& dir) {
     EnsureDirectoriesW(dir);
     const std::wstring file = dir + L"\\achievements.json";
     const std::string damaged = "\xEF\xBB\xBF{\"OLD\": {\"earned\": true}, oops";
-    Check(WriteAllAndFlushTempFileW(file, damaged), "damaged file prepared");
+    Check(WriteAllTempFileW(file, damaged), "damaged file prepared");
     const int before = CountCorruptCopies(dir);
     for (long long ts = 50; ts < 53; ++ts) {
         Check(SaveGoldbergJsonImmediateW(dir, "NEW", ts) == SaveStatus::Failed, "damaged file is not replaced");
@@ -198,6 +226,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     TestMerge();
     TestFiles(argv[1]);
+    TestSaveIsFast(std::wstring(argv[1]) + L"\\fast");
     TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
     TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
     if (g_failures != 0) {
