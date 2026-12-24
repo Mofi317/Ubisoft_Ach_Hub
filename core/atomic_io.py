@@ -219,11 +219,21 @@ def quarantine_corrupt_file(path: Path, *, move: bool = True) -> Optional[Path]:
     When `move=True` (default, suitable for self-healing config/manifest stores), moves the
     file out of the way so subsequent saves do not overwrite the corrupt copy.
     When `move=False` (suitable for critical user data like `achievements.json`), creates
-    a timestamped backup copy while leaving the original path untouched.
+    a timestamped backup copy while leaving the original path untouched. An identical copy is
+    reused, because the live watcher retries every second while the file stays damaged.
     """
     target = Path(path)
     if not target.is_file():
         return None
+
+    if not move:
+        try:
+            content = target.read_bytes()
+            for old in target.parent.glob(f"{target.name}.corrupt-*"):
+                if old.stat().st_size == len(content) and old.read_bytes() == content:
+                    return old
+        except OSError:
+            pass
 
     stamp = _corrupt_timestamp()
     candidate = target.with_name(f"{target.name}.corrupt-{stamp}")

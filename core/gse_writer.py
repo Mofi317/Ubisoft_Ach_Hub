@@ -215,10 +215,10 @@ class GSESavesWriter:
             return {}
         try:
             data = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             backup = quarantine_corrupt_file(path, move=False)
             _LOGGER.error(
-                "Corrupt achievements file '%s' (JSONDecodeError: %s); preserved backup at '%s'.",
+                "Corrupt achievements file '%s' (%s); preserved backup at '%s'.",
                 path,
                 exc,
                 backup,

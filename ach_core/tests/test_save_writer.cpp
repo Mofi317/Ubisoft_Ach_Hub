@@ -59,8 +59,18 @@ void TestMerge() {
     for (const char* bad : {"[]", "{", "{\"K\": }", "{\"K\": 1,}", "{\"K\": 1} x", "{\"K\" 1}", "{\"K\": {\"earned\": true}", "nope"}) {
         Merge(bad, corrupt, bad);
     }
-    Merge(std::string(100000, '['), corrupt, "very deep nesting is rejected");
-    Merge("{\"a\":" + std::string(100000, '['), corrupt, "very deep nested value is rejected");
+    Merge(std::string(100000, '['), corrupt, "a file that starts with an array is rejected");
+    Merge("{\"a\":" + std::string(100000, '['), JsonMergeResult::TooDeep, "very deep nesting stops early");
+    const std::string deep = "{\"a\": " + std::string(40, '[') + std::string(40, ']') + "}";
+    Merge(deep, JsonMergeResult::TooDeep, "valid deep nesting is not called corrupt");
+
+    // Keys are compared decoded: \u004B is K.
+    Merge("{\"\\u004B\": {\"earned\": true, \"earned_time\": 1}}", earned, "escaped key is recognised");
+    Merge("{\"K\": {\"\\u0065arned\": true}}", earned, "escaped field name is recognised");
+    const std::string esc = Merge("{\"\\u004b\": {\"progress\": 5}}", merged, "escaped locked key");
+    Check(Has(esc, "\"progress\": 5") && !Has(esc, "\"K\""), "escaped key is updated, not added twice");
+    Check(json_detail::DecodeString("\\ud83d\\ude00\\u0627\\n\\/") == "\xF0\x9F\x98\x80\xD8\xA7\n/", "escapes decode to UTF-8");
+    for (const char* bad : {"{\"\\q\": 1}", "{\"\\u12G4\": 1}", "{\"\\u12\": 1}"}) Merge(bad, corrupt, bad);
 }
 
 void TestFiles(const std::wstring& dir) {
@@ -94,6 +104,82 @@ void TestFiles(const std::wstring& dir) {
     Check(ReadSaveFileW(file, after) && Has(after, "FIRST") && Has(after, "SECOND"), "both unlocks are present");
 }
 
+int CountCorruptCopies(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\achievements.json.corrupt-*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int n = 1;
+    while (FindNextFileW(h, &fd)) ++n;
+    FindClose(h);
+    return n;
+}
+
+void TestCorruptFileStays(const std::wstring& dir) {
+    EnsureDirectoriesW(dir);
+    const std::wstring file = dir + L"\\achievements.json";
+    const std::string damaged = "\xEF\xBB\xBF{\"OLD\": {\"earned\": true}, oops";
+    Check(WriteAllAndFlushTempFileW(file, damaged), "damaged file prepared");
+    const int before = CountCorruptCopies(dir);
+    for (long long ts = 50; ts < 53; ++ts) {
+        Check(SaveGoldbergJsonImmediateW(dir, "NEW", ts) == SaveStatus::Failed, "damaged file is not replaced");
+    }
+    std::string now;
+    Check(ReadSaveFileW(file, now) && now == damaged, "damaged file is byte-identical");
+    Check(before == 0 && CountCorruptCopies(dir) == 1, "exactly one copy is made");
+}
+
+// The unlock must survive when both the save file and the journal fail, and be stored once they work again.
+void TestUnlockIsRetried(const std::wstring& dir) {
+    EnsureDirectoriesW(dir + L"\\journal_blocked"); // a folder cannot be opened as a file
+    g_persistInitialized = true;
+    g_writeGSE = false;
+    g_customJsonDirW = dir;
+    g_eventsJsonlPathW = dir + L"\\journal_blocked";
+    g_actionsJsonlPathW = dir + L"\\actions.jsonl";
+    g_actionMap["ACT"] = "FROM_ACTION";
+    g_actionMap["SAME"] = "Achievement_9";
+    const char* actions[] = {"ACT"};
+    const auto unlock = [] { RecordAchievementUnlockImmediate(7, UbiGeneration::R1, "test", "test"); };
+    const std::wstring file = dir + L"\\achievements.json";
+    std::string text;
+    {
+        const SaveDirLock held(dir, 100);
+        Check(held.held(), "save folder is blocked");
+        unlock();
+        Check(GetCapturedUnlockCount() == 0, "a lost unlock is not counted as captured");
+        const ULONGLONG t0 = GetTickCount64();
+        for (int i = 0; i < 100; ++i) unlock();
+        Check(GetTickCount64() - t0 < 200, "repeats right after a failure do not stall the game");
+        RecordActionsCompletedImmediate(actions, 1, "test");
+    }
+    g_nextSaveAttempt.clear(); // instead of waiting for kRetryDelayMs
+    unlock();
+    RecordActionsCompletedImmediate(actions, 1, "test");
+    Check(ReadSaveFileW(file, text) && Has(text, "Achievement_7"), "unlock is stored on the next try");
+    Check(Has(text, "FROM_ACTION"), "mapped action is stored on the next try");
+    Check(GetCapturedUnlockCount() == 1, "unlock is counted once");
+    DeleteFileW(file.c_str());
+    unlock();
+    Check(!FileExistsW(file), "a stored unlock is not handled twice");
+
+    // Only the journal works: that is enough, the Hub saves it.
+    g_eventsJsonlPathW = dir + L"\\events.jsonl";
+    {
+        const SaveDirLock held(dir, 100);
+        RecordAchievementUnlockImmediate(8, UbiGeneration::R1, "test", "test");
+    }
+    const char* same[] = {"SAME"};
+    {
+        const SaveDirLock held(dir, 100);
+        RecordActionsCompletedImmediate(same, 1, "test");
+    }
+    RecordAchievementUnlockImmediate(9, UbiGeneration::R1, "test", "test");
+    Check(ReadSaveFileW(file, text) && Has(text, "Achievement_9"), "a failed action does not hold back the real unlock");
+    Check(GetCapturedUnlockCount() == 3, "a journaled unlock counts as stored");
+    Check(ReadSaveFileW(g_eventsJsonlPathW, text) && Has(text, "\"raw_id\":8") && Has(text, "\"status\":\"failed\""),
+          "journal line says that the Hub must save it");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -112,6 +198,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     TestMerge();
     TestFiles(argv[1]);
+    TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
+    TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
     if (g_failures != 0) {
         std::printf("SAVE WRITER TESTS FAILED (%d)\n", g_failures);
         return 1;

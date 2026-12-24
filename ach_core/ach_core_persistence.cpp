@@ -46,6 +46,8 @@ std::map<long long, std::string>   g_achMap;
 std::map<std::string, std::string> g_actionMap;
 std::unordered_set<uint64_t>       g_sessionUnlockedIds;
 std::unordered_set<std::string>    g_sessionCompletedActions;
+std::unordered_set<std::string>    g_sessionSavedActions;   // [ActionMap] unlocks that reached a save file
+std::map<std::string, ULONGLONG>   g_nextSaveAttempt;       // after a failure: when that call may be tried again
 
 std::atomic<uint32_t> g_capturedUnlockCount{0};
 std::atomic<uint32_t> g_runtimeProductId{0};
@@ -168,8 +170,9 @@ std::wstring GetPublicDocsPathW() {
     return L"C:\\Users\\Public\\Documents";
 }
 
-void WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line, bool flushBuffers) {
-    if (filePath.empty()) return;
+// True only if the whole line reached the file.
+bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line, bool flushBuffers) {
+    if (filePath.empty()) return false;
     HANDLE hFile = CreateFileW(
         filePath.c_str(),
         FILE_APPEND_DATA,
@@ -179,13 +182,15 @@ void WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& 
         FILE_ATTRIBUTE_NORMAL,
         nullptr
     );
-    if (hFile == INVALID_HANDLE_VALUE) return;
+    if (hFile == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    const bool ok = WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
+                    written == line.size();
     if (flushBuffers) {
         FlushFileBuffers(hFile);
     }
     CloseHandle(hFile);
+    return ok;
 }
 
 void WriteDebugLogRaw(const std::string& msg) {
@@ -491,6 +496,30 @@ bool WriteAllAndFlushTempFileW(const std::wstring& tmpPath, const std::string& p
     return ok;
 }
 
+// Copies a damaged file to `<name>.corrupt-<time>` and leaves the original in place. An identical copy
+// from an earlier attempt is reused. Returns the copy's path, or empty if none could be made.
+std::wstring BackUpCorruptFileW(const std::wstring& path, const std::string& content, long long ts) {
+    const size_t slash = path.find_last_of(L"\\/");
+    const std::wstring dir = (slash == std::wstring::npos) ? L"" : path.substr(0, slash + 1);
+    WIN32_FIND_DATAW fd{};
+    HANDLE find = FindFirstFileW((path + L".corrupt-*").c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE) {
+        std::wstring same;
+        do {
+            std::string copy;
+            if (fd.nFileSizeHigh == 0 && fd.nFileSizeLow == content.size() &&
+                ReadSaveFileW(dir + fd.cFileName, copy) && copy == content) {
+                same = dir + fd.cFileName;
+            }
+        } while (same.empty() && FindNextFileW(find, &fd));
+        FindClose(find);
+        if (!same.empty()) return same;
+    }
+    std::wstring target = path + L".corrupt-" + std::to_wstring(ts);
+    if (FileExistsW(target)) target += L"-" + std::to_wstring(GetTickCount64());
+    return CopyFileW(path.c_str(), target.c_str(), TRUE) ? target : L"";
+}
+
 enum class SaveStatus {
     Wrote,
     AlreadyEarned,
@@ -513,23 +542,24 @@ SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string
                          " to the Hub instead of overwriting it.");
         return SaveStatus::Failed;
     }
+    const std::string original = existing;
     StripUtf8Bom(existing);
 
     const std::string key = JsonEscape(apiKey);
     std::string merged;
     JsonMergeResult res = MergeUnlockIntoJson(existing, key, unlockTs, merged);
+    // Same policy as the Hub (GSESavesWriter._read_existing): never replace a file we cannot understand.
     if (res == JsonMergeResult::Corrupt) {
-        std::wstring quarantinePath = filePath + L".corrupt-" + std::to_wstring(unlockTs);
-        if (FileExistsW(quarantinePath)) {
-            quarantinePath += L"-" + std::to_wstring(GetTickCount64());
-        }
-        if (!AtomicMoveWithRetryW(filePath, quarantinePath)) {
-            WriteDebugLogRaw("ERROR: Corrupt achievements.json could not be quarantined (" +
-                             WideToUtf8(quarantinePath) + "); refusing destructive overwrite.");
-            return SaveStatus::Failed;
-        }
-        WriteDebugLogRaw("WARNING: Quarantined corrupt achievements.json to " + WideToUtf8(quarantinePath));
-        res = MergeUnlockIntoJson("", key, unlockTs, merged);
+        const std::wstring backup = BackUpCorruptFileW(filePath, original, unlockTs);
+        WriteDebugLogRaw("ERROR: " + WideToUtf8(filePath) + " is damaged and was left as it is (copy: " +
+                         (backup.empty() ? std::string("could not be made") : WideToUtf8(backup)) + "); " + apiKey +
+                         " was not saved. Repair or remove the file; the Hub then adds it from the event journal.");
+        return SaveStatus::Failed;
+    }
+    if (res == JsonMergeResult::TooDeep) {
+        WriteDebugLogRaw("WARNING: " + WideToUtf8(filePath) + " is nested too deeply to edit here; left " + apiKey +
+                         " to the Hub.");
+        return SaveStatus::Failed;
     }
     if (res == JsonMergeResult::AlreadyEarned) {
         return SaveStatus::AlreadyEarned;
@@ -581,6 +611,21 @@ void SaveCodexIniImmediate(const std::string& apiKey, long long unlockTs) {
           << "MaxProgress=0\r\n"
           << "UnlockTime=" << unlockTs << "\r\n\r\n";
     WriteAppendLineImmediateW(filePath, block.str(), true);
+}
+
+// An unlock that could not be stored is tried again when the game repeats it, but not on every call: some
+// games repeat it each frame, and one attempt can hold the game thread for up to kSaveLockTimeoutMs.
+constexpr ULONGLONG kRetryDelayMs = 5000;
+
+// `call` names the game call, not the achievement: a failed action must not hold back a real unlock.
+bool SaveAttemptAllowedLocked(const std::string& call) {
+    const auto it = g_nextSaveAttempt.find(call);
+    return it == g_nextSaveAttempt.end() || GetTickCount64() >= it->second;
+}
+
+void NoteSaveResultLocked(const std::string& call, bool stored) {
+    if (stored) g_nextSaveAttempt.erase(call);
+    else g_nextSaveAttempt[call] = GetTickCount64() + kRetryDelayMs;
 }
 
 std::string EffectiveProductIdStringLocked() {
@@ -803,9 +848,6 @@ void RecordAchievementUnlockImmediate(
         if (g_sessionUnlockedIds.find(dedupKey) != g_sessionUnlockedIds.end()) {
             return;
         }
-        g_sessionUnlockedIds.insert(dedupKey);
-        g_capturedUnlockCount.fetch_add(1, std::memory_order_acq_rel);
-
         const long long mappedId = static_cast<long long>(rawAchId) + g_idOffset;
         std::string apiKey;
         auto it = g_achMap.find(mappedId);
@@ -816,6 +858,8 @@ void RecordAchievementUnlockImmediate(
         } else {
             apiKey = "Achievement_" + std::to_string(mappedId);
         }
+        const std::string call = "unlock:" + std::to_string(dedupKey);
+        if (!SaveAttemptAllowedLocked(call)) return;
 
         const long long nowTs = static_cast<long long>(std::time(nullptr));
         const std::string fnStr = sourceFn ? sourceFn : "AchievementUnlock";
@@ -842,7 +886,17 @@ void RecordAchievementUnlockImmediate(
            << ",\"api_key\":\"" << JsonEscape(apiKey)
            << "\",\"status\":\"" << JsonEscape(writeStatus)
            << "\",\"earned_time\":" << nowTs << "}\n";
-        WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
+        const bool journaled = WriteAppendLineImmediateW(g_eventsJsonlPathW, jl.str(), false);
+
+        // Forget the unlock only once it is stored somewhere: the save file, or the journal the Hub reads.
+        const bool stored = journaled || writeStatus == "written" || writeStatus == "already_earned";
+        NoteSaveResultLocked(call, stored);
+        if (stored) {
+            g_sessionUnlockedIds.insert(dedupKey);
+            g_capturedUnlockCount.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            WriteDebugLogRaw("ERROR: " + apiKey + " could not be stored anywhere; will try again when the game repeats it.");
+        }
     } catch (...) {}
 }
 
@@ -882,14 +936,18 @@ void RecordActionsCompletedImmediate(
                    << "\",\"action_id\":\"" << JsonEscape(actName)
                    << "\",\"timestamp\":" << nowTs << "}\n";
                 actionsBatch += al.str();
+            }
 
-                // If [ActionMap] explicitly maps this Club Action to a Steam/GSE achievement key, persist it
-                auto mapIt = g_actionMap.find(actName);
-                if (mapIt != g_actionMap.end() && !mapIt->second.empty()) {
-                    std::string st;
-                    FlushAchievementKeyTargetsLocked(mapIt->second, nowTs, st);
-                    WriteDebugLogRaw("ActionMap match: " + actName + " -> " + mapIt->second + " (" + st + ")");
-                }
+            // If [ActionMap] explicitly maps this Club Action to a Steam/GSE achievement key, persist it.
+            // The Hub does not read the action journal, so a failed save is tried again here.
+            const auto mapIt = g_actionMap.find(actName);
+            if (mapIt != g_actionMap.end() && !mapIt->second.empty() &&
+                g_sessionSavedActions.count(actName) == 0 && SaveAttemptAllowedLocked("action:" + actName)) {
+                std::string st;
+                FlushAchievementKeyTargetsLocked(mapIt->second, nowTs, st);
+                NoteSaveResultLocked("action:" + actName, st != "failed");
+                if (st != "failed") g_sessionSavedActions.insert(actName);
+                WriteDebugLogRaw("ActionMap match: " + actName + " -> " + mapIt->second + " (" + st + ")");
             }
         }
         if (!actionsBatch.empty()) {

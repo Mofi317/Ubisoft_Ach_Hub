@@ -132,3 +132,27 @@ def test_dll_and_hub_writing_together_lose_nothing(tmp_path: Path, arch: str) ->
     assert all(entry["earned"] is True for entry in data.values())
     assert (data["OLD"]["displayName"], data["OLD"]["description"]) == ("الاسم", "الوصف")
     assert [p.name for p in folder.iterdir()] == ["achievements.json"]
+
+
+def test_damaged_file_stays_and_is_copied_only_once(tmp_path: Path) -> None:
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    (game_dir / ACH_CORE_EVENTS_FILENAME).write_text(_event("failed"), encoding="utf-8")
+    writer = GSESavesWriter(tmp_path / "gse")
+    target = writer.target_path_for(APPID)
+    target.parent.mkdir(parents=True)
+    target.write_text('{"OLD": {"earned": true}, oops', encoding="utf-8")
+    before = target.read_bytes()
+
+    adapter = AchCoreEventsAdapter(mappings_dir=tmp_path / "mappings")
+    game = {"name": "Blacklist", "slug": "x", "steam_appid": APPID, "key_prefix": "SCBL_Ach_"}
+    for _ in range(3):  # the live watcher retries on every poll
+        assert adapter.poll_once(game, writer, game_dir=game_dir) == []
+    assert target.read_bytes() == before
+    copies = list(target.parent.glob("achievements.json.corrupt-*"))
+    assert [p.read_bytes() for p in copies] == [before]
+
+    # Once the player repairs the file, the waiting unlock is added.
+    target.write_text('{"OLD": {"earned": true}}', encoding="utf-8")
+    assert [r.status for r in adapter.poll_once(game, writer, game_dir=game_dir)] == ["written"]
+    assert set(json.loads(target.read_text(encoding="utf-8"))) == {"OLD", "SCBL_Ach_1"}

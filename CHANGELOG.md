@@ -16,6 +16,10 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **Anti-cheat games are refused:** Quick Play and every setup button (`ach_core`, Light Proxy, LumaPlay) now stop when Easy Anti-Cheat or BattlEye is found. Before, only the compatibility check reported it.
 - **Old `ach_core` builds showed READY:** Quick Play now shows UPDATE AVAILABLE and updates the game before starting it.
 - **Your `ach_core.ini` edits are kept:** reinstalling or updating no longer overwrites them, and the previous file is saved in `deploy_backups/ach_core/ini_history`.
+- **Unlocks are retried:** if `ach_core` can write neither `achievements.json` nor its event journal, it tries again when the game repeats the unlock instead of ignoring it.
+- **A damaged `achievements.json` stays in place:** `ach_core` used to move it away and start an empty one, so earlier achievements disappeared from Achievement Watcher. It now keeps one copy and leaves the file alone, like the Hub. New unlocks wait in the event journal until the file is repaired.
+- **Endless `.corrupt-*` copies:** the Hub made a new copy of a damaged file every second while watching a game.
+- **Escaped names in `achievements.json`:** `ach_core` now treats `\u0041` and `A` as the same name and no longer adds the achievement twice.
 - **Achievements could be erased by `ach_core`:** when `WriteGSE=1` and another program had `achievements.json` open, the DLL treated the file as empty and overwrote it. It also dropped names and descriptions. It now changes only the new unlock and never overwrites a file it cannot read.
 - **Lost `ach_core` unlocks:** the Hub now finds the event file when the game EXE is up to four folders below the selected folder. Splinter Cell: Blacklist (`src\SYSTEM`) showed READY, but its unlocks were not saved when the main game folder was selected.
 - **Missing proxy exports:** added 6 Uplay R1 and 10 Uplay R2 forwarders. A game importing one of them could not start with the proxy installed. Found by shirow (Achievement Watcher Next).

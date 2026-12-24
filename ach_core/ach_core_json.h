@@ -5,6 +5,7 @@
 // unknown fields must survive. No Windows or engine dependencies, so it can be tested directly.
 
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -13,29 +14,104 @@ namespace ach_core {
 enum class JsonMergeResult {
     Merged,
     AlreadyEarned,
-    Corrupt
+    Corrupt,
+    TooDeep // may be valid, but nested deeper than this reader follows
 };
 
 namespace json_detail {
 
 struct Member {
-    std::string key;        // Raw text between the quotes (escapes are not decoded)
+    std::string key;        // Raw text between the quotes; compare with DecodeString()
     size_t      valueBegin; // [valueBegin, valueEnd) in the scanned text
     size_t      valueEnd;
 };
+
+inline int HexValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Reads the four digits at `pos`; -1 if they are not all hex digits.
+inline int ReadHex4(const std::string& s, size_t pos) {
+    if (pos + 4 > s.size()) return -1;
+    int v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const int d = HexValue(s[pos + i]);
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+inline void AppendUtf8(std::string& out, unsigned cp) {
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+// Decodes the text between the quotes of a string that Scanner accepted, so "\u0041" equals "A".
+inline std::string DecodeString(const std::string& raw) {
+    std::string out;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != '\\' || i + 1 >= raw.size()) {
+            out.push_back(raw[i]);
+            continue;
+        }
+        const char c = raw[++i];
+        switch (c) {
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                const int hi = ReadHex4(raw, i + 1);
+                if (hi < 0) break;
+                i += 4;
+                unsigned cp = static_cast<unsigned>(hi);
+                if (cp >= 0xD800 && cp < 0xDC00 && i + 2 < raw.size() && raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                    const int lo = ReadHex4(raw, i + 3);
+                    if (lo >= 0xDC00 && lo < 0xE000) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (static_cast<unsigned>(lo) - 0xDC00);
+                        i += 6;
+                    }
+                }
+                AppendUtf8(out, cp);
+                break;
+            }
+            default: out.push_back(c); break; // quote, backslash, slash
+        }
+    }
+    return out;
+}
 
 class Scanner {
 public:
     Scanner(const std::string& text, size_t pos) : s_(text), p_(pos) {}
 
     size_t pos() const { return p_; }
+    bool tooDeep() const { return tooDeep_; }
 
     void SkipWs() {
         while (p_ < s_.size() && (s_[p_] == ' ' || s_[p_] == '\t' || s_[p_] == '\r' || s_[p_] == '\n')) ++p_;
     }
 
     bool Object(std::vector<Member>* members, int depth) {
-        if (depth > kMaxDepth || !Take('{')) return false;
+        if (!DepthOk(depth) || !Take('{')) return false;
         SkipWs();
         if (Take('}')) return true;
         for (;;) {
@@ -60,6 +136,11 @@ public:
 private:
     static constexpr int kMaxDepth = 32;
 
+    bool DepthOk(int depth) {
+        if (depth > kMaxDepth) tooDeep_ = true;
+        return !tooDeep_;
+    }
+
     bool Take(char c) {
         if (p_ >= s_.size() || s_[p_] != c) return false;
         ++p_;
@@ -74,14 +155,20 @@ private:
             if (c < 0x20) return false;
             if (c == '\\') {
                 if (p_ >= s_.size()) return false;
-                ++p_;
+                const char e = s_[p_++];
+                if (e == 'u') {
+                    if (ReadHex4(s_, p_) < 0) return false;
+                    p_ += 4;
+                } else if (std::strchr("\"\\/bfnrt", e) == nullptr || e == '\0') {
+                    return false;
+                }
             }
         }
         return false;
     }
 
     bool Array(int depth) {
-        if (depth > kMaxDepth || !Take('[')) return false;
+        if (!DepthOk(depth) || !Take('[')) return false;
         SkipWs();
         if (Take(']')) return true;
         for (;;) {
@@ -127,6 +214,7 @@ private:
 
     const std::string& s_;
     size_t             p_;
+    bool               tooDeep_ = false;
 };
 
 // Same rule as GSESavesWriter._is_earned in core/gse_writer.py.
@@ -171,15 +259,16 @@ inline JsonMergeResult MergeUnlockIntoJson(
 
     const size_t rootBegin = root.pos();
     std::vector<Member> members;
-    if (!root.Object(&members, 0)) return JsonMergeResult::Corrupt;
+    if (!root.Object(&members, 0)) return root.tooDeep() ? JsonMergeResult::TooDeep : JsonMergeResult::Corrupt;
     const size_t rootEnd = root.pos();
     root.SkipWs();
     if (root.pos() != text.size()) return JsonMergeResult::Corrupt;
 
     // Like other JSON readers, the last of several equal keys counts.
+    const std::string wanted = json_detail::DecodeString(escapedKey);
     const Member* target = nullptr;
     for (const Member& m : members) {
-        if (m.key == escapedKey) target = &m;
+        if (json_detail::DecodeString(m.key) == wanted) target = &m;
     }
 
     if (!target) {
@@ -200,9 +289,10 @@ inline JsonMergeResult MergeUnlockIntoJson(
         bool earned = false;
         for (const Member& f : fields) {
             const std::string raw = text.substr(f.valueBegin, f.valueEnd - f.valueBegin);
-            if (f.key == "earned") {
+            const std::string name = json_detail::DecodeString(f.key);
+            if (name == "earned") {
                 earned = json_detail::IsTruthy(raw);
-            } else if (f.key != "earned_time") {
+            } else if (name != "earned_time") {
                 entry += ",\n    \"" + f.key + "\": " + raw;
             }
         }
