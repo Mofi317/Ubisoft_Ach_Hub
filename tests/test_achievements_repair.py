@@ -205,7 +205,7 @@ class Hub:
         self.app._build_writer = lambda: self.writer
         self.app._log_threadsafe = lambda _m: None
 
-        self.app._refresh_quick_play_status = lambda: None
+        self.app._refresh_quick_play_status = mock.Mock()
 
     def damage(self) -> bytes:
         self.file.write_bytes(json.dumps(GOOD, ensure_ascii=False).encode("utf-8")[:-30])
@@ -246,6 +246,7 @@ def test_button_repairs_and_keeps_the_damaged_file(tmp_path: Path) -> None:
     assert "4 unlocked" in hub.boxes[0] and "- First Steps" in hub.boxes[0] and "4 unlocked" in hub.boxes[1]
     copies = list(hub.file.parent.glob("*.corrupt-*"))
     assert [c.read_bytes() for c in copies] == [damaged]
+    hub.app._refresh_quick_play_status.assert_called_once()  # the number of unlocks on the first page
     hub.click()
     assert "is fine" in hub.boxes[-1]
     hub.file.unlink()
@@ -461,6 +462,7 @@ def test_problems_are_shown_and_do_not_escape(tmp_path: Path, problem: str) -> N
         hub.app._build_adapter = mock.Mock(side_effect=PermissionError("in use"))
     hub.click()
     if problem == "sync fails":
+        hub.app._refresh_quick_play_status.assert_called_once()
         assert hub.boxes[-1].startswith("Repaired, but") and _earned(hub.writer.read_achievements("4242")) == EARNED
     else:
         assert len(hub.boxes) == 1 and hub.file.read_bytes() == before

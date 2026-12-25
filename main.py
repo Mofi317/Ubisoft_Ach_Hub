@@ -3602,8 +3602,8 @@ class UbisoftAchHubGUI:
         if not messagebox.askyesno(
             title,
             f"A saved file of '{game['name']}' is damaged.\n\n{found}\n\n"
-            "The damaged file stays beside it as a copy. Unlocks that are missing are added again if the event journal of "
-            "the game has them.\n\nRepair it now?",
+            "An achievement whose name is gone from the file cannot be listed here. The damaged file stays beside it as a "
+            "copy. Unlocks that are missing are added again if the event journal of the game has them.\n\nRepair it now?",
             icon="warning",
         ):
             return
@@ -3642,6 +3642,8 @@ class UbisoftAchHubGUI:
         except (ValueError, OSError) as exc:
             messagebox.showwarning(title, f"Repaired, but newer unlocks could not be added:\n{exc}{copies}")
             return
+        finally:
+            self._refresh_quick_play_status()  # it shows the number of unlocks
         messagebox.showinfo(title, "\n\n".join(results) + copies)
 
     def _reset_game_achievements(self) -> None:
