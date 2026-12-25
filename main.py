@@ -80,7 +80,13 @@ from core.atomic_io import (
     atomic_write_text,
     quarantine_corrupt_file,
 )
-from core.diagnostics import explain_missing_unlocks, export_diagnostic_bundle, parse_uplay_ach_debug_log  # noqa: E402
+from core.compat_check import methods_to_try  # noqa: E402
+from core.diagnostics import (  # noqa: E402
+    explain_missing_unlocks,
+    export_diagnostic_bundle,
+    parse_uplay_ach_debug_log,
+    suggest_next_step,
+)
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -3291,6 +3297,8 @@ class UbisoftAchHubGUI:
                 lines.extend(f"  - {err}" for err in ds.errors[-8:])
             lines.append("What to check:")
             lines.extend(f"  - {hint}" for hint in explain_missing_unlocks(ds, base_dir))
+            if step := suggest_next_step(proxy_log_path, methods_to_try(insp)):
+                lines.extend(["Next step:", f"  - {step}"])
             msg = "\n".join(lines)
             self._log_threadsafe(f"[Check Game Log — ach_core]\n{msg}")
             if ds.healthy:
@@ -3342,6 +3350,8 @@ class UbisoftAchHubGUI:
                 lines.append("What to check:")
                 ds = dbg_summary or parse_uplay_ach_debug_log(proxy_log_path)
                 lines.extend(f"  - {hint}" for hint in explain_missing_unlocks(ds, base_dir))
+                if step := suggest_next_step(proxy_log_path, methods_to_try(insp)):
+                    lines.extend(["Next step:", f"  - {step}"])
             msg = "\n".join(lines)
             self._log_threadsafe(f"[Check Game Log — Proxy]\n{msg}")
             if prep.healthy:

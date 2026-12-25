@@ -2,6 +2,14 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Check Game Log suggests the next step:** if a method keeps bringing nothing, it names the next one that fits the game: `ach_core`, then the Light Proxy, and LumaPlay only as the last one for Uplay R1 games. It judges by what the DLL recorded over several sessions, says nothing if the method has worked before, and never changes anything by itself. The bug report contains the suggestion too.
+
+### Fixed
+- **Quick Play ignored a Light Proxy that you had installed yourself** and put `ach_core` on top of it. It now starts the game with the proxy. To go back, click Rollback Last Setup.
+
 ## [1.3.2] - 2026-12-26
 
 ### Added

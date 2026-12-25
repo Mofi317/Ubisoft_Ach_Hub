@@ -2616,6 +2616,15 @@ def resolve_quick_play_plan(
     )
 
 
+def lumaplay_can_run(insp: GameFolderInspection) -> bool:
+    """LumaPlay is made for Uplay R1 games of 2013 and later. Not for R2, for 2011 games, or if the API is not visible."""
+    if insp.main_exe is None or insp.side_loaded_detours:
+        return False
+    if any((insp.main_exe.parent / name).is_file() for name in ("upc_r1_loader.dll", "upc_r1_loader64.dll")):
+        return False
+    return (insp.profile or PROFILE_NONE) not in (PROFILE_UPC_R2, PROFILE_R1_2011_ORBIT, PROFILE_ORBIT_ONLY, PROFILE_NONE)
+
+
 def _resolve_quick_play_plan_impl(
     insp: GameFolderInspection,
     *,
@@ -2676,11 +2685,27 @@ def _resolve_quick_play_plan_impl(
             luma_ready=luma_ready,
         )
 
+    loader_candidates = (
+        ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
+        if arch == "x64"
+        else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
+    )
+    proxy_ready = (
+        any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
+        and (exe_dir / "uplay_ach_map.ini").is_file()
+    )
+    sideload_ready = (
+        is_universal_sideload_dll(exe_dir / "version.dll")
+        and (exe_dir / "uplay_ach_map.ini").is_file()
+    )
+
     eff_engine = str(capture_engine or "legacy_r1_proxy").strip().lower()
     # Watch_Dogs works best with LumaPlay. The Public package has none, and ach_core leaves the signed loader alone, too.
     lumaplay_available = luma_ready or (p_dir.parent / "lumaplay" / arch / f"LumaPlay_{arch}.exe").is_file()
     wants_lumaplay = strict_sig and eff_engine == "auto" and lumaplay_available
-    if eff_engine in ("auto", "ach_core") and not wants_lumaplay and insp.main_exe is not None:
+    # "auto" chooses for a game that is not set up yet. A proxy that is installed already was the player's choice.
+    keeps_proxy = eff_engine == "auto" and (proxy_ready or sideload_ready)
+    if eff_engine in ("auto", "ach_core") and not wants_lumaplay and not keeps_proxy and insp.main_exe is not None:
         m_ach = match_ach_core_for_exe(insp.main_exe, proxy_dir=p_dir)
         ach_bin_ok = bool(m_ach.ok and m_ach.source_path is not None and m_ach.source_path.is_file())
         if ach_bin_ok or eff_engine == "ach_core":
@@ -2714,19 +2739,6 @@ def _resolve_quick_play_plan_impl(
                     cta_text="▶   Carrier Conflict",
                 )
 
-    loader_candidates = (
-        ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
-        if arch == "x64"
-        else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
-    )
-    proxy_ready = (
-        any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
-        and (exe_dir / "uplay_ach_map.ini").is_file()
-    )
-    sideload_ready = (
-        is_universal_sideload_dll(exe_dir / "version.dll")
-        and (exe_dir / "uplay_ach_map.ini").is_file()
-    )
     ali213_hit = detect_ali213_in_inspection(insp, exe_dir)
 
     if proxy_ready and ali213_hit is not None:
@@ -2844,12 +2856,7 @@ def _resolve_quick_play_plan_impl(
                 codex_fallback=codex_fb,
             )
 
-        lumaplay_compatible = (
-            not has_upc_r1
-            and not insp.side_loaded_detours
-            and profile not in (PROFILE_UPC_R2, PROFILE_R1_2011_ORBIT, PROFILE_ORBIT_ONLY, PROFILE_NONE)
-        )
-        if lumaplay_compatible:
+        if lumaplay_can_run(insp):
             return QuickPlayPlan(
                 action="setup_ali213_lumaplay",
                 status_line=(

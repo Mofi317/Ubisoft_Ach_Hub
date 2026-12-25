@@ -37,7 +37,7 @@ from core.pe_detector import (
     inspect_game_folder,
     refuses_replaced_loader,
 )
-from core.proxy_deployer import detect_ali213_in_inspection
+from core.proxy_deployer import detect_ali213_in_inspection, lumaplay_can_run
 from core.runtime_paths import PROJECT_ROOT
 
 SUPPORTED = "supported"
@@ -47,6 +47,7 @@ UNSUPPORTED = "unsupported"
 LIGHT_PROXY = "light_proxy"
 ACH_CORE = "ach_core"
 SIDELOAD = "sideload"
+LUMAPLAY = "lumaplay"
 
 # (API, architecture, method) -> game that passed a full live test. Keep in step with TESTED_GAMES.md.
 LIVE_TESTED: Dict[Tuple[str, str, str], str] = {
@@ -140,6 +141,16 @@ def _available_methods(insp: GameFolderInspection, exe: Path, api: str) -> Tuple
     else:
         notes.append("ach_core: the game imports none of the DLL names it can use.")
     return methods, notes
+
+
+def methods_to_try(insp: GameFolderInspection) -> List[str]:
+    """Methods that may work in this game, best first. A hint only: protected EXEs hide what they import."""
+    if insp.main_exe is None:
+        return []
+    found, _notes = _available_methods(insp, insp.main_exe, "R2" if insp.profile == PROFILE_UPC_R2 else "R1")
+    if lumaplay_can_run(insp):
+        found.append(LUMAPLAY)
+    return [method for method in (ACH_CORE, SIDELOAD, LIGHT_PROXY, LUMAPLAY) if method in found]
 
 
 def check_game_folder(folder: Path | str, games: Optional[Sequence[Dict[str, Any]]] = None) -> CompatReport:

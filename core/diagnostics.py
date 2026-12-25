@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from core.atomic_io import replace_with_retry
+from core.compat_check import ACH_CORE, LIGHT_PROXY, LUMAPLAY, SIDELOAD, methods_to_try
 from core.detector import STRICT_DLL_SIGNATURE_EXES, detect_aw_next_uplay_fix
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
@@ -706,6 +707,71 @@ def explain_missing_unlocks(summary: AchCoreDebugLogSummary, exe_dir: Path | str
     return hints
 
 
+# One quiet session proves nothing: most players simply did not unlock anything new in it.
+QUIET_SESSIONS_BEFORE_SWITCHING = 3
+
+_METHOD_NAMES = {ACH_CORE: "ach_core", LIGHT_PROXY: "the Light Proxy", SIDELOAD: "the side-load"}
+_METHOD_STEPS = {
+    ACH_CORE: "Click Rollback Last Setup, then Setup & Play Now (Auto). It installs ach_core.",
+    LIGHT_PROXY: "Click Rollback Last Setup, then Install Light Proxy in the Quick Play tab.",
+    SIDELOAD: "Click Rollback Last Setup, then Install Light Proxy in the Quick Play tab. For this loader it "
+    "installs the side-load.",
+    LUMAPLAY: "Try LumaPlay. If your package does not contain it, put your own copy into the runtime folder "
+    "(runtime\\README.md), then click Rollback Last Setup and Install LumaPlay. Players report that it does not "
+    "work on Windows 11 24H2.",
+}
+
+
+def _method_of(session: AchCoreDebugLogSummary, text: str) -> str:
+    if session.engine == "ach_core":
+        return ACH_CORE
+    return SIDELOAD if "Mode=SIDELOAD_IAT" in text else LIGHT_PROXY
+
+
+def suggest_next_step(log_path: Path | str, methods: Sequence[str]) -> str:
+    """What to try next if the current method keeps bringing nothing, or "" if there is no reason to change it.
+
+    Judged by what the DLLs recorded in all sessions of the log. `methods` (`methods_to_try`) only says which other ones fit
+    the game. Read-only, and only advice: a game that sends nothing looks the same as a player who unlocked nothing.
+    """
+    try:
+        raw = _read_tail_utf8(Path(log_path), 512 * 1024)
+    except OSError:
+        return ""
+    history: Dict[str, List[AchCoreDebugLogSummary]] = {}
+    current = ""
+    for text in re.split(r"(?m)^(?=.*DLL loaded:)", raw):
+        if "DLL loaded:" not in text:
+            continue
+        session = parse_uplay_ach_debug_log(text + "\n", last_session_only=False)
+        current = _method_of(session, text)
+        history.setdefault(current, []).append(session)
+
+    def quiet(method: str) -> str:
+        """Why this method can be given up, or ""."""
+        sessions = history.get(method, [])
+        if not sessions or any(s.captured_unlock_count for s in sessions):
+            return ""
+        if method != ACH_CORE:  # these stand in for the loader, so a launcher does not load them
+            played = len(sessions)
+        else:
+            seen = [s for s in sessions if any(_UBISOFT_MODULE_RE.match(name) for name in s.hooked_modules)]
+            if not seen and len(sessions) >= 2:
+                return f"{_METHOD_NAMES[method]} never found a Ubisoft loader in this game ({len(sessions)} sessions)."
+            played = sum(s.saw_session_start or not s.can_see_session_start for s in seen)
+        if played < QUIET_SESSIONS_BEFORE_SWITCHING:
+            return ""
+        return f"The game sent nothing in {played} sessions with {_METHOD_NAMES[method]}. If you are sure that you unlocked a new achievement:"
+
+    reason = quiet(current)
+    if not reason:
+        return ""
+    for method in methods:
+        if method != current and not quiet(method):
+            return f"{reason} {_METHOD_STEPS[method]}"
+    return f"{reason} Click Export Bug Report and attach the ZIP to an issue on GitHub. There is no other method for this game."
+
+
 def _is_dir_writable(target_dir: Path) -> bool:
     """Check if `target_dir` (or its nearest existing ancestor) is writable without creating probe files."""
     probe = Path(target_dir)
@@ -941,6 +1007,8 @@ def export_diagnostic_bundle(
         if debug_log_path is not None:
             hints = explain_missing_unlocks(parse_uplay_ach_debug_log(debug_log_path), debug_log_path.parent)
             lines.extend(["Last Session:", *(f"  - {hint}" for hint in hints)])
+            step = suggest_next_step(debug_log_path, methods_to_try(insp) if insp is not None else [])
+            lines.append(f"Next Step: {step or 'none, keep the current method'}")
         hash_dir = exe_dir or gdir
         if hash_dir.is_dir():
             lines.append("DLL SHA-256 Inventory:")

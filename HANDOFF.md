@@ -76,6 +76,8 @@ Each of these was a real bug or a decision after a live test.
 **Facts worth knowing**
 - What players of similar tools report most is "everything is set up and nothing unlocks". `explain_missing_unlocks` answers that
   from the log. Add a reason there when a new one turns up.
+- `suggest_next_step` names another method only after several quiet sessions in the log. What the files show (`methods_to_try`) is only a hint:
+  Valiant Hearts works with `ach_core`, although its protected EXE hides the achievement functions.
 - `UPLAY_ACH_Write` returns `0` for success, `1` for refused, `2` for no answer. `UPLAY_ACH_EarnAchievement` returns a C `bool`.
 - The proxies in the Public package are the MinGW builds. The MSVC R1 proxies are an alternative with version info and use
   the same file names, so the last build script that ran decides what is in `runtime/proxy`.
