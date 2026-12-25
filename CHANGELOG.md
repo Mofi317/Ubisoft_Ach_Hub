@@ -2,6 +2,11 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Repair a damaged `achievements.json`:** the new **Repair File** button in the Bridge & Diagnostics tab keeps every achievement that can still be read, even if the file was cut off by a power failure. It asks first, keeps a copy of the damaged file, and then adds newer unlocks from the game's event journal.
+
 ## [1.3.0] - 2026-12-25
 
 ### Added

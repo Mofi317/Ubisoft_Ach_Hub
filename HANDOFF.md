@@ -25,6 +25,7 @@ For the next developer or AI assistant. State: 2026-12-25, branch `feat/wave1-v1
 | Which setup Quick Play picks | `core/proxy_deployer.py`: `resolve_quick_play_plan` |
 | Install, rollback, deployment records | `core/proxy_deployer.py`, `core/file_deployer.py`, `adapters/lumaplay.py` |
 | Writing achievements from Python | `core/gse_writer.py` |
+| Repairing a damaged achievements.json | `core/achievements_repair.py`, `GSESavesWriter.plan_repair` / `apply_repair` |
 | Raw id to achievement name | `core/mapper.py`, `games_db.json`, `mappings/` |
 | Hooks, module loading, process exit | `ach_core/ach_core_hooks.cpp`, `ach_core/ach_core_main.cpp` |
 | Saving and journal in `ach_core` | `ach_core/ach_core_persistence.cpp`, `ach_core/ach_core_json.h` |
@@ -112,6 +113,7 @@ The draft step was added after v1.3.0, so v1.3.1 is the first release that uses 
 - An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.
 - If the application folder is read-only, the Hub keeps its first copy of `games_db.json` after an update. Merging the shipped
   file was rejected, because it would bring back games that the user removed.
-- The Hub reports a damaged `achievements.json` but has no button to repair it.
+- **Repair File** cannot recognise an entry whose own name lost a character if the entry has no title (`ach_core` writes none). That is
+  why the question lists the achievements first.
 - Unlocks are flushed to disk a moment after the save. A power failure in that moment can lose the newest one.
 - `ach_core_version.rc` has its own version number (2.0.0.0), independent of the Hub.

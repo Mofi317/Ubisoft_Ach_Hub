@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional
 
+from core.achievements_repair import RepairPlan, move_misnamed, salvage_entries
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     clear_readonly_attribute,
@@ -73,7 +74,8 @@ class CorruptAchievementsError(ValueError):
         self.backup_path = backup_path
         backup_note = f" (backed up to '{backup_path}')" if backup_path else ""
         super().__init__(
-            f"Refusing to overwrite corrupt achievements file '{self.path}'{backup_note}: {detail}"
+            f"Refusing to overwrite corrupt achievements file '{self.path}'{backup_note}: {detail}. "
+            "Use 'Repair File' in the Bridge & Diagnostics tab."
         )
 
 # Maximum sane Unix epoch in seconds (2100-01-01T00:00:00Z).
@@ -510,6 +512,48 @@ class GSESavesWriter:
                 self._mirror_safely("reset", mirror_opt, lambda: _reset_target(mirror_opt))
             self._note_relock(appid, "*", relock_data)
         return affected
+
+    def plan_repair(self, steam_appid: str, titles: Optional[Dict[str, str]] = None) -> RepairPlan:
+        """Look at achievements.json and work out what a repair can keep. Changes nothing.
+
+        `titles` ({name: title} of the game) helps to recognise entries whose own name is damaged.
+        """
+        target = self.target_path_for(steam_appid)
+        mirror = self.mirror_path_for(steam_appid) if self.mirror_goldberg_steam else None
+        with _locked_target_paths(target, mirror):
+            raw = target.read_bytes() if target.is_file() else b""
+            damaged, entries = salvage_entries(raw)
+            if damaged and titles:
+                entries = move_misnamed(entries, titles)
+            if damaged and mirror is not None:
+                try:
+                    copy = self._read_existing(mirror)
+                except (CorruptAchievementsError, OSError):
+                    copy = {}
+                for key, entry in copy.items():  # the second copy may hold what was lost here
+                    if key not in entries or (self._is_earned(entry) and not self._is_earned(entries[key])):
+                        entries[key] = entry
+        return RepairPlan(path=target, original=raw, damaged=damaged, entries=entries)
+
+    def apply_repair(self, steam_appid: str, plan: RepairPlan) -> Path:
+        """Write the plan and return the copy of the damaged file. Without that copy nothing is changed."""
+        target = self.target_path_for(steam_appid)
+        if plan.path != target or not plan.damaged:
+            raise ValueError("this file does not need a repair")
+        with _locked_target_paths(target), _file_update_lock(target, dry_run=False):
+            if target.read_bytes() != plan.original:
+                raise ValueError("achievements.json has changed since it was checked. Try again.")
+            written = int(target.stat().st_mtime)
+            backup = quarantine_corrupt_file(target, move=False)
+            if backup is None or backup.read_bytes() != plan.original:
+                raise OSError(f"Could not make a copy of '{target}'")
+            entries: Dict[str, Any] = {}
+            for key, entry in plan.entries.items():
+                if self._is_earned(entry):  # a time that was lost becomes the time of the damaged file
+                    entry = {**entry, "earned_time": normalize_unix_timestamp(entry.get("earned_time"), fallback=written)}
+                entries[key] = entry
+            self._atomic_write_json(target, entries)
+        return backup
 
     def write_raw_achievements(
         self,

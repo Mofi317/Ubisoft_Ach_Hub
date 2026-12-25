@@ -2292,6 +2292,9 @@ class UbisoftAchHubGUI:
             side="left", padx=(0, 6)
         )
         Button(row_sim, text="Reset Game Unlocks", command=self._reset_game_achievements).pack(
+            side="left", padx=(0, 6)
+        )
+        Button(row_sim, text="Repair File", width=95 if HAS_CTK else 11, command=self._repair_achievements_file).pack(
             side="left", padx=(0, 10)
         )
         Button(row_sim, text="Clear Log", width=85 if HAS_CTK else 10, command=self._clear_log).pack(
@@ -3495,6 +3498,60 @@ class UbisoftAchHubGUI:
             f"[GSE Editor] Relock [{game['name']}] {raw_id} -> {res.api_key} ({res.status}: {res.target_path})"
         )
 
+    def _repair_achievements_file(self) -> None:
+        """Rebuild a damaged achievements.json from what is still intact in it, then add newer unlocks by a sync."""
+        game = self._current_game()
+        appid = str(game["steam_appid"])
+        title = "Repair Achievements File"
+        names = {}
+        for ach_id in game.get("achievements") or {}:
+            title_text = get_achievement_metadata(ach_id, game)[0]
+            if title_text:
+                names[map_achievement_id(ach_id, game)] = title_text
+        writer = self._build_writer()
+        try:
+            plan = writer.plan_repair(appid, names)
+        except OSError as exc:
+            messagebox.showerror(title, f"The file could not be read:\n{exc}")
+            return
+        if not plan.damaged:
+            state = f"is fine ({len(plan.entries)} entries)" if plan.original else "does not exist yet"
+            messagebox.showinfo(title, f"The achievements file of '{game['name']}' {state}. Nothing to repair.")
+            return
+        kept = [
+            str(names.get(key) or entry.get("displayName") or key)
+            for key, entry in plan.entries.items()
+            if isinstance(entry, dict) and entry.get("earned") is True
+        ]
+        listed = "\n".join(f"- {name}" for name in kept[:12]) + (f"\n... and {len(kept) - 12} more" if len(kept) > 12 else "")
+        found = (
+            f"{len(kept)} unlocked achievement(s) can still be read and will be kept:\n{listed}".rstrip(":\n")
+            if plan.entries
+            else "No achievement can be read from it any more, so the new file starts empty."
+        )
+        if writer.dry_run:
+            messagebox.showinfo(title, f"{found}\n\nDry Run is on: nothing was changed.")
+            return
+        if not messagebox.askyesno(
+            title,
+            f"The achievements file of '{game['name']}' is damaged.\n\n{found}\n\n"
+            "The damaged file stays beside it as a copy. Unlocks that the game reported later are added again if its "
+            "event journal has them.\n\nRepair it now?",
+            icon="warning",
+        ):
+            return
+        try:
+            backup = writer.apply_repair(appid, plan)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror(title, f"Nothing was changed:\n{exc}")
+            return
+        self._log_threadsafe(
+            f"[Repair] {plan.path}: kept {len(plan.entries)} entries, unlocked: {', '.join(kept) or 'none'}; damaged file -> {backup}"
+        )
+        self._sync_existing()
+        total = sum(1 for e in writer.read_achievements(appid).values() if isinstance(e, dict) and e.get("earned") is True)
+        messagebox.showinfo(title, f"Repaired. {total} unlocked achievement(s) are saved now.\n\nCopy of the damaged file:\n{backup}")
+
     def _reset_game_achievements(self) -> None:
         game = self._current_game()
         if not messagebox.askyesno(
@@ -3566,7 +3623,11 @@ class UbisoftAchHubGUI:
         game = self._current_game()
         writer = self._build_writer()
         target = writer.target_path_for(game["steam_appid"])
-        data = writer.read_achievements(game["steam_appid"])
+        try:
+            data = writer.read_achievements(game["steam_appid"])
+        except (CorruptAchievementsError, OSError) as exc:
+            messagebox.showerror("GSE JSON Editor", str(exc))
+            return
         self._editor_gse_appid = str(game["steam_appid"])
         self._editor_gse_loaded = data
         self.editor_file_var.set(str(target))
