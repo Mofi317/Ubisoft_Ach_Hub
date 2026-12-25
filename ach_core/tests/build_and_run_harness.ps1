@@ -202,6 +202,8 @@ foreach ($m in $Matrix) {
     # A hang or crash depends on timing, so every case runs several times.
     $r1Core = Join-Path $late "forward\$($m.R1CoreDll)"
     Copy-Item -LiteralPath $r1Core -Destination (Join-Path $late ("forward\" + $m.R1LoaderDll.Replace("uplay_", "upc_")))
+    New-Item -ItemType Directory -Path (Join-Path $late "forward\copy") -Force | Out-Null
+    Copy-Item -LiteralPath $r1Core -Destination (Join-Path $late "forward\copy\$($m.R1LoaderDll)")
     $lateRuns = @()
     foreach ($kind in @("forward", "packed")) {
         $dir = Join-Path $late $kind
@@ -210,7 +212,7 @@ foreach ($m in $Matrix) {
         foreach ($i in 1..4) { $lateRuns += , @($dir, @("engine")); $lateRuns += , @($dir, @("direct")) }
     }
     foreach ($ms in @(0, 5, 10, 20, 30, 45, 60, 90)) { $lateRuns += , @((Join-Path $late "forward"), @("startup", "$ms")) }
-    foreach ($i in 1..2) { $lateRuns += , @((Join-Path $late "forward"), @("slot")) }
+    foreach ($i in 1..2) { $lateRuns += , @((Join-Path $late "forward"), @("slot")); $lateRuns += , @((Join-Path $late "forward"), @("both")) }
     foreach ($run in $lateRuns) {
         $runArgs = $run[1]
         $lateOut = @(& (Join-Path $run[0] "test_late_loading.exe") @runArgs)

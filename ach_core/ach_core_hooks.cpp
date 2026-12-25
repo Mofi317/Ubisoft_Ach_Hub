@@ -246,7 +246,7 @@ bool ValidateModulePeHeaders(HMODULE hMod, uintptr_t& outBase, DWORD& outImageSi
     return true;
 }
 
-// --- Per-Slot Template Detour Functions (8 Module Slots x 8 Target Functions) ---
+// --- Per-Slot Template Detour Functions (9 Module Slots x 8 Target Functions) ---
 
 template <int SlotIdx>
 struct SlotDetours {
@@ -391,6 +391,8 @@ void* GetDetourForSlotFunc(HookFuncId fnId) noexcept {
     }
 }
 
+static_assert(SLOT_COUNT == 9, "GetDetourAddress needs one case for each slot");
+
 void* GetDetourAddress(int slotIdx, HookFuncId fnId) noexcept {
     switch (slotIdx) {
         case 0: return GetDetourForSlotFunc<0>(fnId);
@@ -401,6 +403,7 @@ void* GetDetourAddress(int slotIdx, HookFuncId fnId) noexcept {
         case 5: return GetDetourForSlotFunc<5>(fnId);
         case 6: return GetDetourForSlotFunc<6>(fnId);
         case 7: return GetDetourForSlotFunc<7>(fnId);
+        case 8: return GetDetourForSlotFunc<8>(fnId);
         default: return nullptr;
     }
 }
@@ -436,7 +439,7 @@ bool LookupTargetFuncByName(const char* fnName, UbiGeneration expectedGen, HookF
 
 struct TargetModuleMatch {
     bool          matched = false;
-    ModuleSlot    slot    = SLOT_R1_LOADER;
+    ModuleSlot    slot    = SLOT_R1_UPLAY_LDR;
     UbiGeneration gen     = UbiGeneration::Unknown;
 };
 
@@ -444,13 +447,18 @@ TargetModuleMatch ClassifyUbisoftModuleNameA(const char* baseName) noexcept {
     TargetModuleMatch m{};
     if (!baseName || !baseName[0]) return m;
 
-    // R1 Loader variants
+    // R1 Loader variants. Each has its own slot, because a game can load both at once.
     if (_stricmp(baseName, "uplay_r1_loader.dll") == 0 ||
-        _stricmp(baseName, "uplay_r1_loader64.dll") == 0 ||
-        _stricmp(baseName, "upc_r1_loader.dll") == 0 ||
+        _stricmp(baseName, "uplay_r1_loader64.dll") == 0) {
+        m.matched = true;
+        m.slot = SLOT_R1_UPLAY_LDR;
+        m.gen = UbiGeneration::R1;
+        return m;
+    }
+    if (_stricmp(baseName, "upc_r1_loader.dll") == 0 ||
         _stricmp(baseName, "upc_r1_loader64.dll") == 0) {
         m.matched = true;
-        m.slot = SLOT_R1_LOADER;
+        m.slot = SLOT_R1_UPC_LDR;
         m.gen = UbiGeneration::R1;
         return m;
     }

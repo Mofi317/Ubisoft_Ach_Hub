@@ -60,6 +60,8 @@ Each of these was a real bug or a decision after a live test.
   `INIT_ONCE`, and the `version.dll` / `dinput8.dll` exports never wait for it.
 - `ach_core` stays loaded until the process ends. At exit the hooks only pass calls through; nothing is torn down.
 - If an import was already redirected by a crack, call the crack's function, not the real loader.
+- Every loader name has its own slot (`ModuleSlot`), because a game can load `uplay_r1_loader` and `upc_r1_loader` together. Two
+  copies of the same name share a slot: the second one waits until the first is unloaded.
 
 **Setup**
 - Refuse games with Easy Anti-Cheat or BattlEye in every setup path.

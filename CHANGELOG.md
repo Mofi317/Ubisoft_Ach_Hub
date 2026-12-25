@@ -2,6 +2,11 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`ach_core` could miss unlocks in a game that loads both `uplay_r1_loader.dll` and `upc_r1_loader.dll`:** it hooked only the one that was loaded first. An unlock sent to the other one was lost if the game looked the function up at run time. Both are hooked now. Quick Play offers the new DLL for games that are already set up.
+
 ## [1.3.1] - 2026-12-25
 
 ### Added

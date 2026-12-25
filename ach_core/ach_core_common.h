@@ -36,15 +36,17 @@ enum class UbiGeneration : uint32_t {
 // Hook Module Slots (each slot maintains an independent CallableOriginal table so
 // loader -> core calls never clobber trampolines or recurse infinitely).
 enum ModuleSlot : int {
-    SLOT_R1_LOADER    = 0, // uplay_r1_loader[64].dll / upc_r1_loader[64].dll
+    SLOT_R1_UPLAY_LDR = 0, // uplay_r1_loader[64].dll
     SLOT_R1_CORE      = 1, // uplay_r1[64].dll / uplay_r1_64.dll
     SLOT_R2_UPLAY_LDR = 2, // uplay_r2_loader[64].dll
     SLOT_R2_UPC_LDR   = 3, // upc_r2_loader[64].dll
     SLOT_R2_UPLAY_COR = 4, // uplay_r2[64].dll / uplay_r2_64.dll
     SLOT_R2_UPC_COR   = 5, // upc_r2[64].dll / upc_r2_64.dll
-    SLOT_IAT_EXT_R1   = 6, // Stage 3 IAT/DelayLoad fallback for external R1 detours (e.g., crack DLLs)
-    SLOT_IAT_EXT_R2   = 7, // Stage 3 IAT/DelayLoad fallback for external R2 detours
-    SLOT_COUNT        = 8
+    SLOT_R1_UPC_LDR   = 6, // upc_r1_loader[64].dll (can be loaded together with uplay_r1_loader)
+    // The external slots must stay last: loops over the Ubisoft modules end at SLOT_IAT_EXT_R1.
+    SLOT_IAT_EXT_R1   = 7, // Stage 3 IAT/DelayLoad fallback for external R1 detours (e.g., crack DLLs)
+    SLOT_IAT_EXT_R2   = 8, // Stage 3 IAT/DelayLoad fallback for external R2 detours
+    SLOT_COUNT        = 9
 };
 
 // Target functions across R1 & R2
