@@ -14,13 +14,14 @@ from unittest import mock
 import pytest
 
 import adapters.lumaplay as lumaplay
+import core.atomic_io as atomic_io
 import core.file_deployer as file_deployer
 import core.proxy_deployer as pd
 import main as app_main
 from adapters.ach_core_events import AchCoreEventsAdapter
 from core.config import ConfigManager, RegisteredGameProfile
 from core.gse_writer import GSESavesWriter
-from core.schema_fetcher import save_profile_to_games_db
+from core.schema_fetcher import FetchedSchema
 from core.watch_runtime import KNOWN_LAUNCHER_CHAINS
 from tests.test_lumaplay_integration import _populate_clean_runtime
 from tests.test_pe_detector import _build_synthetic_pe
@@ -477,13 +478,53 @@ def test_far_cry_3_dx11_exe_counts_as_the_game() -> None:
     assert "farcry3_d3d11.exe" in KNOWN_LAUNCHER_CHAINS["farcry3.exe"]
 
 
-def test_fetching_a_known_game_keeps_its_ids(tmp_path: Path) -> None:
+def _dialog(db: Path, shown: List[str]) -> Any:
+    """The "Fetch Game" dialog without a window."""
+    win = object.__new__(app_main.SchemaFetcherModal)
+    games = json.loads(db.read_text(encoding="utf-8"))["games"]
+    win.app = SimpleNamespace(db_path=db, _reload_games_db=mock.Mock(), _log_threadsafe=shown.append,
+                              _find_game_by_slug=lambda slug: next((g for g in games if g["slug"] == slug), None))
+    win.win, win.preview_box, win.fetched = mock.Mock(), mock.Mock(), None
+    for name in ("name", "slug", "exe", "uplay_ids", "profile_steam", "prefix", "notes", "status"):
+        setattr(win, f"{name}_var", _Var(""))
+    win.gen_var, win.arch_var, win.zpad_var = _Var("R1"), _Var("x64"), _Var("0")
+    return win
+
+
+@pytest.fixture
+def saved_game(tmp_path: Path) -> Path:
     db = tmp_path / "games_db.json"
-    db.write_text(json.dumps({"schema_version": 3, "games": [GAME]}), encoding="utf-8")
-    save_profile_to_games_db(db, {"slug": "vgame", "name": "V Game", "steam_appid": "4242", "exe": "", "uplay_ids": [],
-                                  "achievements": {"1": {"api": "NEW_1"}}})
-    game = json.loads(db.read_text(encoding="utf-8"))["games"][0]
-    assert game["exe"] == "Game.exe" and game["uplay_ids"] == ["77"] and game["achievements"]["1"]["api"] == "NEW_1"
+    game = {**GAME, "zero_pad": 2, "notes": "old note", "alt_exes": ["Other.exe"]}
+    db.write_text(json.dumps({"schema_version": 3, "games": [game]}), encoding="utf-8")
+    return db
+
+
+def test_fetching_a_known_game_keeps_its_values(saved_game: Path) -> None:
+    dialog = _dialog(saved_game, [])
+    dialog._apply_fetched(FetchedSchema(source="test", game_name="VGame", steam_appid="4242",
+                                        achievements={"1": {"api": "NEW_1", "name": "n", "desc": "d"}}))
+    dialog._save_profile()
+    game = json.loads(saved_game.read_text(encoding="utf-8"))["games"][0]
+    assert game["exe"] == "Game.exe" and game["uplay_ids"] == ["77"] and game["key_prefix"] == "ACH_"
+    assert game["zero_pad"] == 2 and game["alt_exes"] == ["Other.exe"] and list(game["achievements"]) == ["1"]
+
+
+def test_a_cleared_field_of_a_known_game_is_cleared(saved_game: Path) -> None:
+    dialog = _dialog(saved_game, [])
+    dialog.name_var.set("V Game")
+    dialog.slug_var.set("vgame")
+    dialog.profile_steam_var.set("4242")
+    infos: List[str] = []
+    with mock.patch.object(app_main, "messagebox", SimpleNamespace(
+            showinfo=lambda title, *_a, **_k: infos.append(title), showerror=lambda _t, text, **_k: pytest.fail(text))):
+        dialog._save_profile()  # the first click only shows the saved values
+        assert infos == ["Game Already in the List"] and dialog.prefix_var.get() == "ACH_"
+        dialog.prefix_var.set("")
+        dialog.zpad_var.set("0")
+        dialog._save_profile()
+    game = json.loads(saved_game.read_text(encoding="utf-8"))["games"][0]
+    assert game["key_prefix"] == "" and game["zero_pad"] == 0
+    assert game["exe"] == "Game.exe" and len(game["achievements"]) == 2, "values that are still shown stay"
 
 
 def test_ini_edits_survive_several_reinstalls(hub: Hub) -> None:
@@ -539,3 +580,117 @@ def test_missing_game_list_is_explained() -> None:
     app.selected_game_var, app.games, app.game_labels = _Var(), [], []
     with pytest.raises(RuntimeError, match="games_db.json is missing or damaged"):
         app._current_game()
+
+
+# --- Found by the review of the fixes above -------------------------------------------------------
+
+
+def _hold(path: Path) -> Any:
+    """Makes reading `path` fail as if another program had it open."""
+    real = Path.read_text
+
+    def read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == path:
+            raise PermissionError(13, "in use", str(self))
+        return real(self, *args, **kwargs)
+
+    return mock.patch.object(Path, "read_text", read_text)
+
+
+@pytest.fixture
+def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(atomic_io, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, strftime=time.strftime, localtime=time.localtime,
+        sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+
+
+def test_locked_relock_times_do_not_bring_achievements_back(journal: Journal, short_waits: None) -> None:
+    _event(journal.game, "ACH_1", 1)
+    journal.sync()
+    journal.writer.reset_game_achievements("4242")
+    log = journal.writer.relock_log
+    before = log.read_bytes()
+    adapter = journal.adapter()
+    with _hold(log):
+        assert journal.sync() == []
+        assert adapter.poll_once(GAME, journal.writer, game_dir=journal.game) == []
+        with pytest.raises(OSError):
+            journal.writer.relock_achievement("4242", "ACH_2")
+    assert log.read_bytes() == before and journal.earned() == []
+    _event(journal.game, "ACH_2", 2, at=int(time.time()) + 5)
+    adapter.poll_once(GAME, journal.writer, game_dir=journal.game)  # the same watcher goes on afterwards
+    assert journal.earned() == ["ACH_2"]
+
+
+def test_damaged_relock_times_are_kept_aside(journal: Journal) -> None:
+    log = journal.writer.relock_log
+    log.parent.mkdir(parents=True)
+    log.write_text("{broken", encoding="utf-8")
+    journal.writer.record_unlock("4242", "ACH_1", 1_700_000_001)
+    journal.writer.relock_achievement("4242", "ACH_1")
+    assert "ACH_1" in journal.writer.relock_times("4242")
+    assert [p.read_text(encoding="utf-8") for p in log.parent.glob("*.corrupt-*")] == ["{broken"]
+
+
+def test_locked_game_list_is_not_replaced(tmp_path: Path, short_waits: None) -> None:
+    own, shipped = tmp_path / "games_db.json", tmp_path / "shipped.json"
+    own.write_text(json.dumps({"games": [GAME, {**GAME, "slug": "custom"}]}), encoding="utf-8")
+    shipped.write_text(json.dumps({"games": [GAME]}), encoding="utf-8")
+    before = own.read_bytes()
+    with _hold(own):
+        assert len(app_main.load_games_db(own, [shipped])["games"]) == 1
+    assert own.read_bytes() == before and len(list(tmp_path.iterdir())) == 2
+    own.write_text("{broken", encoding="utf-8")  # a damaged list is still replaced
+    assert len(app_main.load_games_db(own, [shipped])["games"]) == 1
+    assert json.loads(own.read_text(encoding="utf-8"))["games"][0]["slug"] == "vgame"
+
+
+@pytest.mark.parametrize("folder", ["light_proxy_game", "sideload_game"])
+def test_corrected_mapping_reaches_an_unedited_proxy_ini(hub: Hub, folder: str) -> None:
+    getattr(hub, folder)()
+    ini = hub.game / "uplay_ach_map.ini"
+    hub.profile = {**GAME, "achievements": {"1": {"api": "WRONG"}, "2": {"api": "ACH_2"}}}
+    hub.light_proxy()
+    assert "WRONG" in ini.read_text(encoding="utf-8")
+    hub.profile = GAME
+    hub.restart()
+    hub.light_proxy()
+    text = ini.read_text(encoding="utf-8")
+    assert "WRONG" not in text and "1 = ACH_1" in text.replace("1=ACH_1", "1 = ACH_1")
+    ini.write_text(text.replace("ACH_2", "MY_KEY"), encoding="utf-8")
+    for _ in range(2):  # an edit stays, also over several setups
+        hub.restart()
+        hub.light_proxy()
+        assert "MY_KEY" in ini.read_text(encoding="utf-8")
+
+
+def test_moving_ach_core_while_the_game_runs_changes_nothing(hub: Hub) -> None:
+    before = hub.light_proxy_game()
+    hub.ach_core()
+    installed = _files(hub.game)
+    hub.app.ach_core_carrier_var.set("dinput8.dll")
+    real = Path.unlink
+
+    def unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.name == "version.dll":
+            raise PermissionError(13, "in use", str(self))
+        real(self, *args, **kwargs)
+
+    with mock.patch.object(Path, "unlink", unlink):
+        hub.ach_core()
+    assert "Close the game" in hub.errors[-1] and _files(hub.game) == installed
+    hub.rollback()
+    assert _files(hub.game) == before
+
+
+def test_locked_operation_log_does_not_stop_a_setup(hub: Hub, short_waits: None) -> None:
+    before = hub.light_proxy_game()
+    hub.light_proxy()
+    log = next((hub.tmp / "data").rglob("operation_log.json"))
+    hub.rollback()
+    with _hold(log):
+        hub.light_proxy()
+        assert hub.errors == [] and (hub.game / "uplay_ach_map.ini").is_file() and hub.entry() is not None
+        hub.rollback()
+    assert hub.errors == [] and _files(hub.game) == before

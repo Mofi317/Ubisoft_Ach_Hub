@@ -720,7 +720,9 @@ def save_profile_to_games_db(games_db_path: Path, profile: Dict[str, Any]) -> Di
     replaced = False
     for idx, existing in enumerate(games):
         if str(existing.get("slug", "")).lower() == slug:
-            normalized = {**existing, **{k: v for k, v in normalized.items() if v or k not in existing}}
+            if not ach_clean:
+                normalized["achievement_count"] = max(count, int(existing.get("achievement_count", 0) or 0))
+            normalized = {**existing, **normalized}  # keeps the achievements and fields that the profile does not name
             games[idx] = normalized
             replaced = True
             break

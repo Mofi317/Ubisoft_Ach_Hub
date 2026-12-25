@@ -7,7 +7,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 ### Added
 - **`ach_core`, a new capture engine:** one DLL for Uplay R1 and R2 (x86 and x64) that sits beside the game as `version.dll`, `dinput8.dll`, or `ach_core.asi`. The game's Ubisoft loader is not renamed or replaced. Quick Play uses it by default.
   - It saves each unlock to `GSE Saves` itself, so notifications do not depend on the Hub. The Hub reads the same unlocks from an event journal as a backup.
-  - It changes only the new unlock in `achievements.json`, never overwrites a file that it cannot read, and leaves a damaged file in place.
+  - It changes only the new unlock in `achievements.json`, never overwrites a file that it cannot read, and leaves a damaged file in place. If the file is in use, it saves the unlock in the background a moment later.
   - About 2 seconds after an unlock it renews the time of the file once. Achievement Watcher Next ignores a change that it notices more than a second late, so slow PCs get a second chance.
   - Live-tested in Far Cry 3 (x86), Far Cry Primal, and Assassin's Creed Rogue (x64). It has no live test with an R2 game yet.
 - **AW Next achievement-proxy detection:** the Hub recognises a proxy installed by Achievement Watcher Next and asks before setting up the same game, instead of only recognising AW Next's older Uplay fix.

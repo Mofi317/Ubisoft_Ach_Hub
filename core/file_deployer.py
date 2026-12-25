@@ -377,9 +377,13 @@ class FileDeployer:
         return self._load_json_list_safe(self.log_path, "operation log")
 
     def _record_operation(self, rec: OperationRecord) -> None:
-        ops = self._load_operations()
-        ops.append(asdict(rec))
-        _atomic_write_json(self.log_path, ops)
+        """The log is only information: a locked log must not stop a setup whose files are already in place."""
+        try:
+            ops = self._load_operations()
+            ops.append(asdict(rec))
+            _atomic_write_json(self.log_path, ops)
+        except OSError as exc:
+            _LOGGER.warning("Could not add operation %s to the log: %s", rec.operation_id, exc)
         self._emit_log(
             f"[FileDeployer] {rec.action.upper()} ({rec.status}): {rec.dest_path}"
             + (f" — {rec.message}" if rec.message else "")

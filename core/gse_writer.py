@@ -17,6 +17,7 @@ from core.atomic_io import (
     clear_readonly_attribute,
     interprocess_dir_lock,
     quarantine_corrupt_file,
+    read_text_with_retry,
 )
 
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
@@ -178,23 +179,24 @@ class GSESavesWriter:
         return self.goldberg_steam_root / appid / "achievements.json"
 
     def _read_relock_log(self) -> Dict[str, Any]:
+        """Raises `OSError` if the file stays locked: "cannot read" must not look like "nothing relocked"."""
         if self.relock_log is None or not self.relock_log.is_file():
             return {}
         try:
-            data = json.loads(self.relock_log.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as exc:
-            _LOGGER.warning("Could not read '%s': %s", self.relock_log, exc)
+            data = json.loads(read_text_with_retry(self.relock_log, encoding="utf-8-sig"))
+        except ValueError as exc:
+            backup = quarantine_corrupt_file(self.relock_log)
+            _LOGGER.warning("Damaged '%s' (%s); moved to '%s'.", self.relock_log, exc, backup)
             return {}
         return data if isinstance(data, dict) else {}
 
     def _relock_scope(self, appid: str) -> str:
         return os.path.normcase(str(self.target_path_for(appid)))
 
-    def _note_relock(self, appid: str, api_key: str) -> None:
-        """Remember that `api_key` ("*" = the whole game) was relocked now."""
+    def _note_relock(self, appid: str, api_key: str, data: Dict[str, Any]) -> None:
+        """Remember that `api_key` ("*" = the whole game) was relocked now. `data` was read before the relock."""
         if self.relock_log is None or self.dry_run:
             return
-        data = self._read_relock_log()
         now = int(time.time())
         scope = data.setdefault(self._relock_scope(appid), {})
         if api_key == "*":
@@ -445,6 +447,7 @@ class GSESavesWriter:
                 self._atomic_write_json(path, existing)
                 return "relocked"
 
+        relock_data = self._read_relock_log()  # first: if it is locked, nothing is changed
         target = self.target_path_for(appid)
         mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
         with _locked_target_paths(target, mirror_opt):
@@ -453,7 +456,7 @@ class GSESavesWriter:
             if self.mirror_goldberg_steam and mirror_opt is not None:
                 if self._mirror_safely("relock", mirror_opt, lambda: _apply(mirror_opt)):
                     mirrored = mirror_opt
-            self._note_relock(appid, key)
+            self._note_relock(appid, key, relock_data)
 
         return WriteResult(
             steam_appid=appid,
@@ -498,13 +501,14 @@ class GSESavesWriter:
                 self._atomic_write_json(path, relocked)
                 return count
 
+        relock_data = self._read_relock_log()  # first: if it is locked, nothing is changed
         target = self.target_path_for(appid)
         mirror_opt = self.mirror_path_for(appid) if self.mirror_goldberg_steam else None
         with _locked_target_paths(target, mirror_opt):
             affected = _reset_target(target)
             if self.mirror_goldberg_steam and mirror_opt is not None:
                 self._mirror_safely("reset", mirror_opt, lambda: _reset_target(mirror_opt))
-            self._note_relock(appid, "*")
+            self._note_relock(appid, "*", relock_data)
         return affected
 
     def write_raw_achievements(

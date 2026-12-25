@@ -73,7 +73,8 @@ from adapters.lumaplay import (  # noqa: E402
     parse_lumaplay_log,
     rollback_lumaplay_deployment,
 )
-from core.atomic_io import (  # noqa: E402
+from core.atomic_io import (
+    read_text_with_retry,  # noqa: E402
     atomic_write_json,
     atomic_write_text,
     quarantine_corrupt_file,
@@ -112,7 +113,7 @@ from core.file_deployer import (  # noqa: E402
     RestrictedTargetError,
 )
 from core.game_ids import game_uplay_ids, sanitize_game_entry  # noqa: E402
-from core.gse_writer import GSESavesWriter, default_gse_saves_root  # noqa: E402
+from core.gse_writer import CorruptAchievementsError, GSESavesWriter, default_gse_saves_root  # noqa: E402
 from core.ini_manager import (  # noqa: E402
     IniDocument,
     IniManager,
@@ -313,9 +314,10 @@ CREDITS_TEXT = (
 
 
 def _read_valid_games_db(path: Path) -> Optional[Dict[str, Any]]:
+    """None if the content is damaged. Raises `OSError` if the file stays locked, which says nothing about it."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        data = json.loads(read_text_with_retry(path, encoding="utf-8-sig"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     if isinstance(data, dict) and isinstance(data.get("games"), list):
         return data
@@ -344,14 +346,20 @@ def load_games_db(
 ) -> Dict[str, Any]:
     """Load `games_db.json`, safely quarantining & recovering from bundled copy if missing or corrupt."""
     target = Path(path)
+    locked = False
     if target.is_file():
-        data = _read_valid_games_db(target)
+        try:
+            data = _read_valid_games_db(target)
+        except OSError as exc:
+            data, locked = None, True
+            log_error(f"games_db.json at '{target}' is in use ({exc}); left as it is and using the shipped list for now.")
         if data is not None:
             return _sanitize_games_db(data, source=target)
-        backup = quarantine_corrupt_file(target, move=True)
-        log_error(
-            f"Corrupt games_db.json at '{target}'; quarantined to '{backup}' and attempting recovery."
-        )
+        if not locked:
+            backup = quarantine_corrupt_file(target, move=True)
+            log_error(
+                f"Corrupt games_db.json at '{target}'; quarantined to '{backup}' and attempting recovery."
+            )
 
     candidates: Sequence[Path] = (
         fallback_candidates
@@ -368,8 +376,13 @@ def load_games_db(
                 continue
         except OSError:
             pass
-        recovered = _read_valid_games_db(cand_path)
+        try:
+            recovered = _read_valid_games_db(cand_path)
+        except OSError:
+            continue
         if recovered is not None:
+            if locked:  # the user's own list still exists: never write over it
+                return _sanitize_games_db(recovered, source=cand_path)
             try:
                 atomic_write_json(target, recovered, prefix=".gamesdb_")
                 log_info(f"Recovered games_db.json from '{cand_path}' -> '{target}'")
@@ -623,6 +636,8 @@ class SchemaFetcherModal:
         _fill(self.profile_steam_var, schema.steam_appid, old.steam_appid if old else "")
         _fill(self.uplay_ids_var, schema.uplay_id, old.uplay_id if old else "")
 
+        self._prefill_existing()
+
         self.status_var.set(
             f"Loaded {len(schema.achievements)} achievements from {schema.source} ({schema.game_name})."
         )
@@ -723,7 +738,39 @@ class SchemaFetcherModal:
         except Exception as exc:
             messagebox.showerror("Import Failed", str(exc), parent=self.win)
 
+    _prefilled_slug = ""  # existing game whose saved values are shown in the dialog
+
+    def _prefill_existing(self) -> bool:
+        """Show the saved values of a game that is already in the list. True if a field was filled in.
+
+        The dialog saves what it shows, so a value the user has not seen must not be lost or kept silently.
+        """
+        slug = make_slug(self.slug_var.get().strip() or self.name_var.get().strip())
+        known = self.app._find_game_by_slug(slug)
+        if known is None or slug == self._prefilled_slug:
+            return False
+        self._prefilled_slug = slug
+        filled = False
+        for var, value in (
+            (self.exe_var, known.get("exe")),
+            (self.uplay_ids_var, ", ".join(known.get("uplay_ids") or [])),
+            (self.prefix_var, known.get("key_prefix")),
+            (self.zpad_var, known.get("zero_pad")),
+            (self.notes_var, known.get("notes")),
+        ):
+            if value and str(var.get()).strip() in ("", "0"):
+                var.set(str(value))
+                filled = True
+        return filled
+
     def _save_profile(self) -> None:
+        if self._prefill_existing():
+            messagebox.showinfo(
+                "Game Already in the List",
+                "The empty fields now show the values saved for this game. Check them, then save again.",
+                parent=self.win,
+            )
+            return
         try:
             profile: Dict[str, Any] = {
                 "name": self.name_var.get().strip(),
@@ -3439,7 +3486,11 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("Relock ID", f"'{raw_id}' is not a valid achievement ID.")
             return
         writer = self._build_writer()
-        res = writer.relock_achievement(game["steam_appid"], api_key)
+        try:
+            res = writer.relock_achievement(game["steam_appid"], api_key)
+        except (CorruptAchievementsError, OSError) as exc:
+            messagebox.showerror("Relock ID", f"Nothing was changed:\n{exc}")
+            return
         self._log_threadsafe(
             f"[GSE Editor] Relock [{game['name']}] {raw_id} -> {res.api_key} ({res.status}: {res.target_path})"
         )
@@ -3452,7 +3503,11 @@ class UbisoftAchHubGUI:
         ):
             return
         writer = self._build_writer()
-        count = writer.reset_game_achievements(game["steam_appid"], remove_file=False)
+        try:
+            count = writer.reset_game_achievements(game["steam_appid"], remove_file=False)
+        except (CorruptAchievementsError, OSError) as exc:
+            messagebox.showerror("Reset Game Achievements", f"Nothing was changed:\n{exc}")
+            return
         self._log_threadsafe(
             f"[GSE Editor] Relocked {count} achievement(s) in place for '{game['name']}'."
         )

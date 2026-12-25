@@ -574,6 +574,13 @@ class AchCoreEventsAdapter(BaseAdapter):
             self.log(f"[ach_core] Retried pending unlock -> {res.api_key} ({res.status})")
 
         relock_times: Dict[str, Dict[str, int]] = {}
+        if files and configured_appid:
+            try:
+                relock_times[configured_appid] = writer.relock_times(configured_appid)
+            except OSError as exc:
+                # Without it, relocked achievements would come back. The journal is read again next time.
+                self.log(f"[ach_core] Skipped the event journal for now: {exc}")
+                return results
         for ev_file in files:
             self._known_files.add(ev_file)
             if incremental and self.stability_check:
@@ -637,9 +644,7 @@ class AchCoreEventsAdapter(BaseAdapter):
                 if not api_key:
                     continue
 
-                if eff_appid not in relock_times:
-                    relock_times[eff_appid] = writer.relock_times(eff_appid)
-                relocked = relock_times[eff_appid]
+                relocked = relock_times.get(eff_appid, {})
                 if rec.timestamp <= max(relocked.get(api_key, 0), relocked.get("*", 0)):
                     continue  # the user relocked it after this event
 

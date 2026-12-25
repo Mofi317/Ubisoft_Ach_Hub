@@ -44,10 +44,16 @@ Each of these was a real bug or a decision after a live test.
 - Achievement Watcher Next ignores a change that it handles more than 1000 ms after the file time. That is why
   `ach_core` renews the file time once after about 2 seconds.
 - The game thread must not wait for the disk. The flush runs in the background.
+- A save that is blocked for more than a second is made up for: `ach_core` tries again in a background thread, the proxies with
+  the next unlock and when the game quits. Each folder counts for itself, so one that never works must not stop the others.
+- "Locked" and "damaged" are different answers for every file of the Hub (`games_db.json`, `relock_times.json`, manifests,
+  settings). Use `read_text_with_retry`, and set a file aside only if its content is damaged.
 
 **Hooks**
 - Never call the Windows loader (`GetProcAddress` on a forwarded export, `LoadLibrary`) while `g_hookMtx` is held.
 - Hook a Ubisoft module only after its `DllMain` has finished. Packed loaders contain no real code before that.
+- The first scan can wait for a `DllMain` on another thread. So nothing may wait for the scan: it runs after the start-up
+  `INIT_ONCE`, and the `version.dll` / `dinput8.dll` exports never wait for it.
 - `ach_core` stays loaded until the process ends. At exit the hooks only pass calls through; nothing is torn down.
 - If an import was already redirected by a crack, call the crack's function, not the real loader.
 
@@ -75,6 +81,8 @@ python -m pytest -q
 
 - Builds are reproducible. A different hash means different source, flags, or compiler. Update the tables in `BUILDING.md`.
 - `test_save_writer.exe` in the harness fails above 20 ms median save time. Measure on an idle PC.
+- `test_late_loading.exe` covers hangs and crashes with loaders that are loaded late. They depend on timing, so it runs each case several times.
+- The proxies always save to the real `%APPDATA%`, whatever the environment says. Tests of the DLLs must keep `WriteGSE=0` and use `CustomJsonDir`.
 - A fix needs a test that fails without it. `tests/test_v130_bug_hunt.py` shows how to drive the real button handlers without a window.
 
 **Live test:** close the game and back up its files. Remove the entry from `achievements.json`, remove `ach_core_events.jsonl`

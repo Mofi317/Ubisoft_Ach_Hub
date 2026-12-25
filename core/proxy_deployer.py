@@ -543,14 +543,40 @@ def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
     return any(_path_key(entry.original_path) == target_key for entry in deployer.list_backups())
 
 
-def _keep_map_ini_edits(ini_target: Path, ini_text: str, bkp_root: Path) -> str:
-    """Copy the current uplay_ach_map.ini aside and merge the user's lines into the new text."""
+def _keep_map_ini_edits(
+    ini_target: Path,
+    ini_text: str,
+    bkp_root: Path,
+    game_dir: Path,
+    manifest_path: Path,
+    *,
+    custom_json_dir: str,
+    id_offset: int,
+) -> Tuple[str, bool]:
+    """Copy the current uplay_ach_map.ini aside; returns the text to write and whether it holds the user's edits."""
     _save_ini_history(ini_target, bkp_root)
+    if _ini_unchanged_since_install(ini_target, game_dir, manifest_path):
+        return ini_text, False  # nobody edited it, so a corrected mapping must replace the old one
     old, _enc = read_text_preserving_encoding(ini_target)
     old = old.replace("\r\n", "\n")
     if _ini_value(old, "Settings", "SteamAppId") != _ini_value(ini_text, "Settings", "SteamAppId"):
-        return ini_text
-    return merge_ach_core_ini(old, ini_text, force={"WriteGSE", "WriteGoldberg"})
+        return ini_text, False
+    force = {"WriteGSE", "WriteGoldberg"}
+    if custom_json_dir:
+        force.add("CustomJsonDir")
+    if id_offset:
+        force.add("IdOffset")
+    return merge_ach_core_ini(old, ini_text, force=force), True
+
+
+def _map_ini_artifact(ini_target: Path, user_edited: bool) -> Dict[str, str]:
+    """Manifest record that shows later whether somebody edited the INI."""
+    return {
+        "path": str(ini_target),
+        "sha256": compute_sha256(ini_target),
+        "role": "config",
+        **({"user_edited": "1"} if user_edited else {}),
+    }
 
 
 def find_compatible_codex_fallback(
@@ -855,6 +881,7 @@ def deploy_r1_proxy(
                 return report
 
         if not dry_run:
+            ini_user_edited = False
             ini_existed = ini_target.exists()
             ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
             same_ini = False
@@ -865,7 +892,10 @@ def deploy_r1_proxy(
                     same_ini = False
             if not same_ini:
                 if ini_existed and already_sideload:
-                    ini_text = _keep_map_ini_edits(ini_target, ini_text, bkp_root)
+                    ini_text, ini_user_edited = _keep_map_ini_edits(
+                        ini_target, ini_text, bkp_root, folder, eff_manifest_path,
+                        custom_json_dir=custom_json_dir, id_offset=id_offset,
+                    )
                 elif ini_existed:
                     bkp = deployer.backup_file(
                         ini_target,
@@ -898,6 +928,7 @@ def deploy_r1_proxy(
                 backup_root=bkp_root,
                 had_foreign_version=report.had_foreign_version,
                 manifest_path=eff_manifest_path,
+                deployed_artifacts=[_map_ini_artifact(ini_target, ini_user_edited)],
             )
         report.ok = True
         return report
@@ -999,6 +1030,7 @@ def deploy_r1_proxy(
 
     # Write uplay_ach_map.ini atomically (with backup only if overwriting a pre-proxy user file)
     if not dry_run:
+        ini_user_edited = False
         ini_existed = ini_target.exists()
         ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
         same_ini = False
@@ -1010,7 +1042,10 @@ def deploy_r1_proxy(
 
         if not same_ini:
             if ini_existed and already_proxy:
-                ini_text = _keep_map_ini_edits(ini_target, ini_text, bkp_root)
+                ini_text, ini_user_edited = _keep_map_ini_edits(
+                    ini_target, ini_text, bkp_root, folder, eff_manifest_path,
+                    custom_json_dir=custom_json_dir, id_offset=id_offset,
+                )
             elif ini_existed:
                 bkp = deployer.backup_file(
                     ini_target,
@@ -1046,6 +1081,7 @@ def deploy_r1_proxy(
             backup_root=bkp_root,
             had_foreign_version=False,
             manifest_path=eff_manifest_path,
+            deployed_artifacts=[_map_ini_artifact(ini_target, ini_user_edited)],
         )
     report.ok = True
     return report
@@ -1529,8 +1565,20 @@ def deploy_ach_core(
             report.created_files.append(carrier_path)
 
     if not dry_run and installed is not None and _path_key(installed[1]) != _path_key(carrier_path):
-        os.chmod(installed[1], stat.S_IWRITE | stat.S_IREAD)
-        installed[1].unlink()
+        try:
+            os.chmod(installed[1], stat.S_IWRITE | stat.S_IREAD)
+            installed[1].unlink()
+        except OSError as exc:
+            # Two copies in one game would both load, so take the new one out again.
+            try:
+                carrier_path.unlink()
+            except OSError as undo_exc:
+                report.errors.append(f"Could not remove '{carrier_path}' again: {undo_exc}")
+            report.created_files = [p for p in report.created_files if _path_key(p) != _path_key(carrier_path)]
+            report.errors.append(
+                f"Could not move ach_core from '{installed[0]}' to '{carrier_label}': {exc}. Close the game and try again."
+            )
+            return report
         already_ach_core = True
         report.warnings.append(f"Moved ach_core from '{installed[0]}' to '{carrier_label}'.")
 
