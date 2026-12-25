@@ -300,11 +300,12 @@ int main(int argc, char** argv) {
 
     if (testExplicitUnload) {
         BOOL freed = FreeLibrary(hAchCore);
-        ASSERT_TRUE(freed != FALSE, "Explicit FreeLibrary(ach_core) unhooked and unloaded cleanly without deadlock");
-        // A save still being flushed keeps the DLL loaded a moment longer.
-        for (int n = 0; n < 500 && GetModuleHandleW((dir + L"\\version.dll").c_str()) != nullptr; ++n) Sleep(10);
-        ASSERT_TRUE(GetModuleHandleW((dir + L"\\version.dll").c_str()) == nullptr, "ach_core left the process");
-        ASSERT_TRUE(pFwdEarn(2000) == 1, "The original function still works after the unload");
+        ASSERT_TRUE(freed != FALSE, "FreeLibrary(ach_core) returns without deadlock");
+        // Threads can be inside the hooks at any time, so the DLL must stay loaded and keep capturing.
+        Sleep(300);
+        ASSERT_TRUE(GetModuleHandleW((dir + L"\\version.dll").c_str()) == hAchCore, "ach_core stays loaded until the process ends");
+        const uint32_t before = pGetCount();
+        ASSERT_TRUE(pFwdEarn(2000) == 1 && pGetCount() == before + 1, "An unlock after FreeLibrary is still captured");
         std::printf("=== Harness PASSED (%s, explicit FreeLibrary mode) ===\n", kArchTag);
         return (g_failures == 0) ? 0 : 1;
     }

@@ -21,6 +21,19 @@ namespace {
 
 thread_local int g_tlsLoadLibHookDepth = 0;
 
+// The unlock this thread is in. A nested call with the same id is the loader calling its core; another id of the same
+// generation is a new unlock (sent from a callback) and must be recorded.
+thread_local uint64_t g_tlsActiveUnlock = 0;
+constexpr uint64_t UnlockKey(UbiGeneration g, uint32_t id) { return (static_cast<uint64_t>(g) << 32) | id; }
+struct ScopedActiveUnlock {
+    uint64_t prev;
+    explicit ScopedActiveUnlock(uint64_t k) noexcept : prev(g_tlsActiveUnlock) { g_tlsActiveUnlock = k; }
+    ~ScopedActiveUnlock() noexcept { g_tlsActiveUnlock = prev; }
+};
+bool IsNestedNewUnlock(uint64_t k) noexcept {
+    return g_tlsActiveUnlock != 0 && (g_tlsActiveUnlock >> 32) == (k >> 32) && g_tlsActiveUnlock != k;
+}
+
 struct ScopedLoadLibDepthGuard {
     ScopedLoadLibDepthGuard() noexcept { ++g_tlsLoadLibHookDepth; }
     ~ScopedLoadLibDepthGuard() noexcept { --g_tlsLoadLibHookDepth; }
@@ -124,6 +137,28 @@ struct HookedModule {
 };
 std::unordered_map<uintptr_t, HookedModule> g_hookedUbiModules;
 uint64_t g_nextModuleGeneration = 0;
+
+// Hooked LoadLibraryExW calls that have not returned yet. The pool thread leaves their modules to them.
+std::atomic<int> g_loadsInFlight{0};
+
+// Adds a reference so the image cannot be unmapped. With waitInit it also waits for a DllMain that another thread is
+// still running: only then is the code of a packed DLL real. Never call it with g_hookMtx held.
+HMODULE PinModule(HMODULE hMod, bool waitInit) noexcept {
+    HMODULE pin = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(hMod), &pin)) return nullptr;
+    if (pin == hMod && waitInit) {
+        wchar_t path[1024] = {0};
+        const DWORD n = GetModuleFileNameW(pin, path, 1023);
+        ScopedLoadLibDepthGuard guard;
+        HMODULE again = (n > 0 && n < 1023) ? LoadLibraryExW(path, nullptr, 0) : nullptr;
+        if (again) FreeLibrary(again);
+        if (again == hMod) return pin;
+    } else if (pin == hMod) {
+        return pin;
+    }
+    FreeLibrary(pin);
+    return nullptr;
+}
 
 std::string FormatHex(uintptr_t val) {
     char buf[32] = {0};
@@ -306,10 +341,12 @@ struct SlotDetours {
         auto orig = reinterpret_cast<FnR2AchievementUnlock>(
             g_slots[SlotIdx].callableOrig[FN_R2_ACH_UNLOCK].load(std::memory_order_acquire)
         );
-        if (g_tlsReentryDepth > 0 || g_hooksShuttingDown.load(std::memory_order_acquire)) {
+        const uint64_t key = UnlockKey(UbiGeneration::R2, inId);
+        if ((g_tlsReentryDepth > 0 && !IsNestedNewUnlock(key)) || g_hooksShuttingDown.load(std::memory_order_acquire)) {
             return orig ? orig(inContext, inId, inOptCallback, inOptCallbackData) : 0;
         }
         ScopedReentryGuard guard;
+        ScopedActiveUnlock active(key);
         // Capture immediately on entry (never wait for inOptCallback, forward callback untouched!)
         RecordAchievementUnlockImmediate(
             inId, UbiGeneration::R2, "UPC_AchievementUnlock", g_slots[SlotIdx].moduleName
@@ -1034,7 +1071,16 @@ void ForgetModuleLocked(uintptr_t base) {
 
 // --- Stage 0 + Stage 1 + Stage 2: Hook Target Ubisoft R1/R2 Module Exports ---
 
-void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const char* modDisplayName) {
+// GetProcAddress on a forwarded export can load a DLL, so it must run before g_hookMtx is taken.
+struct ResolvedExports { FARPROC fn[FN_COUNT]{}; };
+ResolvedExports ResolveTargetExports(HMODULE hMod, UbiGeneration gen) noexcept {
+    ResolvedExports r;
+    ScopedLoadLibDepthGuard guard;
+    for (const auto& spec : kTargetExports) if (spec.gen == gen) r.fn[spec.fnId] = GetProcAddress(hMod, spec.exportName);
+    return r;
+}
+
+void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const char* modDisplayName, const ResolvedExports& resolvedExports) {
     uintptr_t base = 0;
     DWORD imageSize = 0;
     const IMAGE_NT_HEADERS* nt = nullptr;
@@ -1054,6 +1100,11 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
     g_hookedUbiModules[base] = HookedModule{imageSize, ++g_nextModuleGeneration};
 
     SlotState& slot = g_slots[match.slot];
+    const HMODULE owner = slot.hModule.load(std::memory_order_acquire);
+    if (owner != nullptr && owner != hMod && g_hookedUbiModules.count(reinterpret_cast<uintptr_t>(owner)) != 0) {
+        LogDebug("HookEngine: slot already belongs to " + std::string(slot.moduleName) + "; exports of a second module are not hooked.");
+        return;
+    }
     slot.hModule.store(hMod, std::memory_order_release);
     std::snprintf(slot.moduleName, sizeof(slot.moduleName), "%s", modDisplayName ? modDisplayName : "ubi_module");
 
@@ -1080,8 +1131,12 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
     const auto* ordinals = reinterpret_cast<const WORD*>(base + expDir->AddressOfNameOrdinals);
     auto* funcsRva = reinterpret_cast<DWORD*>(base + expDir->AddressOfFunctions);
 
-    const DWORD numFuncs = (expDir->NumberOfFunctions < 65536) ? expDir->NumberOfFunctions : 65536;
-    const DWORD numNames = (expDir->NumberOfNames < 65536) ? expDir->NumberOfNames : 65536;
+    const auto clampCount = [imageSize](DWORD count, DWORD rva, DWORD size) -> DWORD {
+        const DWORD fits = (imageSize - rva) / size;
+        return (count < fits) ? count : fits;
+    };
+    const DWORD numFuncs = clampCount(expDir->NumberOfFunctions, expDir->AddressOfFunctions, 4);
+    const DWORD numNames = clampCount(clampCount(expDir->NumberOfNames, expDir->AddressOfNames, 4), expDir->AddressOfNameOrdinals, 2);
 
     // Snapshot original unmodified EAT RVA table BEFORE patching any slots so that when multiple
     // target exports themselves are COMDAT-folded to the same RVA, Stage 0 sees the true alias count
@@ -1154,7 +1209,7 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
 
         if (isForwardedString) {
             // Forwarded PE export string (e.g. RELOADED forwarder): resolve underlying target via GetProcAddress
-            FARPROC resolved = GetProcAddress(hMod, expName);
+            FARPROC resolved = resolvedExports.fn[fnId];
             if (resolved && !IsAddressInSelfModule(reinterpret_cast<const void*>(resolved))) {
                 slot.callableOrig[fnId].store(reinterpret_cast<void*>(resolved), std::memory_order_release);
             }
@@ -1196,7 +1251,9 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
                     if (validEatDelta) {
                         const DWORD newRva = static_cast<DWORD>(relayAddr - base);
                         DWORD oldProt = 0;
-                        if (VirtualProtect(&funcsRva[ordIdx], sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+                        MEMORY_BASIC_INFORMATION eatMbi{};
+                        const bool eatExec = VirtualQuery(&funcsRva[ordIdx], &eatMbi, sizeof(eatMbi)) == sizeof(eatMbi) && IsExecutableProtect(eatMbi.Protect);
+                        if (VirtualProtect(&funcsRva[ordIdx], sizeof(DWORD), eatExec ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &oldProt)) {
                             const DWORD prevRva = funcsRva[ordIdx];
                             InterlockedExchange(
                                 reinterpret_cast<volatile LONG*>(&funcsRva[ordIdx]),
@@ -1253,7 +1310,7 @@ int FindOwningSlotForTargetAddress(uintptr_t targetAddr, HookFuncId fnId, UbiGen
         }
         HMODULE hSlotMod = g_slots[s].hModule.load(std::memory_order_acquire);
         if (hSlotMod != nullptr && hSlotMod == hKnownMod &&
-            g_slots[s].callableOrig[fnId].load(std::memory_order_acquire) != nullptr) {
+            targetAddr != 0 && g_slots[s].callableOrig[fnId].load(std::memory_order_acquire) == reinterpret_cast<void*>(targetAddr)) {
             return s;
         }
     }
@@ -1578,6 +1635,8 @@ void ScanAllLoadedModulesPass() {
     const std::vector<HMODULE> mods = EnumerateProcessModulesDynamic();
     if (mods.empty()) return;
 
+    struct Pins { std::vector<HMODULE> v; ~Pins() { for (HMODULE h : v) FreeLibrary(h); } } pins; // released after the lock
+    pins.v.reserve(mods.size());
     std::vector<ModulePathInfo> ubiTargets;
     std::vector<ModulePathInfo> nonSystemImporters;
     nonSystemImporters.reserve(mods.size());
@@ -1586,6 +1645,10 @@ void ScanAllLoadedModulesPass() {
         if (!hMod || hMod == GetSelfModule()) continue;
         ModulePathInfo info = QueryModulePathUnlocked(hMod);
         if (info.baseNameW.empty()) continue;
+        const bool isUbi = ClassifyUbisoftModuleNameA(info.baseNameUtf8.c_str()).matched;
+        if (!isUbi && IsWindowsSystemDllPathLower(info.lowerFullPathW)) continue;
+        if (!PinModule(hMod, isUbi)) continue;
+        pins.v.push_back(hMod);
 
         const TargetModuleMatch m = ClassifyUbisoftModuleNameA(info.baseNameUtf8.c_str());
         if (m.matched) {
@@ -1597,13 +1660,17 @@ void ScanAllLoadedModulesPass() {
         }
     }
 
+    std::vector<ResolvedExports> resolved;
+    for (const auto& u : ubiTargets) resolved.push_back(ResolveTargetExports(u.hMod, ClassifyUbisoftModuleNameA(u.baseNameUtf8.c_str()).gen));
+
     std::lock_guard<std::mutex> lock(g_hookMtx);
     if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
 
     // 1. Hook all discovered Ubisoft R1/R2 loader & runtime DLLs first (Stage 0 -> Stage 1 -> Stage 2)
-    for (const auto& t : ubiTargets) {
+    for (size_t i = 0; i < ubiTargets.size(); ++i) {
+        const auto& t = ubiTargets[i];
         const TargetModuleMatch m = ClassifyUbisoftModuleNameA(t.baseNameUtf8.c_str());
-        HookUbisoftModuleLocked(t.hMod, m, t.baseNameUtf8.c_str());
+        HookUbisoftModuleLocked(t.hMod, m, t.baseNameUtf8.c_str(), resolved[i]);
     }
     // 2. Patch IAT + Delay-Load across main EXE and all companion DLLs (Stage 3)
     for (const auto& imp : nonSystemImporters) {
@@ -1636,11 +1703,15 @@ void InspectSingleModuleHandle(HMODULE hMod, const wchar_t* optKnownBaseNameW) {
         isSysDll = IsWindowsSystemDllPathLower(info.lowerFullPathW);
     }
 
+    if (!fastMatch.matched && isSysDll) return;
+    if (!PinModule(hMod, fastMatch.matched)) return;
+    struct Pin { HMODULE h; ~Pin() { FreeLibrary(h); } } pin{hMod};
     if (fastMatch.matched) {
+        const ResolvedExports resolved = ResolveTargetExports(hMod, fastMatch.gen);
         {
             std::lock_guard<std::mutex> lock(g_hookMtx);
             if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
-            HookUbisoftModuleLocked(hMod, fastMatch, baseUtf8.c_str());
+            HookUbisoftModuleLocked(hMod, fastMatch, baseUtf8.c_str(), resolved);
         }
         // A Ubisoft R1/R2 module just loaded -> rescan non-system modules so resolved delay-load/IAT slots bind too
         ScanAllLoadedModulesPass();
@@ -1688,12 +1759,13 @@ void HandleModuleUnloaded(uintptr_t base) {
     if (pinned) FreeLibrary(pinned);
 }
 
-void DrainRingBufferInternal() noexcept {
+void DrainRingBufferInternal(bool poolThread = false) noexcept {
     if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
+    if (poolThread && g_loadsInFlight.load(std::memory_order_acquire) > 0) return; // that call drains when it returns
 
     bool sawOverflow = g_ldrRing.ConsumeOverflowFlag();
     LdrNotifyEventItem item{};
-    while (g_ldrRing.TryPop(item)) {
+    while (!(poolThread && g_loadsInFlight.load(std::memory_order_acquire) > 0) && g_ldrRing.TryPop(item)) {
         if (g_hooksShuttingDown.load(std::memory_order_acquire)) return;
         if (item.reason == kLdrDllNotificationReasonLoaded && item.dllBase != nullptr) {
             InspectSingleModuleHandle(static_cast<HMODULE>(item.dllBase), item.baseName);
@@ -1747,11 +1819,11 @@ VOID CALLBACK OnLdrNotifyTpWaitCallback(
     if (g_hooksShuttingDown.load(std::memory_order_acquire)) {
         return;
     }
-    DrainRingBufferInternal();
+    DrainRingBufferInternal(true);
     if (!g_hooksShuttingDown.load(std::memory_order_acquire) && g_hLdrNotifyEvent != nullptr) {
         SetThreadpoolWait(Wait, g_hLdrNotifyEvent, nullptr);
         // Drain once more after re-arming to prevent any lost wakeup window
-        DrainRingBufferInternal();
+        DrainRingBufferInternal(true);
     }
 }
 
@@ -1762,25 +1834,19 @@ HMODULE WINAPI Hook_KernelBase_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFil
     if (!orig) {
         return nullptr;
     }
+    // Nested call from a DllMain (or from our own code): the outer LoadLibraryExW inspects everything when it returns.
+    if (g_hooksShuttingDown.load(std::memory_order_acquire) || g_tlsLoadLibHookDepth > 0) return orig(lpLibFileName, hFile, dwFlags);
+    ScopedLoadLibDepthGuard depthGuard;
+    g_loadsInFlight.fetch_add(1, std::memory_order_acq_rel);
     HMODULE hResult = orig(lpLibFileName, hFile, dwFlags);
-    if (hResult == nullptr ||
-        g_hooksShuttingDown.load(std::memory_order_acquire) ||
-        g_tlsLoadLibHookDepth > 0) {
-        return hResult;
-    }
-
     const DWORD savedLastError = GetLastError();
-    {
-        ScopedLoadLibDepthGuard depthGuard;
-        DrainRingBufferInternal();
-        constexpr DWORD kDataMappingFlags =
-            LOAD_LIBRARY_AS_DATAFILE |
-            LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE |
-            LOAD_LIBRARY_AS_IMAGE_RESOURCE;
-        if ((dwFlags & kDataMappingFlags) == 0 && (reinterpret_cast<uintptr_t>(hResult) & 0xFFFF) == 0) {
-            InspectSingleModuleHandle(hResult, nullptr);
-        }
+    DrainRingBufferInternal();
+    constexpr DWORD kDataMappingFlags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    if (hResult != nullptr && (dwFlags & kDataMappingFlags) == 0 && (reinterpret_cast<uintptr_t>(hResult) & 0xFFFF) == 0) {
+        InspectSingleModuleHandle(hResult, nullptr);
     }
+    g_loadsInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    DrainRingBufferInternal(); // the pool thread may have left an event to us after the drain above
     SetLastError(savedLastError);
     return hResult;
 }
@@ -1886,6 +1952,8 @@ void DrainPendingModuleNotifications() noexcept {
     } catch (...) {}
 }
 
+void MarkHookEngineExiting() noexcept { g_hooksShuttingDown.store(true, std::memory_order_release); }
+
 void ShutdownHookEngineCleanly() noexcept {
     g_hooksShuttingDown.store(true, std::memory_order_release);
 
@@ -1911,8 +1979,8 @@ void ShutdownHookEngineCleanly() noexcept {
     for (auto it = g_appliedPatches.rbegin(); it != g_appliedPatches.rend(); ++it) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(it->address), &mbi, sizeof(mbi)) != sizeof(mbi) ||
-            mbi.State != MEM_COMMIT) {
-            continue;
+            mbi.State != MEM_COMMIT || !IsReadableProtect(mbi.Protect) || PatchBytes(*it) != it->written) {
+            continue; // not ours any more
         }
         if (it->kind == PatchKind::Inline8Bytes) {
             DWORD oldProt = 0;
@@ -1942,7 +2010,7 @@ void ShutdownHookEngineCleanly() noexcept {
             }
         } else if (it->kind == PatchKind::EatRva4Bytes) {
             DWORD oldProt = 0;
-            if (VirtualProtect(reinterpret_cast<LPVOID>(it->address), sizeof(DWORD), PAGE_READWRITE, &oldProt)) {
+            if (VirtualProtect(reinterpret_cast<LPVOID>(it->address), sizeof(DWORD), IsExecutableProtect(mbi.Protect) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE, &oldProt)) {
                 InterlockedExchange(
                     reinterpret_cast<volatile LONG*>(it->address),
                     static_cast<LONG>(it->origU32)

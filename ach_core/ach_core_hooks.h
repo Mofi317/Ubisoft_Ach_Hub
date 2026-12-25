@@ -13,6 +13,9 @@ void DrainPendingModuleNotifications() noexcept;
 
 // Cleanly unhooks and unregisters notifications ONLY on explicit FreeLibrary (lpvReserved == nullptr).
 // Must NEVER be called during process termination (lpvReserved != nullptr).
+// Process exit: makes every hook pass straight through, because global objects are about to be destroyed.
+void MarkHookEngineExiting() noexcept;
+
 void ShutdownHookEngineCleanly() noexcept;
 
 } // namespace ach_core

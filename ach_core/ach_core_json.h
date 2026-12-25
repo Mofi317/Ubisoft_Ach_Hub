@@ -26,6 +26,12 @@ struct Member {
     size_t      valueEnd;
 };
 
+// One array item: [begin, end) in the scanned text.
+struct Span {
+    size_t begin;
+    size_t end;
+};
+
 inline int HexValue(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -133,6 +139,21 @@ public:
         }
     }
 
+    bool Array(std::vector<Span>* items, int depth) {
+        if (!DepthOk(depth) || !Take('[')) return false;
+        SkipWs();
+        if (Take(']')) return true;
+        for (;;) {
+            SkipWs();
+            const size_t begin = p_;
+            if (!Value(depth + 1)) return false;
+            if (items) items->push_back({begin, p_});
+            SkipWs();
+            if (Take(']')) return true;
+            if (!Take(',')) return false;
+        }
+    }
+
 private:
     static constexpr int kMaxDepth = 32;
 
@@ -167,19 +188,6 @@ private:
         return false;
     }
 
-    bool Array(int depth) {
-        if (!DepthOk(depth) || !Take('[')) return false;
-        SkipWs();
-        if (Take(']')) return true;
-        for (;;) {
-            SkipWs();
-            if (!Value(depth + 1)) return false;
-            SkipWs();
-            if (Take(']')) return true;
-            if (!Take(',')) return false;
-        }
-    }
-
     bool Literal(const char* word) {
         const std::string w(word);
         if (s_.compare(p_, w.size(), w) != 0) return false;
@@ -203,7 +211,7 @@ private:
         if (p_ >= s_.size()) return false;
         switch (s_[p_]) {
             case '{': return Object(nullptr, depth);
-            case '[': return Array(depth);
+            case '[': return Array(nullptr, depth);
             case '"': return String();
             case 't': return Literal("true");
             case 'f': return Literal("false");
@@ -300,6 +308,82 @@ inline JsonMergeResult MergeUnlockIntoJson(
     }
     out = text.substr(0, target->valueBegin) + entry + entryEnd + text.substr(target->valueEnd);
     return JsonMergeResult::Merged;
+}
+
+struct GameIds {
+    std::string steamAppId;
+    std::string productId; // the first of the game's "uplay_ids"
+    std::string keyPrefix;
+};
+
+// Finds a game in the text of games_db.json by its EXE name (without folder, any case). If the name is
+// missing there or shared by several games, `productId` decides. Returns false rather than guess: a wrong
+// game would put the player's achievements under another game.
+inline bool FindGameInDb(const std::string& text, const std::string& exeName, const std::string& productId,
+                         GameIds& out) {
+    using json_detail::Member;
+    using json_detail::Scanner;
+    using json_detail::Span;
+
+    const auto fold = [](std::string v) {
+        for (char& c : v) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        }
+        return v;
+    };
+    const auto str = [&text](size_t begin, size_t end) {
+        return (end - begin >= 2 && text[begin] == '"')
+                   ? json_detail::DecodeString(text.substr(begin + 1, end - begin - 2)) : std::string();
+    };
+
+    Scanner root(text, 0);
+    root.SkipWs();
+    std::vector<Member> top;
+    if (!root.Object(&top, 0)) return false;
+    std::vector<Span> games;
+    for (const Member& m : top) {
+        if (json_detail::DecodeString(m.key) != "games") continue;
+        Scanner list(text, m.valueBegin);
+        if (!list.Array(&games, 1)) return false;
+    }
+
+    const std::string wantedExe = fold(exeName);
+    std::vector<GameIds> byExe, byProduct;
+    for (const Span& g : games) {
+        std::vector<Member> fields;
+        Scanner game(text, g.begin);
+        if (!game.Object(&fields, 2)) continue;
+        GameIds ids;
+        std::string exe;
+        bool hasProduct = false;
+        for (const Member& f : fields) {
+            const std::string name = json_detail::DecodeString(f.key);
+            if (name == "exe") {
+                exe = fold(str(f.valueBegin, f.valueEnd));
+                exe.erase(0, exe.find_last_of("\\/") + 1); // npos + 1 is 0
+            } else if (name == "steam_appid") {
+                ids.steamAppId = str(f.valueBegin, f.valueEnd);
+            } else if (name == "key_prefix") {
+                ids.keyPrefix = str(f.valueBegin, f.valueEnd);
+            } else if (name == "uplay_ids") {
+                std::vector<Span> list;
+                Scanner items(text, f.valueBegin);
+                if (!items.Array(&list, 3)) continue;
+                for (const Span& i : list) {
+                    const std::string id = str(i.begin, i.end);
+                    if (ids.productId.empty()) ids.productId = id;
+                    if (!id.empty() && id == productId) hasProduct = true;
+                }
+            }
+        }
+        if (!wantedExe.empty() && exe == wantedExe) byExe.push_back(ids);
+        if (hasProduct) byProduct.push_back(ids);
+    }
+
+    if (byExe.size() == 1) out = byExe.front();
+    else if (byProduct.size() == 1) out = byProduct.front();
+    else return false;
+    return true;
 }
 
 } // namespace ach_core

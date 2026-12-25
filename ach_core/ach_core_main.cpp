@@ -34,6 +34,8 @@ DWORD WINAPI DeferredBootstrapWorkerThread(LPVOID lpParam) {
     if (!g_coreDetaching.load(std::memory_order_acquire)) {
         EnsureCoreBootstrapped();
     }
+    HMODULE forever = nullptr; // threads can be inside our hooks at any time, so the DLL must never leave the process
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&DeferredBootstrapWorkerThread), &forever);
     if (hPinned != nullptr) {
         FreeLibraryAndExitThread(hPinned, 0);
     }
@@ -114,8 +116,8 @@ FnT ResolveSym(HMODULE hMod, const char* name) noexcept {
     return hMod ? reinterpret_cast<FnT>(reinterpret_cast<void*>(GetProcAddress(hMod, name))) : nullptr;
 }
 
-BOOL CALLBACK InitVersionProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID /*Parameter*/, PVOID* /*Context*/) {
-    HMODULE hMod = LoadRealSystemDllSafe(L"version.dll");
+BOOL CALLBACK InitVersionProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID Parameter, PVOID* /*Context*/) {
+    HMODULE hMod = static_cast<HMODULE>(Parameter);
     g_verTable.hMod                        = hMod;
     g_verTable.pGetFileVersionInfoA        = ResolveSym<FnGetFileVersionInfoA>(hMod, "GetFileVersionInfoA");
     g_verTable.pGetFileVersionInfoByHandle = ResolveSym<FnGetFileVersionInfoByHandle>(hMod, "GetFileVersionInfoByHandle");
@@ -139,7 +141,11 @@ BOOL CALLBACK InitVersionProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID /*Paramete
 
 const VersionProxyTable& GetVersionProxy() noexcept {
     EnsureCoreBootstrapped();
-    InitOnceExecuteOnce(&g_versionOnce, &InitVersionProxyCallback, nullptr, nullptr);
+    BOOL pending = FALSE;
+    if (!InitOnceBeginInitialize(&g_versionOnce, INIT_ONCE_CHECK_ONLY, &pending, nullptr)) {
+        // LoadLibrary can wait for the loader lock, so it must not run inside the INIT_ONCE
+        InitOnceExecuteOnce(&g_versionOnce, &InitVersionProxyCallback, LoadRealSystemDllSafe(L"version.dll"), nullptr);
+    }
     return g_verTable;
 }
 
@@ -162,8 +168,8 @@ struct DInput8ProxyTable {
 INIT_ONCE         g_dinput8Once = INIT_ONCE_STATIC_INIT;
 DInput8ProxyTable g_dinput8Table{};
 
-BOOL CALLBACK InitDInput8ProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID /*Parameter*/, PVOID* /*Context*/) {
-    HMODULE hMod = LoadRealSystemDllSafe(L"dinput8.dll");
+BOOL CALLBACK InitDInput8ProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID Parameter, PVOID* /*Context*/) {
+    HMODULE hMod = static_cast<HMODULE>(Parameter);
     g_dinput8Table.hMod                 = hMod;
     g_dinput8Table.pDirectInput8Create  = ResolveSym<FnDirectInput8Create>(hMod, "DirectInput8Create");
     g_dinput8Table.pDllCanUnloadNow     = ResolveSym<FnDllCanUnloadNow>(hMod, "DllCanUnloadNow");
@@ -175,7 +181,11 @@ BOOL CALLBACK InitDInput8ProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID /*Paramete
 
 const DInput8ProxyTable& GetDInput8Proxy() noexcept {
     EnsureCoreBootstrapped();
-    InitOnceExecuteOnce(&g_dinput8Once, &InitDInput8ProxyCallback, nullptr, nullptr);
+    BOOL pending = FALSE;
+    if (!InitOnceBeginInitialize(&g_dinput8Once, INIT_ONCE_CHECK_ONLY, &pending, nullptr)) {
+        // LoadLibrary can wait for the loader lock, so it must not run inside the INIT_ONCE
+        InitOnceExecuteOnce(&g_dinput8Once, &InitDInput8ProxyCallback, LoadRealSystemDllSafe(L"dinput8.dll"), nullptr);
+    }
     return g_dinput8Table;
 }
 
@@ -390,6 +400,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReser
         case DLL_PROCESS_DETACH: {
             ach_core::g_coreDetaching.store(true, std::memory_order_release);
             if (lpvReserved != nullptr) {
+                ach_core::MarkHookEngineExiting();
                 // Process termination (e.g. Far Cry 6 ntdll.dll exit teardown):
                 // Arbitrary threads may be terminated mid-flight. Skip ALL unhooking, FreeLibrary, and heap teardown!
                 return TRUE;

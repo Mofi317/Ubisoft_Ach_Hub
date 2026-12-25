@@ -64,7 +64,8 @@ std::string WideToUtf8(const std::wstring& w) {
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return L"";
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    // MB_ERR_INVALID_CHARS: text that is not UTF-8 must fail here, so that the ANSI code page is tried
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     if (needed <= 0) {
         needed = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
         if (needed <= 0) return L"";
@@ -331,52 +332,12 @@ void TryResolveFromGamesDbLocked() {
         rawJson = ss.str();
         if (!rawJson.empty()) break;
     }
-    if (rawJson.empty() || g_exeNameUtf8.empty()) return;
-
-    // Case-insensitive search for `"exe"` / executable basename inside a game object block
-    std::string needle = g_exeNameUtf8;
-    size_t hit = std::string::npos;
-    for (size_t i = 0; i + needle.size() <= rawJson.size(); ++i) {
-        if (_strnicmp(rawJson.c_str() + i, needle.c_str(), needle.size()) == 0) {
-            const char prev = (i > 0) ? rawJson[i - 1] : '\0';
-            const char next = (i + needle.size() < rawJson.size()) ? rawJson[i + needle.size()] : '\0';
-            if ((prev == '"' || prev == '/' || prev == '\\') && next == '"') {
-                hit = i;
-                break;
-            }
-        }
-    }
-    if (hit == std::string::npos) return;
-
-    // Locate enclosing shallow properties near `hit` ("steam_appid", "key_prefix", "uplay_ids")
-    const size_t windowStart = (hit > 4096) ? (hit - 4096) : 0;
-    const size_t windowEnd = (hit + 4096 < rawJson.size()) ? (hit + 4096) : rawJson.size();
-    const std::string slice = rawJson.substr(windowStart, windowEnd - windowStart);
-
-    auto extractQuotedAfter = [&](const char* fieldKey) -> std::string {
-        const size_t kpos = slice.find(fieldKey);
-        if (kpos == std::string::npos) return "";
-        const size_t colon = slice.find(':', kpos);
-        if (colon == std::string::npos) return "";
-        const size_t q1 = slice.find('"', colon + 1);
-        if (q1 == std::string::npos) return "";
-        const size_t q2 = slice.find('"', q1 + 1);
-        if (q2 == std::string::npos) return "";
-        return slice.substr(q1 + 1, q2 - q1 - 1);
-    };
-
-    if (g_steamAppId.empty()) {
-        std::string appId = extractQuotedAfter("\"steam_appid\"");
-        if (!appId.empty()) g_steamAppId = appId;
-    }
-    if (g_keyPrefix.empty()) {
-        std::string kp = extractQuotedAfter("\"key_prefix\"");
-        if (!kp.empty()) g_keyPrefix = kp;
-    }
-    if (g_configuredProductId.empty()) {
-        std::string uid = extractQuotedAfter("\"uplay_ids\"");
-        if (!uid.empty()) g_configuredProductId = uid;
-    }
+    StripUtf8Bom(rawJson);
+    GameIds ids;
+    if (!FindGameInDb(rawJson, g_exeNameUtf8, g_configuredProductId, ids)) return;
+    if (g_steamAppId.empty()) g_steamAppId = ids.steamAppId;
+    if (g_keyPrefix.empty()) g_keyPrefix = ids.keyPrefix;
+    if (g_configuredProductId.empty()) g_configuredProductId = ids.productId;
 }
 
 // Lock shared with the Hub (`interprocess_dir_lock` in core/atomic_io.py): whoever holds
@@ -1034,8 +995,20 @@ void RecordActionsCompletedImmediate(
                 g_sessionSavedActions.count(actName) == 0 && SaveAttemptAllowedLocked("action:" + actName)) {
                 std::string st;
                 FlushAchievementKeyTargetsLocked(mapIt->second, nowTs, st);
-                NoteSaveResultLocked("action:" + actName, st != "failed");
-                if (st != "failed") g_sessionSavedActions.insert(actName);
+                bool stored = (st != "failed");
+                if (st == "journal_only") {
+                    // No save file is written (WriteGSE=0), so the Hub must learn it from the event journal
+                    std::ostringstream el;
+                    el << "{\"event\":\"achievement_unlock\",\"gen\":\"R1\",\"source_fn\":\"UPLAY_WIN_SetActionsCompleted\""
+                       << ",\"module\":\"" << JsonEscape(modStr)
+                       << "\",\"product_id\":\"" << JsonEscape(prodStr)
+                       << "\",\"steam_appid\":\"" << JsonEscape(g_steamAppId)
+                       << "\",\"api_key\":\"" << JsonEscape(mapIt->second)
+                       << "\",\"status\":\"journal_only\",\"earned_time\":" << nowTs << "}\n";
+                    stored = WriteAppendLineImmediateW(g_eventsJsonlPathW, el.str());
+                }
+                NoteSaveResultLocked("action:" + actName, stored);
+                if (stored) g_sessionSavedActions.insert(actName);
                 WriteDebugLogRaw("ActionMap match: " + actName + " -> " + mapIt->second + " (" + st + ")");
             }
         }

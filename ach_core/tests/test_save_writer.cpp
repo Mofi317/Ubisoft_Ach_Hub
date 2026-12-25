@@ -246,6 +246,61 @@ void TestUnlockIsRetried(const std::wstring& dir) {
     Check(GetCapturedUnlockCount() == 3, "a journaled unlock counts as stored");
     Check(ReadSaveFileW(g_eventsJsonlPathW, text) && Has(text, "\"raw_id\":8") && Has(text, "\"status\":\"failed\""),
           "journal line says that the Hub must save it");
+
+    // No save file at all (WriteGSE=0): the Hub must learn a mapped action from the journal, too.
+    g_customJsonDirW.clear();
+    g_actionMap["JOURNAL"] = "FROM_JOURNAL";
+    const char* journal[] = {"JOURNAL"};
+    for (int i = 0; i < 2; ++i) RecordActionsCompletedImmediate(journal, 1, "test");
+    Check(ReadSaveFileW(g_eventsJsonlPathW, text), "event journal is readable");
+    const size_t at = text.find("\"api_key\":\"FROM_JOURNAL\"");
+    Check(at != std::string::npos && text.find("FROM_JOURNAL", at + 30) == std::string::npos,
+          "a mapped action without a save file is journaled once");
+}
+
+// ach_core.ini saved as ANSI: a folder name that is not UTF-8 is read with the ANSI code page.
+void TestAnsiText() {
+    wchar_t ansi[8] = {0};
+    MultiByteToWideChar(CP_ACP, 0, "a\xE8" "b", -1, ansi, 8);
+    Check(Utf8ToWide("a\xE8" "b") == ansi, "ANSI text falls back to the ANSI code page");
+    Check(Utf8ToWide("a\xC3\xA8" "b") == L"a\u00E8b", "UTF-8 text is read as UTF-8");
+}
+
+// Without ids in ach_core.ini the game is looked up in games_db.json. A neighbouring game must never be
+// taken: the unlocks would be saved under it.
+void TestGameLookup(const std::wstring& dir) {
+    EnsureDirectoriesW(dir);
+    const auto game = [](const char* exe, const char* ids, const char* appId, const char* prefix, int padding) {
+        return std::string("{\"exe\": \"") + exe + "\", \"uplay_ids\": [" + ids + "], \"steam_appid\": \"" + appId +
+               "\", \"key_prefix\": \"" + prefix + "\", \"achievements\": {\"1\": {\"name\": \"" +
+               std::string(static_cast<size_t>(padding), 'x') + "\"}}}";
+    };
+    const std::string db = "\xEF\xBB\xBF{\"schema_version\": 3, \"games\": [" +
+        game("Before.exe", "\"1\"", "100", "Before_", 50) + "," +
+        game("bin/Wanted.exe", "\"2\", \"3\"", "200", "Wanted_", 9000) + "," +
+        game("Shared.exe", "\"4\"", "300", "SharedA_", 50) + "," +
+        game("Shared.exe", "\"5\"", "400", "SharedB_", 50) + "," +
+        game("", "\"6\"", "500", "NoExe_", 50) + "]}";
+    g_gamesDbPathW = dir + L"\\games_db.json";
+    Check(WriteAllTempFileW(g_gamesDbPathW, db), "game list prepared");
+    const auto find = [](const char* exe, const char* product) {
+        g_steamAppId.clear();
+        g_keyPrefix.clear();
+        g_exeNameUtf8 = exe;
+        g_configuredProductId = product;
+        TryResolveFromGamesDbLocked();
+        return g_steamAppId + "|" + g_configuredProductId + "|" + g_keyPrefix;
+    };
+    Check(find("wanted.EXE", "") == "200|2|Wanted_", "the game's own ids are used, not its neighbour's");
+    Check(find("Wanted.exe", "3") == "200|3|Wanted_", "a known product id is kept");
+    Check(find("Shared.exe", "") == "||", "an EXE name shared by two games is not guessed");
+    Check(find("Shared.exe", "5") == "400|5|SharedB_", "the product id decides between games with one EXE name");
+    Check(find("Other.exe", "6") == "500|6|NoExe_", "a game without EXE name is found by its product id");
+    Check(find("Other.exe", "") == "||" && find("", "") == "||", "an unknown game stays unknown");
+    Check(WriteAllTempFileW(g_gamesDbPathW, db.substr(0, db.size() - 3)), "cut-off game list prepared");
+    Check(find("Wanted.exe", "") == "||", "a damaged game list is ignored");
+    g_gamesDbPathW.clear();
+    find("", "");
 }
 
 } // namespace
@@ -270,6 +325,8 @@ int wmain(int argc, wchar_t** argv) {
     TestSecondSignal(std::wstring(argv[1]) + L"\\signal");
     TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
     TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
+    TestGameLookup(std::wstring(argv[1]) + L"\\lookup");
+    TestAnsiText();
     if (g_failures != 0) {
         std::printf("SAVE WRITER TESTS FAILED (%d)\n", g_failures);
         return 1;

@@ -46,6 +46,7 @@ function Invoke-VcBuildBatch {
     $lines = @(
         "@echo off",
         "setlocal",
+        "chcp 65001 >nul",
         # See Invoke-IsolatedVcCmd in build_ach_core.ps1: avoids a harmless vswhere.exe stderr line.
         'set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"',
         "call `"$VcVarsAll`" $VcArch >nul",
@@ -58,7 +59,7 @@ function Invoke-VcBuildBatch {
         $lines += "if errorlevel 1 exit /b %errorlevel%"
     }
     $lines += "exit /b 0"
-    [System.IO.File]::WriteAllLines($cmdPath, $lines, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllLines($cmdPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
     $prevErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
