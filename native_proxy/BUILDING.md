@@ -10,6 +10,7 @@ can compare your SHA-256 with the reference tables below.
 | `native_proxy\build_proxies_msvc.ps1` | MSVC 2022 | R1 proxies only, x86 + x64 (alternative build with version info) |
 | `ach_core\build_ach_core.ps1` | MSVC 2022 | `ach_core32.dll`, `ach_core64.dll` |
 
+The proxies include `ach_core\ach_core_json.h` through `native_proxy\proxy_save.h`, so keep both folders side by side.
 All scripts write to `runtime\proxy\` unless you pass `-OutDir`. DLLs are never committed to Git.
 The two proxy scripts use the same names for the R1 DLLs, so give each its own `-OutDir` if you want both.
 
@@ -54,26 +55,26 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 1,399,296 | `47af8295e4d89122efc3356f828e4c7aa7831e59ccb3465f8bfe5b62d69e65b9` |
-| `uplay_r1_proxy64.dll` | 1,233,920 | `2a5317a50a5788508fdd169a733e1c6aa497594de0208aafa135a63c4dab7ca2` |
-| `uplay_r1_sideload32.dll` | 1,387,520 | `087b8bad177ec777e77c9da9230be8caac1f7c3ce0d32aa9d9d401a2bcae72be` |
-| `uplay_r1_sideload64.dll` | 1,223,680 | `226e64e48e2941edb855ec350126a18b1c1c38e442a67119b55a94231e2c55e6` |
-| `uplay_r2_proxy32.dll` | 1,387,008 | `b3dc29a8285cfa2ce365bbb207984cc6bcd8172c9f7ad1cb5f0129e7e049f841` |
-| `uplay_r2_proxy64.dll` | 1,222,144 | `b559e4dc8afd6371dc837e39b8e01871f3f31aaa9bf25913faa697ffc830a018` |
+| `uplay_r1_proxy32.dll` | 1,394,688 | `82e6a571ac21ed853cc35f2c83b7f51de8082f72e320ad7235568a5c3886023c` |
+| `uplay_r1_proxy64.dll` | 1,235,968 | `8dd42ab665eb5be2df51cb68ecbbc6f56c489912500ddcc96d06bf9e867aaa6f` |
+| `uplay_r1_sideload32.dll` | 1,384,960 | `702594606a17d80a9aa9e2d8b0a2266e6a55f1f2d339f8e0cc35554ddb87d252` |
+| `uplay_r1_sideload64.dll` | 1,227,776 | `d069fd513bac30f309877623d9a3d6a653a924e7dd1e11a882ede8804773b760` |
+| `uplay_r2_proxy32.dll` | 1,402,368 | `83c0d6f3d26b39668f077735864d0880b10dc9b07f8a518f6354af64ac2efcb0` |
+| `uplay_r2_proxy64.dll` | 1,235,456 | `503cd1dcf27c95fb6cac7b8e35a55afb8c2027f38582f74a8833d5525008c761` |
 
 **MSVC R1 proxies:** toolset 14.44.35207.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 322,048 | `eb4cadef2118f699b88c01ca66fdc8d4926672c4fe4b1d8b1236e7b94347508a` |
-| `uplay_r1_proxy64.dll` | 401,408 | `b2083f9579d60a1bd468f5e89a2158835e877621e8ec226125a43bad89fad557` |
+| `uplay_r1_proxy32.dll` | 351,232 | `32d00076745ee5afbab7c3046ad07fcac2fcdaad306e7b3eeddb38d34ea712ef` |
+| `uplay_r1_proxy64.dll` | 432,640 | `7f9816ae708499ad253e143c76ba507571827c1275d76f96bca72f8d715a82df` |
 
 **ach_core:** toolset 14.44.35207.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `ach_core32.dll` | 431,616 | `62e6a0f006cdd4a81122c3e2ff6a2bfc143f1deb776c1323b9a10e9600a09e16` |
-| `ach_core64.dll` | 526,848 | `2415618cd5a9454e5c90aab066c7d456a296077c727703829d5d7246b03aa02e` |
+| `ach_core32.dll` | 444,416 | `088761e769ef041a85af9337f335c74d15b8be3de8b7ebd769206740b9863ac6` |
+| `ach_core64.dll` | 540,160 | `0c8b58bfc11c56d868299d2f87f5e82b20e304f5ef99b56198b438c6920da38c` |
 
 Update these tables whenever native source, `.def` files, flags, or the version resource change.
 
@@ -108,7 +109,7 @@ Both are off by default, and the Hub does not write them. They are for tools tha
 
 | Key | Effect when set to `1` |
 |---|---|
-| `RecordOnlyAccepted` | Saves an unlock only if the original loader accepts the call: R1 returns a nonzero C `bool`, R2 returns `0` or higher. A missing original counts as a refusal. By default every unlock is saved, because some cracks report failure for valid unlocks. |
+| `RecordOnlyAccepted` | Saves an unlock only if the original loader accepts the call: R1 returns a nonzero C `bool` (`UPLAY_ACH_Write` returns `0`), R2 returns `0` or higher. A missing original counts as a refusal. By default every unlock is saved, because some cracks report failure for valid unlocks. |
 | `RawUnmappedIds` | Saves an id that is missing from `[Map]` as its bare number instead of `Achievement_<id>`. `KeyPrefix` still wins when it is set. The Hub treats this key as a sign that Achievement Watcher Next installed the proxy. |
 
 `uplay_ach_debug.log` stops growing at 1 MiB and is started again the next time the game runs. Set

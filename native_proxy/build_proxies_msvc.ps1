@@ -97,6 +97,7 @@ function Invoke-IsolatedVcCmd {
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("@echo off")
     $lines.Add("setlocal")
+    $lines.Add("chcp 65001 >nul") # the batch file is UTF-8: the checkout path may be non-ASCII
     # vcvarsall.bat prints a harmless "'vswhere.exe' is not recognized" line to stderr when the VS Installer
     # folder is not on PATH. Under $ErrorActionPreference = "Stop" + 2>&1, Windows PowerShell 5.1 turns that line
     # into a terminating error, so put the folder on PATH and judge the batch by its exit code only.
@@ -111,7 +112,7 @@ function Invoke-IsolatedVcCmd {
     }
     $lines.Add("exit /b 0")
 
-    [System.IO.File]::WriteAllLines($batchFile, $lines, [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllLines($batchFile, $lines, (New-Object System.Text.UTF8Encoding($false)))
     $prevErrorAction = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"

@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "proxy_save.h"
+
 #ifdef _WIN64
 static const char* kArchName = "x64";
 static const char* kDefaultOrigDll = "uplay_r2_orig64.dll";
@@ -109,7 +111,8 @@ static std::string WideToUtf8(const std::wstring& w) {
 
 static std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return L"";
-    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    // MB_ERR_INVALID_CHARS: text that is not UTF-8 must fail here, so that the ANSI code page is tried
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
     if (needed <= 0) {
         needed = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
         if (needed <= 0) return L"";
@@ -452,9 +455,9 @@ static void InitProxyLocked() {
     g_initialized = true;
 
     std::wstring origPath = g_dllDirW + L"\\" + kDefaultOrigDllW;
-    g_hOrig = GetModuleHandleW(origPath.c_str());
+    GetModuleHandleExW(0, origPath.c_str(), &g_hOrig); // adds the reference that DllMain releases
     if (!g_hOrig) {
-        g_hOrig = GetModuleHandleW(kDefaultOrigDllW);
+        GetModuleHandleExW(0, kDefaultOrigDllW, &g_hOrig);
     }
     if (!g_hOrig) {
         g_hOrig = LoadLibraryW(origPath.c_str());
@@ -487,147 +490,10 @@ static std::wstring GetPublicDocsPathW() {
     return L"C:\\Users\\Public\\Documents";
 }
 
-static bool ReadGoldbergJson(const std::wstring& filePath, std::map<std::string, long long>& result) {
-    result.clear();
-    std::ifstream f(filePath.c_str(), std::ios::binary);
-    if (!f.is_open()) return true;
-
-    std::stringstream ss;
-    ss << f.rdbuf();
-    std::string raw = ss.str();
-    StripUtf8Bom(raw);
-    std::string content = Trim(raw);
-    if (content.empty()) return true;
-    if (content.front() != '{' || content.back() != '}') {
-        return false;
-    }
-
-    size_t pos = 0;
-    while (true) {
-        size_t q1 = content.find('"', pos);
-        if (q1 == std::string::npos) break;
-        size_t q2 = content.find('"', q1 + 1);
-        if (q2 == std::string::npos) break;
-        std::string key = content.substr(q1 + 1, q2 - q1 - 1);
-
-        size_t braceOpen = content.find('{', q2);
-        if (braceOpen == std::string::npos) break;
-        size_t colon = content.find(':', q2);
-        if (colon != std::string::npos && colon < braceOpen) {
-            size_t braceClose = content.find('}', braceOpen);
-            if (braceClose == std::string::npos) break;
-            std::string block = content.substr(braceOpen, braceClose - braceOpen + 1);
-
-            if (block.find("\"earned\"") != std::string::npos && block.find("true") != std::string::npos) {
-                long long ts = static_cast<long long>(std::time(nullptr));
-                size_t et = block.find("\"earned_time\"");
-                if (et != std::string::npos) {
-                    size_t c = block.find(':', et);
-                    if (c != std::string::npos) {
-                        try {
-                            ts = std::stoll(Trim(block.substr(c + 1)));
-                        } catch (...) {}
-                    }
-                }
-                result[key] = ts;
-            }
-            pos = braceClose + 1;
-        } else {
-            pos = q2 + 1;
-        }
-    }
-    return true;
-}
-
-static bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPath) {
-    SetFileAttributesW(srcPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    SetFileAttributesW(dstPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            return true;
-        }
-        DWORD err = GetLastError();
-        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
-            break;
-        }
-        Sleep(static_cast<DWORD>(15 * (attempt + 1)));
-    }
-    return false;
-}
-
-enum class SaveJsonStatus {
-    Wrote,
-    AlreadyEarned,
-    Failed,
-};
-
-static bool AtomicReplaceWithRetryW(const std::wstring& tmpPath, const std::wstring& filePath) {
-    if (AtomicMoveWithRetryW(tmpPath, filePath)) {
-        return true;
-    }
-    if (CopyFileW(tmpPath.c_str(), filePath.c_str(), FALSE)) {
-        DeleteFileW(tmpPath.c_str());
-        return true;
-    }
-    DeleteFileW(tmpPath.c_str());
-    return false;
-}
-
-static SaveJsonStatus SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& achApiName) {
-    if (dir.empty()) return SaveJsonStatus::Failed;
+static proxy_save::Status SaveGoldbergJsonToDirW(const std::wstring& dir, const std::string& achApiName) {
+    if (dir.empty()) return proxy_save::Status::Failed;
     EnsureDirectoriesW(dir);
-    std::wstring filePath = dir + L"\\achievements.json";
-    std::wstring tmpPath = dir + L"\\achievements.json.tmp";
-
-    std::map<std::string, long long> earned;
-    if (!ReadGoldbergJson(filePath, earned)) {
-        long long ts = static_cast<long long>(std::time(nullptr));
-        std::wstring quarantinePath = filePath + L".corrupt-" + std::to_wstring(ts);
-        if (GetFileAttributesW(quarantinePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            quarantinePath += L"-" + std::to_wstring(GetTickCount64());
-        }
-        if (!AtomicMoveWithRetryW(filePath, quarantinePath)) {
-            WriteLog("ERROR: Corrupt achievements.json could not be moved to quarantine (" +
-                     WideToUtf8(quarantinePath) + ", err=" + std::to_string(GetLastError()) +
-                     "); aborted overwrite.");
-            return SaveJsonStatus::Failed;
-        }
-        WriteLog("WARNING: Quarantined corrupt achievements.json to " +
-                 WideToUtf8(quarantinePath) + "; continuing with fresh map.");
-        earned.clear();
-    }
-    if (earned.find(achApiName) != earned.end()) {
-        return SaveJsonStatus::AlreadyEarned;
-    }
-    earned[achApiName] = static_cast<long long>(std::time(nullptr));
-
-    {
-        std::ofstream out(tmpPath.c_str(), std::ios::trunc | std::ios::binary);
-        if (!out.is_open()) return SaveJsonStatus::Failed;
-        out << "{\n";
-        size_t idx = 0;
-        for (const auto& kv : earned) {
-            out << "  \"" << kv.first << "\": {\n";
-            out << "    \"earned\": true,\n";
-            out << "    \"earned_time\": " << kv.second << "\n";
-            out << "  }" << (++idx < earned.size() ? "," : "") << "\n";
-        }
-        out << "}\n";
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            DeleteFileW(tmpPath.c_str());
-            return SaveJsonStatus::Failed;
-        }
-    }
-
-    if (!AtomicReplaceWithRetryW(tmpPath, filePath)) {
-        return SaveJsonStatus::Failed;
-    }
-    if (GetFileAttributesW(filePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return SaveJsonStatus::Failed;
-    }
-    return SaveJsonStatus::Wrote;
+    return proxy_save::Save(dir, achApiName, &WriteLog);
 }
 
 static void SaveCodexIni(const std::string& achApiName) {
@@ -656,11 +522,11 @@ static void SaveCodexIni(const std::string& achApiName) {
     out << "UnlockTime=" << ts << "\n\n";
 }
 
-static void LogSaveJsonOutcome(const char* targetLabel, const std::wstring& dir, const std::string& apiName, SaveJsonStatus st) {
+static void LogSaveJsonOutcome(const char* targetLabel, const std::wstring& dir, const std::string& apiName, proxy_save::Status st) {
     std::string targetFile = WideToUtf8(dir) + "\\achievements.json (" + apiName + ")";
-    if (st == SaveJsonStatus::Wrote) {
+    if (st == proxy_save::Status::Wrote) {
         WriteLog(std::string("Wrote ") + targetLabel + " -> " + targetFile);
-    } else if (st == SaveJsonStatus::AlreadyEarned) {
+    } else if (st == proxy_save::Status::AlreadyEarned) {
         WriteLog(std::string(targetLabel) + " already unlocked -> " + targetFile);
     } else {
         WriteLog(std::string("ERROR: Failed to write ") + targetLabel + " -> " + targetFile);
@@ -668,6 +534,7 @@ static void LogSaveJsonOutcome(const char* targetLabel, const std::wstring& dir,
 }
 
 static void WriteAchievementTargetsLocked(const std::string& apiName) {
+    proxy_save::RetryPending(&WriteLog);
     if (g_steamAppId.empty()) {
         WriteLog("WARNING: SteamAppId is empty in uplay_ach_map.ini! Cannot write achievement: " + apiName);
         return;
@@ -677,16 +544,16 @@ static void WriteAchievementTargetsLocked(const std::string& apiName) {
     std::wstring appDataW = GetAppDataPathW();
     if (g_writeGSE && !appDataW.empty()) {
         std::wstring gseDir = appDataW + L"\\GSE Saves\\" + appIdW;
-        SaveJsonStatus st = SaveGoldbergJsonToDirW(gseDir, apiName);
+        proxy_save::Status st = SaveGoldbergJsonToDirW(gseDir, apiName);
         LogSaveJsonOutcome("GSE Saves", gseDir, apiName, st);
     }
     if (g_writeGoldberg && !appDataW.empty()) {
         std::wstring gbDir = appDataW + L"\\Goldberg SteamEmu Saves\\" + appIdW;
-        SaveJsonStatus st = SaveGoldbergJsonToDirW(gbDir, apiName);
+        proxy_save::Status st = SaveGoldbergJsonToDirW(gbDir, apiName);
         LogSaveJsonOutcome("Goldberg Saves", gbDir, apiName, st);
     }
     if (!g_customJsonDirW.empty()) {
-        SaveJsonStatus st = SaveGoldbergJsonToDirW(g_customJsonDirW, apiName);
+        proxy_save::Status st = SaveGoldbergJsonToDirW(g_customJsonDirW, apiName);
         LogSaveJsonOutcome("Custom JSON", g_customJsonDirW, apiName, st);
     }
     if (g_writeCodex) {
@@ -777,6 +644,7 @@ static __attribute__((noinline)) int __cdecl Internal_UPC_Uninit() {
         std::lock_guard<std::mutex> lock(g_mtx);
         InitProxyLocked();
         WriteLog("UPC_Uninit called.");
+        proxy_save::RetryPending(&WriteLog, true);
         ext = g_extUpcUninit.load(std::memory_order_acquire);
         hOrig = g_hOrig;
     }

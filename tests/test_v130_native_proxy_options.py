@@ -22,12 +22,13 @@ LOG = "uplay_ach_debug.log"
 CAP = 1024 * 1024
 
 # R1 results are a C bool: only the low byte counts, so 0x100 is a refusal and 0x101 is accepted.
+# UPLAY_ACH_Write is different (genuine uplay_r1.dll): 0 = saved, 1 = refused, 2 = no answer.
 # R2 results are a UPC_Result: negative is an error, 0 or a pending request id is accepted.
 MOCK_ORIG = r"""
 #define X extern "C" __declspec(dllexport) int __cdecl
 static int R1(unsigned id) { return id == 2 ? 0 : id == 3 ? 0x100 : id == 4 ? 0x101 : 1; }
 X UPLAY_ACH_EarnAchievement(unsigned id, void*) { return R1(id); }
-X UPLAY_ACH_Write(unsigned id) { return R1(id); }
+X UPLAY_ACH_Write(unsigned id) { return id == 2 ? 1 : id == 3 ? 2 : 0; }
 X UPLAY_WIN_SetActionsCompleted(const char**, unsigned n, void*) { return n == 1 ? 1 : 0; }
 X UPC_AchievementUnlock(void*, unsigned id, void*, void*) { return id == 2 ? -1 : id == 3 ? -5 : id == 4 ? 77 : 0; }
 """
@@ -136,7 +137,7 @@ def _saved(tmp_path: Path) -> Set[str]:
 
 ARCHES = pytest.mark.parametrize("arch", ["32", "64"])
 GENS = pytest.mark.parametrize("gen,call", [("r1", "earn"), ("r1", "write"), ("r2", "upc")])
-RESULTS = {"earn": [1, 0, 0x100, 0x101], "write": [1, 0, 0x100, 0x101], "upc": [0, -1, -5, 77]}
+RESULTS = {"earn": [1, 0, 0x100, 0x101], "write": [0, 1, 2, 0], "upc": [0, -1, -5, 77]}
 
 
 @ARCHES
@@ -218,3 +219,18 @@ def test_r2_log_restarts_when_full(tmp_path: Path, kits, arch: str) -> None:
     _run(game, loader, "upc:1")
     text = (game / LOG).read_text(encoding="utf-8")
     assert len(text) < 8192 and "Key=A_1" in text
+
+
+@ARCHES
+@pytest.mark.parametrize("gen,call", [("r1", "earn"), ("r2", "upc")])
+@pytest.mark.parametrize("encoding", ["utf-8", "mbcs"])
+def test_custom_folder_name_in_an_ansi_ini(tmp_path: Path, kits, gen: str, call: str, arch: str, encoding: str) -> None:
+    game, loader = _setup(tmp_path, kits, gen, arch, "")
+    name = "Succ\u00e8s"
+    if name.encode("mbcs", "replace").decode("mbcs") != name:
+        pytest.skip("the ANSI code page of this PC has no \u00e8")
+    ini = game / "uplay_ach_map.ini"
+    text = ini.read_text(encoding="utf-8").replace(str(tmp_path / "out"), str(tmp_path / name))
+    ini.write_bytes(text.encode(encoding))
+    _run(game, loader, f"{call}:1")
+    assert [p.parent.name for p in tmp_path.rglob("achievements.json")] == [name]
