@@ -66,8 +66,8 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 351,232 | `32d00076745ee5afbab7c3046ad07fcac2fcdaad306e7b3eeddb38d34ea712ef` |
-| `uplay_r1_proxy64.dll` | 432,640 | `7f9816ae708499ad253e143c76ba507571827c1275d76f96bca72f8d715a82df` |
+| `uplay_r1_proxy32.dll` | 351,232 | `ad9357d9cc7f590ffc78a18026736be36e68f1827884692476ca081b705b17af` |
+| `uplay_r1_proxy64.dll` | 432,640 | `e384240fb1340d2a3a1de5ffd4b18933f74a9b5880f1202aeab270020d9401e6` |
 
 **ach_core:** toolset 14.44.35207.
 

@@ -1,0 +1,103 @@
+# Maintainer handoff (v1.3.0)
+
+For the next developer or AI assistant. State: 2026-12-25, branch `feat/wave1-v130`. User documentation is in
+[`README.md`](README.md); every live test is in [`TESTED_GAMES.md`](TESTED_GAMES.md).
+
+## 1. How an unlock travels
+
+1. The game calls its Ubisoft loader (`UPLAY_ACH_EarnAchievement`, `UPLAY_ACH_Write`, `UPC_AchievementUnlock`, ...).
+2. One capture engine sees the call:
+
+   | Engine | Source | How it gets in | Toolchain |
+   |---|---|---|---|
+   | `ach_core` (default) | `ach_core/` | Extra DLL: `version.dll`, `dinput8.dll`, or `ach_core.asi`; hooks the loader in memory | MSVC |
+   | Light Proxy R1 / R2 | `native_proxy/uplay_r*_proxy.cpp` | Replaces the loader, forwards to the renamed original | MinGW |
+   | Side-load | `native_proxy/uplay_r1_sideload.cpp` | `version.dll` that patches imports; for ALI213 loaders | MinGW |
+   | LumaPlay, RUNE, `.spool`, others | `adapters/` | The Hub reads what another tool wrote | Python |
+
+3. The engine writes `%APPDATA%\GSE Saves\<SteamAppId>\achievements.json`. Achievement Watcher Next watches that folder.
+4. `ach_core` also appends to `ach_core_events.jsonl` beside itself. `adapters/ach_core_events.py` reads it as a backup.
+
+## 2. Where things are
+
+| Task | File |
+|---|---|
+| Which setup Quick Play picks | `core/proxy_deployer.py`: `resolve_quick_play_plan` |
+| Install, rollback, deployment records | `core/proxy_deployer.py`, `core/file_deployer.py`, `adapters/lumaplay.py` |
+| Writing achievements from Python | `core/gse_writer.py` |
+| Raw id to achievement name | `core/mapper.py`, `games_db.json`, `mappings/` |
+| Hooks, module loading, process exit | `ach_core/ach_core_hooks.cpp`, `ach_core/ach_core_main.cpp` |
+| Saving and journal in `ach_core` | `ach_core/ach_core_persistence.cpp`, `ach_core/ach_core_json.h` |
+| Saving in the proxies | `native_proxy/proxy_save.h` (uses `ach_core_json.h`) |
+| Window and buttons | `main.py` |
+
+## 3. Rules that must not be broken
+
+Each of these was a real bug or a decision after a live test.
+
+**Saving**
+- Never replace an `achievements.json` that could not be read. "Cannot open" is not "empty".
+- Change only the new unlock. Keep names, progress, locked entries, and unknown fields.
+- Every writer takes `.ach_write.lock` in the game's save folder first.
+- Do not add fields to `achievements.json`; other programs read it. Relock times are in the Hub's own `relock_times.json`.
+- A damaged file stays in place for `ach_core` and the Hub. Light Proxy moves it to `.corrupt-<time>`; that is intended.
+- Achievement Watcher Next ignores a change that it handles more than 1000 ms after the file time. That is why
+  `ach_core` renews the file time once after about 2 seconds.
+- The game thread must not wait for the disk. The flush runs in the background.
+
+**Hooks**
+- Never call the Windows loader (`GetProcAddress` on a forwarded export, `LoadLibrary`) while `g_hookMtx` is held.
+- Hook a Ubisoft module only after its `DllMain` has finished. Packed loaders contain no real code before that.
+- `ach_core` stays loaded until the process ends. At exit the hooks only pass calls through; nothing is torn down.
+- If an import was already redirected by a crack, call the crack's function, not the real loader.
+
+**Setup**
+- Refuse games with Easy Anti-Cheat or BattlEye in every setup path.
+- Setups in one game are stacked: the older record is kept in `entry["previous"]`. Rollback undoes the newest first.
+- A dry run changes nothing, including the rollback record.
+- Keep the user's INI edits and save the previous file in `ini_history`.
+
+**Facts worth knowing**
+- `UPLAY_ACH_Write` returns `0` for success, `1` for refused, `2` for no answer. `UPLAY_ACH_EarnAchievement` returns a C `bool`.
+- The proxies in the Public package are the MinGW builds. The MSVC R1 proxies are an alternative with version info and use
+  the same file names, so the last build script that ran decides what is in `runtime/proxy`.
+
+## 4. Build and test
+
+[`native_proxy/BUILDING.md`](native_proxy/BUILDING.md) has the toolchains and the reference hashes. Order for a full check:
+
+```powershell
+.\native_proxy\build_proxies.ps1
+.\ach_core\tests\build_and_run_harness.ps1      # builds ach_core into runtime\proxy and runs its native tests
+$env:REQUIRE_NATIVE_TESTS = "1"                 # with mingw32\bin and ucrt64\bin on PATH
+python -m pytest -q
+```
+
+- Builds are reproducible. A different hash means different source, flags, or compiler. Update the tables in `BUILDING.md`.
+- `test_save_writer.exe` in the harness fails above 20 ms median save time. Measure on an idle PC.
+- A fix needs a test that fails without it. `tests/test_v130_bug_hunt.py` shows how to drive the real button handlers without a window.
+
+**Live test:** close the game and back up its files. Remove the entry from `achievements.json`, remove `ach_core_events.jsonl`
+beside the DLL, and remove `steam_cache\data\<SteamAppId>.db` of Achievement Watcher Next. Then restart Achievement Watcher Next.
+Without the last two steps it still counts the achievement as known and shows nothing. Afterwards compare `uplay_ach_debug.log`,
+the journal, the save file, and the `notification.log` of Achievement Watcher Next.
+
+## 5. Release checklist
+
+1. Version: `core/version.py`, `version_info.txt`, `native_proxy/proxy_version.rc`, `README.md`, `build_exe.ps1`, `Ubisoft_Ach_Hub.spec`, `CHANGELOG.md`.
+2. Rebuild the DLLs, update `BUILDING.md`, and run the full check above.
+3. `.\build_exe.ps1 -Mode public`, then start the EXE once from an extracted ZIP.
+4. The CI job "Public Release Build Smoke Test" runs only for tags, the `beta` branch, and manual runs. Run it before publishing.
+5. Merge into `main`, tag `v1.3.0`, and publish the ZIP with `SHA256SUMS.txt`.
+
+## 6. Open points
+
+- **R2 with `ach_core`** has native tests but no live test. Scott Pilgrim vs. The World is the smallest candidate; the Light R2 Proxy already works there.
+- **Watch_Dogs and Splinter Cell: Blacklist** are recorded as partial with older builds. Test them again.
+- The 8 games added in 1.3.0 are not live-tested.
+- An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.
+- If the application folder is read-only, the Hub keeps its first copy of `games_db.json` after an update. Merging the shipped
+  file was rejected, because it would bring back games that the user removed.
+- The Hub reports a damaged `achievements.json` but has no button to repair it.
+- Unlocks are flushed to disk a moment after the save. A power failure in that moment can lose the newest one.
+- `ach_core_version.rc` has its own version number (2.0.0.0), independent of the Hub.

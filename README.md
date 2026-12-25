@@ -1,4 +1,4 @@
-# Universal Ubisoft Achievements Hub (v1.2.0)
+# Universal Ubisoft Achievements Hub (v1.3.0)
 
 > Modern dark-mode Windows utility for **Offline / Legacy Uplay R1 & R2 Achievement Tracking**, static PE diagnostics, and non-destructive **Local JSON mirroring to Achievement Watcher** across **Orbit**, **Uplay R1**, **Ubisoft Connect R1**, and **Uplay / Ubisoft Connect R2** titles (`x86` & `x64`).
 
@@ -17,6 +17,10 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs �
 ## Key Features
 
 - **1-Click `Quick Play` Workflow:** Pick any game folder (root, `bin\`, `bin_plus\`, or `src\SYSTEM\`), click **Auto-Detect**, and click **Setup & Play Now (Auto)**.
+- **`ach_core` Universal Capture Engine (`ach_core/`, new in 1.3.0):**
+  - One DLL for Uplay R1 and R2 (`x86` & `x64`) that sits beside the game as `version.dll`, `dinput8.dll`, or `ach_core.asi`. The game's Ubisoft loader is not renamed or replaced.
+  - Saves each unlock to `GSE Saves` itself, so achievements and notifications do not need the Hub to be running. The Hub reads the same unlocks from an event journal as a backup.
+  - Quick Play uses it by default. Light Proxy, Side-load, and LumaPlay are still available, and **Capture Engine** in the settings changes the default.
 - **Pure-Python PE32 / PE32+ Diagnostics (`core/pe_detector.py`):**
   - Detects architecture (`x86` / `x64`), static & delay imports, companion engine DLLs (`FC64.dll`, `FC3_d3d11.dll`, etc.), and protected/packed modules.
   - Performs **Non-standard / Modified PE section inspection**, Ubisoft Authenticode signature verification, and forwarded-proxy detection on existing loader DLLs.
@@ -27,13 +31,14 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs �
 - **LumaPlay Registry Bridge Integration (`adapters/lumaplay.py`):**
   - Clean loader selection (`2011` / `2013` / `2018` / `x64` + 100% export coverage verification), `UbiAPI.dll` Authenticode checks, automatic `LumaPlay.ini` generation, event-driven Win32 Registry live watching, and `LumaPlay.log` `UplayGameID` mismatch detection.
 - **Safe Deployment & 1-Click Rollback (`core/file_deployer.py`):**
-  - Every file write uses atomic replacement, SHA-256 hash verification, persistent manifests, antivirus quarantine detection (`WinError 225` / `Errno 22`), and 1-click full rollback.
+  - Every file write uses atomic replacement, SHA-256 hash verification, persistent manifests, antivirus quarantine detection (`WinError 225` / `Errno 22`), and 1-click full rollback. Several setups in one game are undone one at a time, newest first.
+  - Games with Easy Anti-Cheat or BattlEye are refused.
   - Built-in UAC elevation fallback (`ShellExecuteW("runas")`) for titles requiring Administrator privileges (`WinError 740`).
 - **Built-in Catalog & Keyless Steam Schema Fetcher:**
   - Ships with **35 pre-configured Ubisoft titles** (1,700+ Steam achievement schemas) plus 1-click **+ Fetch Game from Steam** (no Steam API key required).
 - **Local JSON Mirroring & Persistent Diagnostics (`core/app_logger.py`):**
   - Atomic writes to `GSE Saves` with optional **Local JSON mirroring to Achievement Watcher** (`Goldberg SteamEmu Saves`) for full compatibility with both Achievement Watcher Next and 1.6.8.
-  - **Check Game Log** inside `Quick Play` parses both `uplay_ach_debug.log` (Light Proxy) and `LumaPlay.log` in one click.
+  - **Check Game Log** inside `Quick Play` parses both `uplay_ach_debug.log` (`ach_core` and Light Proxy) and `LumaPlay.log` in one click.
   - Persistent rotating app log at **`logs/ubisoft_ach_hub.log`** with main-thread, worker-thread, and Tkinter crash hooks.
 
 ---
@@ -49,6 +54,10 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs �
 | **Uplay R1 (2013 Multi-Hop Loader)** | `x86` (32-bit) | Light R1 Proxy (`Quick Play`) | Rayman Legends (2021 build) |
 | **Uplay R1 (Protected Engine DLL)** | `x64` (64-bit) | Light R1 Proxy (`Quick Play`) | Far Cry 4 |
 | **Uplay / Ubisoft Connect R2 (`upc_r2`)** | `x64` (64-bit) | Light R2 Proxy (`Quick Play`) | Scott Pilgrim vs. The World CE |
+| **Uplay R1, Orbit era** | `x86` (32-bit) | `ach_core` | Far Cry 3 |
+| **Uplay R1** | `x64` (64-bit) | `ach_core` | Far Cry Primal, Assassin's Creed Rogue |
+
+`ach_core` has no live test with an R2 game yet; the Light R2 Proxy does. See [`TESTED_GAMES.md`](TESTED_GAMES.md) for every test, including the partial ones.
 
 **OS Requirements:** Windows 10 / Windows 11 (64-bit). Compatible with **Achievement Watcher Next** (native `GSE Saves` monitoring) and **Achievement Watcher 1.6.8** (enable *Also Mirror Goldberg Saves*).
 
@@ -77,7 +86,7 @@ If an R2 game launches but never records anything, use **Export Bug Report** and
 ## Quick Start
 
 ### Option A — Standalone Portable Release ZIP (Recommended)
-1. Download the release `.zip` archive (`Ubisoft_Ach_Hub_v1.2.0_Public.zip` from GitHub Releases) and **extract the entire folder** anywhere writable (for example `C:\Tools\Ubisoft_Ach_Hub`).
+1. Download the release `.zip` archive (`Ubisoft_Ach_Hub_v1.3.0_Public.zip` from GitHub Releases) and **extract the entire folder** anywhere writable (for example `C:\Tools\Ubisoft_Ach_Hub`).
 2. Double-click **`Ubisoft_Ach_Hub.exe`** (no Python installation required; launches immediately with no temporary extraction). `games_db.json`, `runtime\`, and `logs\ubisoft_ach_hub.log` all reside directly beside `Ubisoft_Ach_Hub.exe`.
 3. In the **Quick Play** tab:
    - Click **Browse Folder** (select the game root or `bin\` folder) and click **Auto-Detect**.
@@ -86,7 +95,7 @@ If an R2 game launches but never records anything, use **Export Bug Report** and
 
 > **Verify archive integrity:** Compare the downloaded `.zip` against `SHA256SUMS.txt` using PowerShell:
 > ```powershell
-> Get-FileHash .\Ubisoft_Ach_Hub_v1.2.0_*.zip -Algorithm SHA256
+> Get-FileHash .\Ubisoft_Ach_Hub_v1.3.0_*.zip -Algorithm SHA256
 > ```
 
 ### Option B — Run from Source
@@ -103,10 +112,10 @@ See [`native_proxy/BUILDING.md`](native_proxy/BUILDING.md) for the toolchains, e
 ```powershell
 pip install pyinstaller
 
-# Full local build (bundles local runtime/ assets beside the EXE) -> dist\Ubisoft_Ach_Hub_v1.2.0_Full_AIO.zip
+# Full local build (bundles local runtime/ assets beside the EXE) -> dist\Ubisoft_Ach_Hub_v1.3.0_Full_AIO.zip
 .\build_exe.ps1
 
-# Clean open-source Public Release ZIP (for GitHub Releases; excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.2.0_Public.zip
+# Clean open-source Public Release ZIP (for GitHub Releases; excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.3.0_Public.zip
 .\build_exe.ps1 -Mode public
 
 # Build both ZIP packages + regenerate dist\SHA256SUMS.txt
@@ -123,7 +132,7 @@ Every session records full environment info, deployment actions, and any unhandl
 | Symptom | Where to Check | Fix |
 |---|---|---|
 | **Setup fails with `WinError 225` / `Errno 22` / antivirus block** | `logs/ubisoft_ach_hub.log` | Windows Defender or AV quarantined a copied DLL (`uplay_r1_orig*.dll` or proxy). Add an exclusion for your game folder and click **Setup & Play Now (Auto)** again. |
-| **Game won't unlock achievements after setup** | Click **Check Game Log** in `Quick Play` (`uplay_ach_debug.log` or `LumaPlay.log`) | Confirm the proxy initialized (`INIT`) and received unlock calls (`UNLOCK`). If `LumaPlay.log` shows a different `UplayGameID`, update the game's Uplay ID in the schema editor. |
+| **Game won't unlock achievements after setup** | Click **Check Game Log** in `Quick Play` (`uplay_ach_debug.log` or `LumaPlay.log`) | Confirm that `ach_core` or the proxy was loaded and received unlock calls. If `LumaPlay.log` shows a different `UplayGameID`, update the game's Uplay ID in the schema editor. |
 | **Achievement saved in JSON, but no desktop popup toast** | `Quick Play` progress bar + `GSE Saves\<AppId>\achievements.json` | Exclusive Fullscreen suppresses Windows toasts — switch the game to **Borderless Windowed** mode. If using Achievement Watcher 1.6.8, enable *Also Mirror Goldberg Saves*. |
 | **Game requires Administrator rights (`WinError 740`)** | `logs/ubisoft_ach_hub.log` | Handled automatically via UAC prompt (`runas`); accept the elevation dialog when launching. |
 | **Want to revert a game folder to its original state** | **Rollback Last Setup** button (`Quick Play` / `Bridge & Diagnostics`) | Restores exact SHA-256 verified backups recorded in `deploy_backups/`. |
@@ -145,24 +154,31 @@ Ubisoft_Ach_Hub/
 ├── main.py                  # Modern CustomTkinter Dark-Mode GUI (5 tabs)
 ├── games_db.json            # Built-in Ubisoft catalog & Steam achievement schemas
 ├── assets/app_icon.ico      # Multi-resolution application icon (16–256 px)
-├── version_info.txt         # Windows PE FileVersion / ProductVersion metadata (1.2.0.0)
+├── version_info.txt         # Windows PE FileVersion / ProductVersion metadata (1.3.0.0)
 ├── core/
 │   ├── app_logger.py        # Rotating persistent logger & global crash hooks
 │   ├── detector.py          # Game folder matcher & Game Doctor diagnostics
 │   ├── pe_detector.py       # Pure-Python PE32/PE32+ import, export & modified-section inspector
-│   ├── proxy_deployer.py    # Universal R1 & R2 Light Proxy deployer + log parser
+│   ├── proxy_deployer.py    # ach_core, Light Proxy & Side-load deployer, rollback records, log parser
 │   ├── file_deployer.py     # Atomic deploy, SHA-256 verify, backup & rollback
 │   ├── gse_writer.py        # Atomic GSE Saves & Achievement Watcher JSON mirror writer
 │   ├── schema_fetcher.py    # Keyless Steam SSR / Web API / Ubisoft cache fetcher
 │   ├── runtime_paths.py     # Script & PyInstaller frozen path resolution
 │   └── ...                  # ini_manager, dll_manager, save_vault, tray_service
 ├── adapters/                # Offline / Legacy R1 & R2 achievement telemetry adapters
+├── ach_core/                # C++ source & native tests of the ach_core capture engine
 ├── native_proxy/            # C++ source & .def files for R1/R2 proxies & dynamic loader
 ├── runtime/                 # User-supplied / compiled DLLs (excluded from Git via .gitignore)
 ├── tests/                   # Unit & integration test suite (pytest)
 ├── Ubisoft_Ach_Hub.spec     # PyInstaller --onedir build specification (full / public)
 └── build_exe.ps1            # One-command pytest + --onedir ZIP packager + SHA256SUMS generator
 ```
+
+---
+
+## For Maintainers
+
+[`HANDOFF.md`](HANDOFF.md) explains the design rules, the open points, and how to test and release.
 
 ---
 

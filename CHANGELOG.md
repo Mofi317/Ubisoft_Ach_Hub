@@ -2,9 +2,14 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-25
 
 ### Added
+- **`ach_core`, a new capture engine:** one DLL for Uplay R1 and R2 (x86 and x64) that sits beside the game as `version.dll`, `dinput8.dll`, or `ach_core.asi`. The game's Ubisoft loader is not renamed or replaced. Quick Play uses it by default.
+  - It saves each unlock to `GSE Saves` itself, so notifications do not depend on the Hub. The Hub reads the same unlocks from an event journal as a backup.
+  - It changes only the new unlock in `achievements.json`, never overwrites a file that it cannot read, and leaves a damaged file in place.
+  - About 2 seconds after an unlock it renews the time of the file once. Achievement Watcher Next ignores a change that it notices more than a second late, so slow PCs get a second chance.
+  - Live-tested in Far Cry 3 (x86), Far Cry Primal, and Assassin's Creed Rogue (x64). It has no live test with an R2 game yet.
 - **AW Next achievement-proxy detection:** the Hub recognises a proxy installed by Achievement Watcher Next and asks before setting up the same game, instead of only recognising AW Next's older Uplay fix.
 - **R2 diagnostics in the bug report:** `R2_TICKET_EMPTY`, `R2_INI_SHADOWED`, and `R2_ACHSAVEPATH_UNSUPPORTED` explain common reasons an R2 game records nothing. Read-only; `Ticket` values are never exported or written.
 - **Proxy options for other tools:** `RecordOnlyAccepted` and `RawUnmappedIds` in `uplay_ach_map.ini`, both off by default. Based on shirow's changes in Achievement Watcher Next.
@@ -17,32 +22,15 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **Light Proxy and side-load could erase achievements:** when another program had `achievements.json` open, they started an empty file. Every unlock also dropped names, descriptions, and progress. They now change only the new unlock, use the shared save lock, and try a failed save again.
 - **RUNE and official Ubisoft Connect live watching** never recorded an unlock while the game was running. Only a sync after the game did.
 - **Quick Play could use the wrong game's profile:** if the folder does not match the selected game, the Hub now asks first instead of saving unlocks for the other game.
-- **Relocked achievements stay locked:** `Relock ID` and `Reset Game Unlocks` were undone at the next sync, because the Hub read the old event journal again.
-- **Freeze or crash while a game loads:** `ach_core` could hang on a loader that forwards to another DLL, or crash with a packed loader, when the game loads it after the start. It also stays loaded until the game closes and no longer bypasses a crack that redirects Uplay calls.
-- **Wrong game without IDs in `ach_core.ini`:** `ach_core` could take a neighbouring entry of `games_db.json` and save the unlocks for another game.
-- **One unlock, one achievement:** the Hub follows an edited `[Map]` line and the key that `ach_core` already saved. Overrides from `mappings` are written to new `ach_core.ini` files, and events of another game in a nearby folder are skipped.
+- **Anti-cheat games are refused:** Quick Play and every setup button now stop when Easy Anti-Cheat or BattlEye is found.
+- **Your INI edits are kept:** reinstalling no longer resets `uplay_ach_map.ini`, and the previous file is saved in the `ini_history` backup folder. `ach_core.ini` works the same way.
 - **Editors:** the JSON editor saves into the game it was loaded from and refuses if the file has changed since. The INI editor keeps Arabic and accented letters.
-- **`RecordOnlyAccepted` with `UPLAY_ACH_Write`:** this call reports success as `0`, so the option worked the wrong way round.
-- **Smaller fixes:** Auto-Watch sees the DX11 EXE of Far Cry 3 and Blood Dragon, the optional log file applies only to the selected game, a damaged `games_db.json` no longer stops the Hub from starting, fetching a known game from Steam keeps its Uplay IDs and EXE, settings survive a briefly locked file, and `build_exe.ps1` refuses to delete a `dist` folder that holds user data.
-- **Anti-cheat games are refused:** Quick Play and every setup button (`ach_core`, Light Proxy, LumaPlay) now stop when Easy Anti-Cheat or BattlEye is found. Before, only the compatibility check reported it.
-- **Old `ach_core` builds showed READY:** Quick Play now shows UPDATE AVAILABLE and updates the game before starting it.
-- **Your INI edits are kept:** reinstalling or updating no longer overwrites changes in `ach_core.ini` or `uplay_ach_map.ini`, and the previous file is saved in the `ini_history` backup folder.
-- **Unlocks are retried:** if `ach_core` can write neither `achievements.json` nor its event journal, it tries again when the game repeats the unlock instead of ignoring it.
-- **A damaged `achievements.json` stays in place:** `ach_core` used to move it away and start an empty one, so earlier achievements disappeared from Achievement Watcher. It now keeps one copy and leaves the file alone, like the Hub. New unlocks wait in the event journal until the file is repaired.
 - **Endless `.corrupt-*` copies:** the Hub made a new copy of a damaged file every second while watching a game.
-- **Escaped names in `achievements.json`:** `ach_core` now treats `\u0041` and `A` as the same name and no longer adds the achievement twice.
-- **Achievements could be erased by `ach_core`:** when `WriteGSE=1` and another program had `achievements.json` open, the DLL treated the file as empty and overwrote it. It also dropped names and descriptions. It now changes only the new unlock and never overwrites a file it cannot read.
-- **Lost `ach_core` unlocks:** the Hub now finds the event file when the game EXE is up to four folders below the selected folder. Splinter Cell: Blacklist (`src\SYSTEM`) showed READY, but its unlocks were not saved when the main game folder was selected.
 - **Missing proxy exports:** added 6 Uplay R1 and 10 Uplay R2 forwarders. A game importing one of them could not start with the proxy installed. Found by shirow (Achievement Watcher Next).
-- **MSVC build scripts** no longer stop on a harmless `vswhere.exe` message when run from a normal PowerShell window.
+- **Smaller fixes:** Auto-Watch sees the DX11 EXE of Far Cry 3 and Blood Dragon, the optional log file applies only to the selected game, a damaged `games_db.json` no longer stops the Hub from starting, fetching a known game from Steam keeps its Uplay IDs and EXE, settings survive a briefly locked file, and `build_exe.ps1` refuses to delete a `dist` folder that holds user data.
 - **Game data:** added Uplay IDs `3088` and `4502` for South Park: The Fractured But Whole, and corrected one Assassin's Creed IV achievement title.
 
-- **Unlocks after a Ubisoft DLL reload:** if a game unloads a Uplay DLL and loads it again, `ach_core` hooks it again. Before, later unlocks through that DLL could be missed.
-
 ### Changed
-- **Shorter pause at an unlock:** `ach_core` no longer makes the game wait while the disk confirms the save. That now happens in the background, so only a power failure or Windows crash within a moment of the unlock could affect the file.
-- **Fewer late notifications on slow PCs:** about 2 seconds after saving an unlock, `ach_core` renews the time of `achievements.json` once. Achievement Watcher Next ignores a change that it notices more than a second late, so it now gets a second chance. The content does not change.
-- **`ach_core` saves unlocks itself:** new installs use `WriteGSE=1`, so notifications no longer depend on the Hub. The Hub stays as a backup, and both use a shared lock. Updating `ach_core` in a game switches it over.
 - **Debug log limit:** the R1/R2 proxy and side-load log stops at 1 MiB and restarts with the next game session.
 - **Reproducible native builds:** the same source and toolchain version now give byte-identical DLLs from any folder.
 

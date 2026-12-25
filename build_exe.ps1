@@ -1,7 +1,7 @@
 # Build `--onedir` standalone release package(s) via PyInstaller and zip into dist/
 # Usage:
-#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Full_AIO.zip)
-#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.2.0_Public.zip)
+#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.3.0_Full_AIO.zip)
+#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.3.0_Public.zip)
 #   .\build_exe.ps1 -Mode both     -> builds both Full AIO and Public ZIPs + dist\SHA256SUMS.txt
 param(
     [ValidateSet("full", "public", "both")]
@@ -169,7 +169,7 @@ Quick Start (3 Steps):
 3. Play & unlock achievements! Click "Check Game Log" to verify unlocks, or "Rollback Last Setup" to restore original files anytime.
 
 Note:
-This Public build ships with our open-source Universal Light R1 & R2 Proxies and version.dll Side-load IAT Hook (works out of the box on Orbit, R1, ALI213 & R2 titles).
+This Public build ships with ach_core, our open-source Light R1 & R2 Proxies and the version.dll Side-load IAT Hook. Quick Play picks ach_core first; it adds one DLL and leaves the game's Ubisoft loader untouched.
 Optional LumaPlay / signed Ubisoft loaders can be placed inside runtime\ (see runtime\README.md).
 If Windows Defender flags a proxy DLL, add an exclusion for this folder and your game folder.
 For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
