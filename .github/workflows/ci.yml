@@ -144,13 +144,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download the tested package
+      - name: Download the package
         uses: actions/download-artifact@v4
         with:
           name: Ubisoft_Ach_Hub_Public_Smoke
           path: package
 
       # Only a draft: nobody else sees it until the owner opens the release page and clicks "Publish release".
+      # The ZIP is attached only if its DLLs are the live-tested ones; newer compilers on GitHub make other DLLs.
       - name: Prepare the draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -101,14 +101,20 @@ the journal, the save file, and the `notification.log` of Achievement Watcher Ne
    `python tools/release_notes.py vx.y.z notes.md` shows the result.
 3. Rebuild the DLLs, update `BUILDING.md`, and run the full check above. Test the final DLLs in a real game.
 4. Push to `beta`. This runs the CI job "Public Release Build Smoke Test", which feature branches skip.
-5. Merge into `main` and push the tag `vx.y.z`. CI builds and tests the package again and prepares a **draft** release with the
-   ZIP and `SHA256SUMS.txt` (`tools/draft_release.sh`). A draft that exists already is replaced, also after the tag was moved or
-   an upload failed, so write the text in `CHANGELOG.md` and not in the draft. A published release is never changed: then the
-   job fails unless the files are the same.
-6. Open the draft on the Releases page, download the ZIP from it, start the EXE once, and click **Publish release**.
+5. Build the package with `.\build_exe.ps1 -Mode public` (MinGW R1 proxies in `runtime\proxy`), start the EXE once from the
+   extracted ZIP, and run `python tools/check_package.py dist\Ubisoft_Ach_Hub_vx.y.z_Public.zip`. It must say that all DLLs are
+   the tested ones. **This ZIP is the one that gets published.**
+6. Merge into `main` and push the tag `vx.y.z`. CI builds and tests everything again and prepares a **draft** release with the
+   text from `CHANGELOG.md` (`tools/draft_release.sh`).
+7. Open the draft on the Releases page. If it has no files, add the ZIP and `SHA256SUMS.txt` from step 5. Compare the SHA-256 that
+   GitHub shows, and click **Publish release**. Then download the public ZIP and compare it again.
 
-The draft step was added after v1.3.0, so v1.3.1 is the first release that uses it. If it fails, build the ZIP with
-`.\build_exe.ps1 -Mode public` (MinGW R1 proxies in `runtime\proxy`) and upload it by hand.
+**Why the draft usually has no files:** the compilers on GitHub are often newer than ours and make other DLLs from the same
+source. They pass the native tests, but nobody has used them in a game. For v1.3.1 the draft held such a ZIP, and it was replaced
+by hand before publishing. Now the ZIP from CI is attached only if its 8 DLLs match the tables in `native_proxy/BUILDING.md`.
+
+If the job of a tag runs again, it replaces the draft, but it never replaces a draft with files by one without. If the tag was
+moved, delete the draft first. A published release is never changed: then the job fails unless the files are the same.
 
 ## 6. Open points
 
