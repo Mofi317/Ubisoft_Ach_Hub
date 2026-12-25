@@ -264,7 +264,7 @@ class UbisoftSpoolAdapter(BaseAdapter):
                 continue
 
             if use_dedup and self.stability_check:
-                if not wait_for_file_stable(spool_path, interval_sec=0.05, timeout_sec=0.5):
+                if not wait_for_file_stable(spool_path, interval_ms=50, max_wait_ms=500):
                     continue
 
             try:
@@ -299,13 +299,18 @@ class UbisoftSpoolAdapter(BaseAdapter):
                 if not api_key:
                     continue
                 name, desc = get_achievement_metadata(raw_id, game)
-                res = writer.record_unlock(
+                res = self._safe_record_unlock(
+                    writer,
                     steam_appid=steam_appid,
                     api_key=api_key,
                     earned_time=rec.earned_time if rec.earned_time > 0 else None,
                     display_name=name,
                     description=desc,
                 )
+                if res is None:
+                    self._seen.discard(dedup_key)
+                    self._fingerprints.pop(spool_path, None)
+                    continue
                 results.append(res)
                 if res.status in ("written", "dry_run"):
                     self.log(

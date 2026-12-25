@@ -664,6 +664,9 @@ def export_diagnostic_bundle(
     goldberg_saves_root: Optional[Path | str] = None,
     last_session_duration_sec: Optional[float] = None,
     ubisoft_config_paths: Optional[Sequence[Path]] = None,
+    luma_ready: bool = False,
+    capture_engine: str = "auto",
+    ach_core_carrier: str = "auto",
 ) -> Path:
     """Export a strict PII-scrubbed diagnostic bug-report ZIP bundle.
 
@@ -832,7 +835,10 @@ def export_diagnostic_bundle(
         lines.extend(["", "=== GAME SNAPSHOT ===", f"Game Dir: {gdir}"])
         if insp is not None:
             strict_sig = bool(insp.main_exe and insp.main_exe.name.lower() in STRICT_DLL_SIGNATURE_EXES)
-            qp = resolve_quick_play_plan(insp, strict_sig=strict_sig)
+            qp = resolve_quick_play_plan(
+                insp, strict_sig=strict_sig, luma_ready=luma_ready,
+                capture_engine=capture_engine, ach_core_carrier=ach_core_carrier,
+            )
             lines.extend(
                 [
                     f"Main EXE: {insp.main_exe.name if insp.main_exe else 'None'}",

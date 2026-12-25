@@ -382,6 +382,7 @@ class TestV110Reliability(unittest.TestCase):
         gui.selected_adapter_var = _ForbiddenTkVar()
         gui.log_override_var = _ForbiddenTkVar()
         gui.mappings_dir = Path(tempfile.gettempdir())
+        gui.data_root = Path(tempfile.gettempdir())
         gui._ui_log_queue = queue.Queue()
 
         result: dict = {}

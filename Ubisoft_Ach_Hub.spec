@@ -35,6 +35,9 @@ icon_file = ROOT / "assets" / "app_icon.ico"
 if icon_file.is_file():
     datas.append((str(icon_file), "assets"))
 
+# Recovery copy: load_games_db() falls back to it when the file beside the EXE is damaged or missing.
+datas.append((str(ROOT / "games_db.json"), "."))
+
 hiddenimports = (
     collect_submodules("adapters")
     + collect_submodules("core")

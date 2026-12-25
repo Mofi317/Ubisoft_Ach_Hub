@@ -206,15 +206,16 @@ class TrayAutoWatchService:
     def _start_monitor(self) -> None:
         if self._monitor_thread and self._monitor_thread.is_alive():
             return
-        self._stop_event.clear()
+        # Each thread gets its own event: an old one that is still busy must not be woken up again.
+        stop = self._stop_event = threading.Event()
 
         def _loop() -> None:
-            while not self._stop_event.is_set():
+            while not stop.is_set():
                 try:
                     self.poll_once()
                 except Exception as exc:
                     self._log(f"[Auto-Watch] Monitor error: {exc}")
-                self._stop_event.wait(self.poll_interval)
+                stop.wait(self.poll_interval)
 
         self._monitor_thread = threading.Thread(
             target=_loop, name="UbiTrayAutoWatch", daemon=True

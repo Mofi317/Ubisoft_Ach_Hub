@@ -26,9 +26,11 @@ from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     atomic_write_text as _core_atomic_write_text,
     quarantine_corrupt_file,
+    read_text_with_retry,
 )
 from core.detector import detect_aw_next_uplay_fix
 from core.file_deployer import BackupEntry, DeploymentResult, FileDeployer, compute_sha256
+from core.ini_manager import read_text_preserving_encoding
 from core.mapper import map_achievement_id
 from core.pe_detector import (
     ACH_CORE_CARRIER_DLLS,
@@ -435,7 +437,7 @@ def _ini_unchanged_since_install(ini_path: Path, game_dir: Path, manifest_path: 
     entry, _ = get_deployment_manifest_entry(game_dir, manifest_path=manifest_path)
     for item in (entry or {}).get("deployed_artifacts") or []:
         if isinstance(item, dict) and _path_key(str(item.get("path") or "")) == _path_key(ini_path):
-            return str(item.get("sha256") or "").lower() == compute_sha256(ini_path).lower()
+            return not item.get("user_edited") and str(item.get("sha256") or "").lower() == compute_sha256(ini_path).lower()
     return False
 
 
@@ -444,7 +446,7 @@ def _save_ini_history(ini_path: Path, backup_root: Path) -> Path:
     folder = backup_root / "ini_history"
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    target = folder / f"{stamp}_ach_core.ini"
+    target = folder / f"{stamp}_{ini_path.name}"
     target.write_bytes(ini_path.read_bytes())
     return target
 
@@ -539,6 +541,16 @@ def _find_latest_non_proxy_backup(deployer: FileDeployer, target_loader: Path) -
 def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
     target_key = _path_key(target_path)
     return any(_path_key(entry.original_path) == target_key for entry in deployer.list_backups())
+
+
+def _keep_map_ini_edits(ini_target: Path, ini_text: str, bkp_root: Path) -> str:
+    """Copy the current uplay_ach_map.ini aside and merge the user's lines into the new text."""
+    _save_ini_history(ini_target, bkp_root)
+    old, _enc = read_text_preserving_encoding(ini_target)
+    old = old.replace("\r\n", "\n")
+    if _ini_value(old, "Settings", "SteamAppId") != _ini_value(ini_text, "Settings", "SteamAppId"):
+        return ini_text
+    return merge_ach_core_ini(old, ini_text, force={"WriteGSE", "WriteGoldberg"})
 
 
 def find_compatible_codex_fallback(
@@ -852,7 +864,9 @@ def deploy_r1_proxy(
                 except OSError:
                     same_ini = False
             if not same_ini:
-                if ini_existed and not already_sideload:
+                if ini_existed and already_sideload:
+                    ini_text = _keep_map_ini_edits(ini_target, ini_text, bkp_root)
+                elif ini_existed:
                     bkp = deployer.backup_file(
                         ini_target,
                         operation="r1_sideload_ini",
@@ -929,6 +943,14 @@ def deploy_r1_proxy(
                 )
     elif already_proxy and orig_loader.is_file():
         report.warnings.append(f"Existing proxy detected; keeping preserved {orig_name}.")
+    elif already_proxy:
+        lost = _find_latest_non_proxy_backup(deployer, target_loader)
+        if lost is None:
+            report.errors.append(f"'{orig_name}' (the game's original loader) is missing and no backup of it was found.")
+            return report
+        if _deploy(Path(lost.backup_path), orig_loader) is None:
+            return report
+        report.warnings.append(f"'{orig_name}' was missing; restored it from the Hub's backup.")
 
     # C1: Skip overwriting if proxy is already installed with identical SHA-256, and preserve original rollback record
     if already_proxy:
@@ -962,8 +984,18 @@ def deploy_r1_proxy(
                     report.created_files.append(orig_loader)
     else:
         # Install compiled proxy as uplay_r1_loader.dll / uplay_r1_loader64.dll
+        proxy_was_lost = not target_loader.exists() and orig_loader.is_file() and not is_universal_proxy_dll(orig_loader)
         if _deploy(proxy_src, target_loader, create_backup=not used_codex_fallback) is None:
             return report
+        if proxy_was_lost and not dry_run:
+            # The loader name belongs to the preserved original, so rollback must restore it, not delete it.
+            report.created_files.remove(target_loader)
+            prior_bkp = _find_latest_non_proxy_backup(deployer, target_loader)
+            if prior_bkp is not None:
+                report.backups.append(prior_bkp)
+            if not _has_backup_for_path(deployer, orig_loader):
+                report.created_files.append(orig_loader)
+            already_proxy = True
 
     # Write uplay_ach_map.ini atomically (with backup only if overwriting a pre-proxy user file)
     if not dry_run:
@@ -977,7 +1009,9 @@ def deploy_r1_proxy(
                 same_ini = False
 
         if not same_ini:
-            if ini_existed and not already_proxy:
+            if ini_existed and already_proxy:
+                ini_text = _keep_map_ini_edits(ini_target, ini_text, bkp_root)
+            elif ini_existed:
                 bkp = deployer.backup_file(
                     ini_target,
                     operation="r1_proxy_ini",
@@ -1017,6 +1051,13 @@ def deploy_r1_proxy(
     return report
 
 
+def _is_foreign_replacement(target: Path) -> bool:
+    """True if the Hub's DLL at `target` was replaced from outside (game update, other tool)."""
+    return target.is_file() and not (
+        is_universal_proxy_dll(target) or is_universal_sideload_dll(target) or is_ach_core_binary(target)
+    )
+
+
 def rollback_r1_proxy(
     report: ProxyDeploymentReport,
     *,
@@ -1032,13 +1073,18 @@ def rollback_r1_proxy(
     )
 
     target_key = _path_key(report.target_loader_path) if report.target_loader_path else ""
+    restored: Set[str] = set()
     for entry in reversed(report.backups):
         if target_key and _path_key(entry.original_path) == target_key:
             bak_p = Path(entry.backup_path)
             if is_universal_proxy_dll(bak_p) or is_universal_sideload_dll(bak_p):
                 continue
+            if _is_foreign_replacement(Path(entry.original_path)):
+                restored.add(target_key)
+                continue
         try:
             res = deployer.restore_backup(entry.backup_id, confirmed=True)
+            restored.add(_path_key(entry.original_path))
             if res.status != "completed":
                 errors.append(f"Restore failed for {entry.original_path}: {res.message}")
         except Exception as exc:
@@ -1054,8 +1100,9 @@ def rollback_r1_proxy(
                     errors.append(f"Fallback restore failed for {report.target_loader_path}: {res.message}")
             except Exception as exc:
                 errors.append(f"Fallback restore error for {report.target_loader_path}: {exc}")
-        elif (
-            report.orig_loader_path
+        if (
+            is_universal_proxy_dll(report.target_loader_path)
+            and report.orig_loader_path
             and report.orig_loader_path.is_file()
             and not is_universal_proxy_dll(report.orig_loader_path)
         ):
@@ -1069,8 +1116,11 @@ def rollback_r1_proxy(
             )
             if res.status != "completed":
                 errors.append(f"Orig fallback restore failed for {report.target_loader_path}: {res.message}")
+        restored.add(target_key)
 
     for created in reversed(report.created_files):
+        if _path_key(created) in restored:
+            continue
         if created.exists():
             if not _can_safely_unlink_created_file(
                 created,
@@ -1349,6 +1399,9 @@ def deploy_ach_core(
 
     exe_dir = inspection.main_exe.parent
     report.exe_dir = exe_dir
+    installed = find_installed_ach_core_carrier(exe_dir, bundled_proxy_dir=proxy_dir)
+    if installed is not None and _normalize_carrier_choice(carrier) == "auto":
+        carrier = "asi" if installed[0].endswith(".asi") else installed[0]
     try:
         carrier_label, carrier_path, already_ach_core, conflicts = select_ach_core_carrier(
             exe_dir,
@@ -1475,7 +1528,17 @@ def deploy_ach_core(
         if not dry_run and res.status == "completed":
             report.created_files.append(carrier_path)
 
+    if not dry_run and installed is not None and _path_key(installed[1]) != _path_key(carrier_path):
+        os.chmod(installed[1], stat.S_IWRITE | stat.S_IREAD)
+        installed[1].unlink()
+        already_ach_core = True
+        report.warnings.append(f"Moved ach_core from '{installed[0]}' to '{carrier_label}'.")
+
     if not dry_run:
+        ini_user_edited = False
+        prev_entry, _ = get_deployment_manifest_entry(folder, manifest_path=eff_manifest_path)
+        if (prev_entry or {}).get("mode") == "ach_core":
+            already_ach_core = True  # only the carrier is gone or moves; the INI is the Hub's
         ini_existed = ini_target.exists()
         ini_had_prior_backup = _has_backup_for_path(deployer, ini_target)
         same_ini = False
@@ -1512,6 +1575,7 @@ def deploy_ach_core(
                         if given
                     }
                     ini_text = merge_ach_core_ini(old_ini, ini_text, force=force)
+                    ini_user_edited = True
                     report.warnings.append("Kept your own settings in ach_core.ini.")
             same_ini = old_ini == ini_text
 
@@ -1563,6 +1627,7 @@ def deploy_ach_core(
                 "sha256": ini_sha,
                 "role": "config",
                 "engine": "ach_core",
+                **({"user_edited": "1"} if ini_user_edited else {}),
             },
         ]
 
@@ -1757,7 +1822,7 @@ def load_deployment_manifest(manifest_path: Optional[Path | str] = None) -> Dict
     if not mpath.is_file():
         return {"version": 1, "last_game_dir": "", "games": {}}
     try:
-        raw = json.loads(mpath.read_text(encoding="utf-8-sig"))
+        raw = json.loads(read_text_with_retry(mpath, encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             raise ValueError("Manifest root is not a JSON object")
         games = raw.get("games")
@@ -1768,7 +1833,7 @@ def load_deployment_manifest(manifest_path: Optional[Path | str] = None) -> Dict
             "last_game_dir": str(raw.get("last_game_dir") or ""),
             "games": games,
         }
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (ValueError, json.JSONDecodeError) as exc:
         quarantine_corrupt_file(mpath)
         _LOGGER.warning("Corrupt deployment_manifest.json quarantined (%s); starting fresh.", exc)
         return {"version": 1, "last_game_dir": "", "games": {}}
@@ -1825,6 +1890,18 @@ def record_deployment_in_manifest(
         "backup_root": str(backup_root) if backup_root else "",
         "had_foreign_version": bool(had_foreign_version),
     }
+    prev = manifest["games"].get(key)
+    if isinstance(prev, dict):
+        if prev.get("mode") != entry["mode"]:
+            entry["previous"] = prev
+        else:
+            if isinstance(prev.get("previous"), dict):
+                entry["previous"] = prev["previous"]
+            if mode == "lumaplay":  # the first setup holds the user's originals
+                old_b, old_c = list(prev.get("backups") or []), list(prev.get("created_files") or [])
+                known = {_path_key(b["original_path"]) for b in old_b} | {_path_key(p) for p in old_c}
+                entry["backups"] = old_b + [b for b in entry["backups"] if _path_key(b["original_path"]) not in known]
+                entry["created_files"] = old_c + [p for p in entry["created_files"] if _path_key(p) not in known]
     manifest["games"][key] = entry
     manifest["last_game_dir"] = key
     save_deployment_manifest(manifest, manifest_path)
@@ -1865,7 +1942,12 @@ def remove_deployment_manifest_entry(
         return False
     manifest = load_deployment_manifest(manifest_path)
     games: Dict[str, Any] = manifest.get("games", {})
-    removed = games.pop(key, None) is not None
+    old = games.pop(key, None)
+    removed = old is not None
+    if isinstance(old, dict) and isinstance(old.get("previous"), dict):
+        games[key] = old["previous"]
+        save_deployment_manifest(manifest, manifest_path)
+        return True
     if manifest.get("last_game_dir") == key:
         manifest["last_game_dir"] = next(reversed(games.keys()), "") if games else ""
     if removed:
@@ -1903,6 +1985,8 @@ def _resolve_contained_game_path(
     game_norm = os.path.normcase(str(game_dir))
     cur = cand
     while cur != cur.parent and os.path.normcase(str(cur)) != game_norm:
+        if cur != cand and os.path.normcase(str(cur.resolve())) == game_norm:
+            break  # the game folder itself, reached through a junction above it
         if _is_reparse_or_symlink(cur):
             try:
                 link_target = cur.resolve()
@@ -1979,6 +2063,18 @@ def rollback_from_manifest_entry(
         _warn_reject(f"Rejected manifest rollback: invalid backup_root ({exc}).")
         return errors
 
+    if (
+        not bkp_ok
+        and allowed_backup_root is None
+        and (bkp_root.parent.name, bkp_root.name) == ("deploy_backups", default_bkp_sub)
+        and not bkp_root.exists()
+    ):
+        bkp_root, bkp_ok = default_bkp.resolve(), True  # the portable Hub folder was moved or renamed
+        entry = {**entry, "backups": [
+            {**b, "backup_path": str(bkp_root / "files" / Path(str(b.get("backup_path") or "")).name)}
+            for b in entry.get("backups") or [] if isinstance(b, dict)
+        ]}
+
     if not bkp_ok:
         _warn_reject(
             f"Rejected manifest rollback: backup_root '{bkp_root}' violates containment under '{allowed_bkp}'."
@@ -1991,6 +2087,7 @@ def rollback_from_manifest_entry(
         on_log=on_log,
     )
 
+    restored: Set[str] = set()
     raw_backups = entry.get("backups") or []
     for b_dict in reversed(raw_backups):
         if not isinstance(b_dict, dict):
@@ -2032,6 +2129,8 @@ def rollback_from_manifest_entry(
                 continue
             try:
                 stored_bak = Path(stored_entry.backup_path).resolve()
+                if not stored_bak.is_file():
+                    stored_bak = bkp_root / "files" / stored_bak.name
             except OSError as exc:
                 _warn_reject(f"Blocked unreadable stored backup_path for '{bid}': {exc}")
                 continue
@@ -2050,8 +2149,12 @@ def rollback_from_manifest_entry(
             or is_ach_core_binary(bak_check_path)
         ):
             continue
+        if mode != "lumaplay" and safe_orig_p.suffix.lower() == ".dll" and _is_foreign_replacement(safe_orig_p):
+            restored.add(_path_key(safe_orig_p))
+            continue
         try:
             res = deployer.restore_backup(bid, dest_override=safe_orig_p, confirmed=True)
+            restored.add(_path_key(safe_orig_p))
             if res.status != "completed":
                 errors.append(f"Restore failed for {safe_orig_p}: {res.message}")
         except Exception as exc:
@@ -2101,6 +2204,7 @@ def rollback_from_manifest_entry(
                 verify_hash=True,
                 confirmed=True,
             )
+            restored.add(_path_key(orig_p))
             if res.status != "completed":
                 errors.append(f"Fallback restore failed for {orig_p}: {res.message}")
 
@@ -2112,6 +2216,8 @@ def rollback_from_manifest_entry(
         )
         if safe_cp is None:
             _warn_reject(f"Blocked out-of-bounds created_files deletion '{created_raw}': {cp_err}")
+            continue
+        if _path_key(safe_cp) in restored:
             continue
         if safe_cp.exists():
             # Safety invariant: never unlink version.dll / dinput8.dll / .asi unless Hub-owned

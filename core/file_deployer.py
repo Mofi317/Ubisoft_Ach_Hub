@@ -27,6 +27,7 @@ from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     clear_readonly_attribute as _clear_readonly_attr,
     quarantine_corrupt_file,
+    read_text_with_retry,
 )
 from core.detector import ORBIT_DLLS, R1_DLLS, R2_DLLS, inspect_pe_file
 from core.pe_detector import is_ali213_emulator_dll
@@ -292,7 +293,7 @@ class FileDeployer:
         if not path.is_file():
             return []
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            data = json.loads(read_text_with_retry(path, encoding="utf-8-sig"))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             backup = quarantine_corrupt_file(path, move=True)
             warn_msg = (
@@ -306,7 +307,7 @@ class FileDeployer:
             warn_msg = f"[FileDeployer] Could not read {label} at '{path}': {exc}"
             _LOGGER.warning(warn_msg)
             self._emit_log(warn_msg)
-            return []
+            raise
 
         if not isinstance(data, list):
             backup = quarantine_corrupt_file(path, move=True)
@@ -684,6 +685,12 @@ class FileDeployer:
                 )
             else:
                 msg = f"Failed to write/verify '{dst.name}': {exc}"
+            if wrote_ok and backup_entry is not None:
+                try:
+                    _atomic_copy_file(Path(backup_entry.backup_path), dst)
+                    msg += " The original file was put back."
+                except OSError as restore_exc:
+                    msg += f" Could not put the original file back: {restore_exc}."
             self._record_operation(
                 OperationRecord(
                     operation_id=uuid.uuid4().hex[:12],
@@ -883,6 +890,8 @@ class FileDeployer:
             raise KeyError(f"Unknown backup_id: {backup_id}")
 
         bak_path = Path(entry.backup_path)
+        if not bak_path.is_file():  # the portable Hub folder was moved or renamed
+            bak_path = self.backup_root / "files" / bak_path.name
         dst = Path(dest_override) if dest_override else Path(entry.original_path)
         self._enforce_target_policy(dst, "restore")
 

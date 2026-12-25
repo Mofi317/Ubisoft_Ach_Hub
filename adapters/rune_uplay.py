@@ -355,7 +355,7 @@ class RuneUplayAdapter(BaseAdapter):
                 fp = (st.st_mtime_ns, st.st_size)
                 if self._fingerprints.get(p) != fp:
                     if use_dedup and self.stability_check:
-                        if not wait_for_file_stable(p, interval_sec=0.05, timeout_sec=0.5):
+                        if not wait_for_file_stable(p, interval_ms=50, max_wait_ms=500):
                             continue
                     self._fingerprints[p] = fp
                     changed_any = True
@@ -389,13 +389,19 @@ class RuneUplayAdapter(BaseAdapter):
                 if not api_key:
                     continue
                 name, desc = get_achievement_metadata(cid, game)
-                res = writer.record_unlock(
+                res = self._safe_record_unlock(
+                    writer,
                     steam_appid=steam_appid,
                     api_key=api_key,
                     earned_time=earned_ts if earned_ts > 0 else None,
                     display_name=name,
                     description=desc,
                 )
+                if res is None:
+                    self._seen.discard(dedup_key)
+                    for p in paths:
+                        self._fingerprints.pop(p, None)
+                    continue
                 results.append(res)
                 if res.status in ("written", "dry_run"):
                     self.log(f"[RUNE_Uplay] {uid}/{cid} -> {res.api_key} ({res.status})")

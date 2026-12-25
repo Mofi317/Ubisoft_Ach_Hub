@@ -486,13 +486,17 @@ class LumaPlayAdapter(BaseAdapter):
             if not api_key:
                 continue
             name, desc = get_achievement_metadata(raw_for_mapper, game)
-            res = writer.record_unlock(
+            res = self._safe_record_unlock(
+                writer,
                 steam_appid=steam_appid,
                 api_key=api_key,
                 earned_time=now_ts,
                 display_name=name,
                 description=desc,
             )
+            if res is None:
+                self._seen.discard(dedup_key)
+                continue
             results.append(res)
             if res.status in ("written", "dry_run"):
                 self.log(
@@ -1228,15 +1232,19 @@ def deploy_lumaplay_runtime(
 
     def _deploy_single(src: Path, dst: Path) -> Optional[DeploymentResult]:
         existed_before = dst.exists()
-        res = deployer.deploy_file(
-            src,
-            dst,
-            mode="replace" if existed_before else "copy",
-            create_backup=True,
-            verify_hash=True,
-            dry_run=dry_run,
-            confirmed=True,
-        )
+        try:
+            res = deployer.deploy_file(
+                src,
+                dst,
+                mode="replace" if existed_before else "copy",
+                create_backup=True,
+                verify_hash=True,
+                dry_run=dry_run,
+                confirmed=True,
+            )
+        except OSError as exc:
+            report.errors.append(f"Failed to deploy '{dst.name}': {exc}")
+            return None
         report.deployments.append(res)
         if res.backup_entry is not None:
             report.backups.append(res.backup_entry)

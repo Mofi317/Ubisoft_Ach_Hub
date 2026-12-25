@@ -149,6 +149,8 @@ class GSESavesWriter:
     - Uses temp-file + os.replace so Achievement Watcher never reads half-written JSON.
     - Preserves original earned_time if already earned: true (unless force=True for Test AW).
     - Optionally mirrors writes to %APPDATA%\\Goldberg SteamEmu Saves\\<SteamAppId>\\achievements.json.
+    - With `relock_log`, remembers when the user relocked something, so that an old event journal cannot
+      unlock it again. The times stay out of achievements.json, which other programs read.
     """
 
     def __init__(
@@ -157,7 +159,9 @@ class GSESavesWriter:
         mirror_goldberg_steam: bool = False,
         goldberg_steam_root: Optional[Path] = None,
         dry_run: bool = False,
+        relock_log: Optional[Path] = None,
     ) -> None:
+        self.relock_log = Path(relock_log) if relock_log else None
         self.gse_saves_root = Path(gse_saves_root) if gse_saves_root else default_gse_saves_root()
         self.mirror_goldberg_steam = mirror_goldberg_steam
         self.goldberg_steam_root = (
@@ -172,6 +176,41 @@ class GSESavesWriter:
     def mirror_path_for(self, steam_appid: str) -> Path:
         appid = self._validate_appid(steam_appid)
         return self.goldberg_steam_root / appid / "achievements.json"
+
+    def _read_relock_log(self) -> Dict[str, Any]:
+        if self.relock_log is None or not self.relock_log.is_file():
+            return {}
+        try:
+            data = json.loads(self.relock_log.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            _LOGGER.warning("Could not read '%s': %s", self.relock_log, exc)
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _relock_scope(self, appid: str) -> str:
+        return os.path.normcase(str(self.target_path_for(appid)))
+
+    def _note_relock(self, appid: str, api_key: str) -> None:
+        """Remember that `api_key` ("*" = the whole game) was relocked now."""
+        if self.relock_log is None or self.dry_run:
+            return
+        data = self._read_relock_log()
+        now = int(time.time())
+        scope = data.setdefault(self._relock_scope(appid), {})
+        if api_key == "*":
+            scope.clear()
+        scope[api_key] = now
+        try:
+            _core_atomic_write_json(self.relock_log, data, prefix=".relock_", sort_keys=True)
+        except OSError as exc:
+            _LOGGER.warning("Could not save the relock time in '%s': %s", self.relock_log, exc)
+
+    def relock_times(self, steam_appid: str) -> Dict[str, int]:
+        """Relock times of a game by api_key; "*" is a reset of the whole game."""
+        scope = self._read_relock_log().get(self._relock_scope(steam_appid))
+        if not isinstance(scope, dict):
+            return {}
+        return {str(k): int(v) for k, v in scope.items() if isinstance(v, (int, float))}
 
     @staticmethod
     def _validate_appid(steam_appid: str) -> str:
@@ -414,6 +453,7 @@ class GSESavesWriter:
             if self.mirror_goldberg_steam and mirror_opt is not None:
                 if self._mirror_safely("relock", mirror_opt, lambda: _apply(mirror_opt)):
                     mirrored = mirror_opt
+            self._note_relock(appid, key)
 
         return WriteResult(
             steam_appid=appid,
@@ -464,6 +504,7 @@ class GSESavesWriter:
             affected = _reset_target(target)
             if self.mirror_goldberg_steam and mirror_opt is not None:
                 self._mirror_safely("reset", mirror_opt, lambda: _reset_target(mirror_opt))
+            self._note_relock(appid, "*")
         return affected
 
     def write_raw_achievements(

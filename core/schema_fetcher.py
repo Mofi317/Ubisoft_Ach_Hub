@@ -578,7 +578,7 @@ def import_from_local_file(file_path: Path, key_prefix: str = "") -> FetchedSche
 
     suffix = src.suffix.lower()
     if suffix == ".json":
-        parsed = json.loads(src.read_text(encoding="utf-8"))
+        parsed = json.loads(src.read_text(encoding="utf-8-sig"))
         achievements = _extract_from_json_object(parsed, key_prefix=key_prefix)
         if not achievements:
             raise ValueError(f"No achievements found in JSON file: {src.name}")
@@ -592,7 +592,7 @@ def import_from_local_file(file_path: Path, key_prefix: str = "") -> FetchedSche
     if suffix == ".ini":
         parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str
-        parser.read(src, encoding="utf-8")
+        parser.read(src, encoding="utf-8-sig")
 
         achievements: Dict[str, Dict[str, str]] = {}
         sections = [s for s in parser.sections() if s in _MAP_SECTIONS] or list(parser.sections())
@@ -708,7 +708,7 @@ def save_profile_to_games_db(games_db_path: Path, profile: Dict[str, Any]) -> Di
 
     db_path = Path(games_db_path)
     if db_path.is_file():
-        db = json.loads(db_path.read_text(encoding="utf-8"))
+        db = json.loads(db_path.read_text(encoding="utf-8-sig"))
     else:
         db = {
             "schema_version": 3,
@@ -720,6 +720,7 @@ def save_profile_to_games_db(games_db_path: Path, profile: Dict[str, Any]) -> Di
     replaced = False
     for idx, existing in enumerate(games):
         if str(existing.get("slug", "")).lower() == slug:
+            normalized = {**existing, **{k: v for k, v in normalized.items() if v or k not in existing}}
             games[idx] = normalized
             replaced = True
             break

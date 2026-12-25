@@ -121,6 +121,18 @@ def replace_with_retry(
             time.sleep(base_delay * attempt)
 
 
+def read_text_with_retry(path: Path, *, encoding: str = "utf-8", timeout: float = 2.0) -> str:
+    """Read a file, waiting out a short exclusive lock. Raises `OSError` if it stays locked."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return Path(path).read_text(encoding=encoding)
+        except OSError as exc:
+            if not _is_retryable_replace_error(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def _unlink_quietly(path: Path) -> None:
     try:
         if path.exists():
@@ -170,6 +182,10 @@ def atomic_write_json(
 ) -> Path:
     """Serialize `payload` as UTF-8 JSON and write it atomically with `fsync` + retry."""
     text = json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys) + "\n"
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # half of an emoji (\\ud83d) from another program: keep it as an escape
+        text = json.dumps(payload, indent=indent, ensure_ascii=True, sort_keys=sort_keys) + "\n"
     return atomic_write_text(
         path,
         text,

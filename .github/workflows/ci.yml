@@ -75,6 +75,10 @@ jobs:
         shell: pwsh
         run: .\native_proxy\build_proxies.ps1 -MsysRoot "${{ steps.msys2.outputs.msys2-location }}"
 
+      - name: Build ach_core DLLs (MSVC)
+        shell: pwsh
+        run: .\ach_core\build_ach_core.ps1
+
       - name: Run native x86 & x64 proxy and side-load IAT hook integration tests
         shell: pwsh
         env:
@@ -100,7 +104,7 @@ jobs:
           $zipPath = "dist\Ubisoft_Ach_Hub_v${ver}_Public.zip"
           if (-not (Test-Path $zipPath)) { throw "Missing expected Public ZIP: $zipPath" }
           if (-not (Test-Path "dist\SHA256SUMS.txt")) { throw "Missing dist\SHA256SUMS.txt" }
-          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); required = ['uplay_r1_proxy32.dll', 'uplay_r1_proxy64.dll', 'uplay_r2_proxy32.dll', 'uplay_r2_proxy64.dll', 'uplay_r1_sideload32.dll', 'uplay_r1_sideload64.dll']; assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); missing = [d for d in required if not any(n.endswith('/runtime/proxy/' + d) for n in names)]; assert not missing, f'Missing proxy/sideload DLLs in Public ZIP: {missing}'; codex_hits = [n for n in names if 'codex' in n.lower()]; assert not codex_hits, f'Unexpected codex entries in Public ZIP: {codex_hits}'; luma_files = [n for n in names if 'lumaplay' in n.lower() and not n.endswith('/')]; assert not luma_files, f'Unexpected LumaPlay files in Public ZIP: {luma_files}'; assert not any('lumaplay' in n.lower() or 'ubiapi' in n.lower() for n in names), f'Unexpected LumaPlay/UbiAPI entries in Public ZIP'; print('PUBLIC_ZIP_SMOKE_OK', len(names))"
+          python -c "import zipfile; z = zipfile.ZipFile(r'$zipPath'); names = z.namelist(); required = ['ach_core32.dll', 'ach_core64.dll', 'uplay_r1_proxy32.dll', 'uplay_r1_proxy64.dll', 'uplay_r2_proxy32.dll', 'uplay_r2_proxy64.dll', 'uplay_r1_sideload32.dll', 'uplay_r1_sideload64.dll']; assert any(n.endswith('/Ubisoft_Ach_Hub.exe') for n in names); assert any(n.endswith('/games_db.json') for n in names); assert any(n.endswith('/HOW_TO_USE.txt') for n in names); missing = [d for d in required if not any(n.endswith('/runtime/proxy/' + d) for n in names)]; assert not missing, f'Missing proxy/sideload DLLs in Public ZIP: {missing}'; codex_hits = [n for n in names if 'codex' in n.lower()]; assert not codex_hits, f'Unexpected codex entries in Public ZIP: {codex_hits}'; luma_files = [n for n in names if 'lumaplay' in n.lower() and not n.endswith('/')]; assert not luma_files, f'Unexpected LumaPlay files in Public ZIP: {luma_files}'; assert not any('lumaplay' in n.lower() or 'ubiapi' in n.lower() for n in names), f'Unexpected LumaPlay/UbiAPI entries in Public ZIP'; print('PUBLIC_ZIP_SMOKE_OK', len(names))"
           $checksumLines = @()
           foreach ($item in (Get-ChildItem "runtime\proxy\*.dll" | Sort-Object Name)) {
             $h = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -518,6 +518,8 @@ class AchCoreEventWatchPipeline:
 KNOWN_LAUNCHER_CHAINS: Dict[str, Tuple[str, ...]] = {
     "fcsplash.exe": ("fcprimal.exe",),
     "splashscreen.exe": ("watchdogs2.exe",),
+    "farcry3.exe": ("farcry3_d3d11.exe",),
+    "fc3_blooddragon.exe": ("fc3_blooddragon_d3d11.exe",),
 }
 DEFAULT_EXIT_GRACE_SECONDS = 10.0
 

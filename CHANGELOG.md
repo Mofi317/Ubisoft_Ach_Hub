@@ -13,9 +13,20 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **[`native_proxy/BUILDING.md`](native_proxy/BUILDING.md):** build guide with reference SHA-256 hashes.
 
 ### Fixed
+- **Rollback always brings the original files back:** it could delete the game's own loader after antivirus had removed the proxy, and it lost the originals when LumaPlay was set up twice or a second engine was installed over the first. Setups are now undone one at a time, newest first. A dry run no longer replaces the real rollback record, a loader that a game update replaced is kept, and rollback still works after the Hub folder is renamed.
+- **Light Proxy and side-load could erase achievements:** when another program had `achievements.json` open, they started an empty file. Every unlock also dropped names, descriptions, and progress. They now change only the new unlock, use the shared save lock, and try a failed save again.
+- **RUNE and official Ubisoft Connect live watching** never recorded an unlock while the game was running. Only a sync after the game did.
+- **Quick Play could use the wrong game's profile:** if the folder does not match the selected game, the Hub now asks first instead of saving unlocks for the other game.
+- **Relocked achievements stay locked:** `Relock ID` and `Reset Game Unlocks` were undone at the next sync, because the Hub read the old event journal again.
+- **Freeze or crash while a game loads:** `ach_core` could hang on a loader that forwards to another DLL, or crash with a packed loader, when the game loads it after the start. It also stays loaded until the game closes and no longer bypasses a crack that redirects Uplay calls.
+- **Wrong game without IDs in `ach_core.ini`:** `ach_core` could take a neighbouring entry of `games_db.json` and save the unlocks for another game.
+- **One unlock, one achievement:** the Hub follows an edited `[Map]` line and the key that `ach_core` already saved. Overrides from `mappings` are written to new `ach_core.ini` files, and events of another game in a nearby folder are skipped.
+- **Editors:** the JSON editor saves into the game it was loaded from and refuses if the file has changed since. The INI editor keeps Arabic and accented letters.
+- **`RecordOnlyAccepted` with `UPLAY_ACH_Write`:** this call reports success as `0`, so the option worked the wrong way round.
+- **Smaller fixes:** Auto-Watch sees the DX11 EXE of Far Cry 3 and Blood Dragon, the optional log file applies only to the selected game, a damaged `games_db.json` no longer stops the Hub from starting, fetching a known game from Steam keeps its Uplay IDs and EXE, settings survive a briefly locked file, and `build_exe.ps1` refuses to delete a `dist` folder that holds user data.
 - **Anti-cheat games are refused:** Quick Play and every setup button (`ach_core`, Light Proxy, LumaPlay) now stop when Easy Anti-Cheat or BattlEye is found. Before, only the compatibility check reported it.
 - **Old `ach_core` builds showed READY:** Quick Play now shows UPDATE AVAILABLE and updates the game before starting it.
-- **Your `ach_core.ini` edits are kept:** reinstalling or updating no longer overwrites them, and the previous file is saved in `deploy_backups/ach_core/ini_history`.
+- **Your INI edits are kept:** reinstalling or updating no longer overwrites changes in `ach_core.ini` or `uplay_ach_map.ini`, and the previous file is saved in the `ini_history` backup folder.
 - **Unlocks are retried:** if `ach_core` can write neither `achievements.json` nor its event journal, it tries again when the game repeats the unlock instead of ignoring it.
 - **A damaged `achievements.json` stays in place:** `ach_core` used to move it away and start an empty one, so earlier achievements disappeared from Achievement Watcher. It now keeps one copy and leaves the file alone, like the Hub. New unlocks wait in the event journal until the file is repaired.
 - **Endless `.corrupt-*` copies:** the Hub made a new copy of a damaged file every second while watching a game.

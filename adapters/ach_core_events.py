@@ -491,9 +491,9 @@ class AchCoreEventsAdapter(BaseAdapter):
                             candidates.append(asi_cand)
         except OSError:
             pass
-        candidates.extend(
-            folder / ACH_CORE_EVENTS_FILENAME for folder in self._deep_install_dirs(root, steam_appid)
-        )
+        for folder in self._deep_install_dirs(root, steam_appid):
+            # The DLL writes the journal beside itself: an .asi carrier sits in scripts/ or plugins/.
+            candidates.extend(sub / ACH_CORE_EVENTS_FILENAME for sub in (folder, folder / "scripts", folder / "plugins"))
 
         found: List[Path] = []
         seen_resolved: Set[Path] = set()
@@ -525,6 +525,8 @@ class AchCoreEventsAdapter(BaseAdapter):
 
     def _load_local_ini_map(self, events_file: Path, game_dir: Optional[Path]) -> Dict[int, str]:
         search_dirs: List[Path] = [events_file.parent]
+        if events_file.parent.name.lower() in ("scripts", "plugins"):
+            search_dirs.append(events_file.parent.parent)
         if game_dir is not None:
             gdir = Path(game_dir)
             if gdir not in search_dirs:
@@ -566,11 +568,12 @@ class AchCoreEventsAdapter(BaseAdapter):
         for pending_key, kwargs in list(self._pending_writes.items()):
             res = self._record_live_unlock(writer, kwargs)
             if res is None:
-                continue
+                break  # the file cannot be written now: one attempt per poll is enough
             self._pending_writes.pop(pending_key, None)
             results.append(res)
             self.log(f"[ach_core] Retried pending unlock -> {res.api_key} ({res.status})")
 
+        relock_times: Dict[str, Dict[str, int]] = {}
         for ev_file in files:
             self._known_files.add(ev_file)
             if incremental and self.stability_check:
@@ -583,6 +586,11 @@ class AchCoreEventsAdapter(BaseAdapter):
 
             ini_map = self._load_local_ini_map(ev_file, game_dir)
             records, was_rotated = tailer.read_new_records_with_state(ev_file)
+            while not incremental:  # one read is limited in size, so a sync reads until the end
+                offset = tailer.offset_for(ev_file)
+                records.extend(tailer.read_new_records(ev_file))
+                if tailer.offset_for(ev_file) == offset:
+                    break
             scope_key = f"ach_core:{ev_file}"
             if incremental and was_rotated:
                 self._unlocked_by_scope.pop(scope_key, None)
@@ -591,8 +599,17 @@ class AchCoreEventsAdapter(BaseAdapter):
                 continue
 
             scope_unlocked = self._unlocked_by_scope.setdefault(scope_key, set())
+            synced: Set[str] = set()
+            foreign_appids: Set[str] = set()
 
             for rec in records:
+                if configured_appid and rec.steam_appid and rec.steam_appid != configured_appid:
+                    if rec.steam_appid not in foreign_appids:
+                        foreign_appids.add(rec.steam_appid)
+                        self.log(
+                            f"[ach_core] Skipped events of another game (SteamAppId {rec.steam_appid}) in '{ev_file}'."
+                        )
+                    continue
                 if rec.product_id:
                     self._record_product_id(rec.product_id, rec)
                 if rec.event != "achievement_unlock":
@@ -613,8 +630,23 @@ class AchCoreEventsAdapter(BaseAdapter):
                     custom_map=custom_map,
                     ini_map=ini_map,
                 )
+                saved_key = rec.api_key if rec.status in ("written", "already_earned") else ""
+                if saved_key and saved_key != api_key and not saved_key.startswith("Achievement_"):
+                    # The DLL already saved this unlock under its own key: another one would be a second unlock.
+                    api_key, disp_name, desc = saved_key, None, None
                 if not api_key:
                     continue
+
+                if eff_appid not in relock_times:
+                    relock_times[eff_appid] = writer.relock_times(eff_appid)
+                relocked = relock_times[eff_appid]
+                if rec.timestamp <= max(relocked.get(api_key, 0), relocked.get("*", 0)):
+                    continue  # the user relocked it after this event
+
+                if not incremental:
+                    if api_key in synced:
+                        continue
+                    synced.add(api_key)
 
                 if incremental:
                     candidate_set = set(scope_unlocked)
@@ -632,6 +664,9 @@ class AchCoreEventsAdapter(BaseAdapter):
                     "description": desc,
                 }
                 if incremental:
+                    if self._pending_writes:  # an earlier unlock could not be saved: wait for the next poll
+                        self._pending_writes[(eff_appid, api_key)] = write_kwargs
+                        continue
                     res = self._record_live_unlock(writer, write_kwargs)
                 else:
                     res = self._safe_record_unlock(writer, **write_kwargs)

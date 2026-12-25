@@ -35,6 +35,10 @@ foreach ($m in $modesToBuild) {
     $zipPath = Join-Path $PSScriptRoot "dist\${dirName}.zip"
 
     Write-Host "[2/4] Building --onedir mode='$m' (v$AppVersion) via PyInstaller..." -ForegroundColor Cyan
+    $userData = @("save_vault", "deploy_backups", "hub_config.json") | Where-Object { Test-Path (Join-Path $outDir $_) }
+    if ($userData) {
+        throw "$outDir holds Hub user data ($($userData -join ', ')). Move it to a safe place, then build again."
+    }
     if (Test-Path $outDir) { Remove-Item -Path $outDir -Recurse -Force }
     if (Test-Path $zipPath) { Remove-Item -Path $zipPath -Force }
 
@@ -92,7 +96,7 @@ foreach ($m in $modesToBuild) {
         $srcFiles = Get-ChildItem -Path $srcRuntime -Recurse -File | Where-Object {
             $_.Name -ne ".gitkeep" -and
             $_.Extension -notin @(".pdb", ".exp", ".lib", ".obj", ".ilk") -and
-            $_.FullName -notmatch '\\(build|tests)\\'
+            $_.FullName.Substring($srcRuntime.Length) -notmatch '\\(build|tests)\\'
         }
         foreach ($f in $srcFiles) {
             $rel = $f.FullName.Substring($srcRuntime.Length).TrimStart("\")

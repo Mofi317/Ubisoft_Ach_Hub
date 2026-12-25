@@ -103,8 +103,10 @@ from core.detector import (  # noqa: E402
     diagnose_aw_compatibility,
     scan_game_folder,
 )
+from core.detector import detect_aw_next_uplay_fix  # noqa: E402
 from core.dll_manager import DLLManager, DLLValidationError  # noqa: E402
 from core.file_deployer import (  # noqa: E402
+    BackupEntry,
     ConfirmationRequiredError,
     FileDeployer,
     RestrictedTargetError,
@@ -136,6 +138,7 @@ from core.proxy_deployer import (  # noqa: E402
     DEFAULT_PROXY_RUNTIME_DIR,
     ProxyDeploymentReport,
     deploy_ach_core,
+    get_deployment_manifest_entry,
     deploy_r1_proxy,
     detect_ali213_in_inspection,
     execute_ondisk_smart_rollback,
@@ -433,6 +436,7 @@ class SchemaFetcherModal:
         self.win.minsize(680, 560)
         self.win.transient(parent_app.root)
         self.win.grab_set()
+        self.win.bind("<Destroy>", self._on_destroy)
 
         # Fetch source variables
         self.steam_id_var = tk.StringVar(value="")
@@ -599,16 +603,25 @@ class SchemaFetcherModal:
             side="right", padx=4
         )
 
+    _closed = False
+
+    def _on_destroy(self, event: Any) -> None:
+        if event.widget is self.win:
+            self._closed = True
+
     def _apply_fetched(self, schema: FetchedSchema) -> None:
-        self.fetched = schema
-        if schema.game_name and not self.name_var.get().strip():
-            self.name_var.set(schema.game_name)
-        if not self.slug_var.get().strip() and self.name_var.get().strip():
-            self.slug_var.set(make_slug(self.name_var.get()))
-        if schema.steam_appid and not self.profile_steam_var.get().strip():
-            self.profile_steam_var.set(schema.steam_appid)
-        if schema.uplay_id and not self.uplay_ids_var.get().strip():
-            self.uplay_ids_var.set(schema.uplay_id)
+        old, self.fetched = self.fetched, schema
+        old_name = old.game_name if old else ""
+
+        def _fill(var: tk.StringVar, new: str, previous: str) -> None:
+            # Replace empty fields and values from the previous fetch, never the user's own text.
+            if new and var.get().strip() in ("", previous):
+                var.set(new)
+
+        _fill(self.name_var, schema.game_name, old_name)
+        _fill(self.slug_var, make_slug(self.name_var.get()) if self.name_var.get().strip() else "", make_slug(old_name) if old_name else "")
+        _fill(self.profile_steam_var, schema.steam_appid, old.steam_appid if old else "")
+        _fill(self.uplay_ids_var, schema.uplay_id, old.uplay_id if old else "")
 
         self.status_var.set(
             f"Loaded {len(schema.achievements)} achievements from {schema.source} ({schema.game_name})."
@@ -636,12 +649,12 @@ class SchemaFetcherModal:
         def _worker() -> None:
             try:
                 schema = fetch_from_steam(appid, api_key=api_key, timeout=12.0)
-                self.win.after(0, lambda s=schema: self._apply_fetched(s))
+                self.win.after(0, lambda s=schema: None if self._closed else self._apply_fetched(s))
             except Exception as exc:
                 msg = str(exc)
                 self.win.after(
                     0,
-                    lambda m=msg: (
+                    lambda m=msg: None if self._closed else (
                         self.status_var.set(f"Steam fetch failed: {m}"),
                         messagebox.showerror("Steam Fetch Failed", m, parent=self.win),
                     ),
@@ -921,6 +934,11 @@ class UbisoftAchHubGUI:
         sel = self.selected_game_var.get()
         if sel in self.game_labels:
             return self.games[self.game_labels.index(sel)]
+        if not self.games:
+            raise RuntimeError(
+                "games_db.json is missing or damaged, and there is no second copy of it. "
+                "Extract the Hub again to restore the file."
+            )
         return self.games[0]
 
     def _find_game_by_slug(self, slug: str) -> Optional[Dict[str, Any]]:
@@ -1064,6 +1082,9 @@ class UbisoftAchHubGUI:
                 game_dir=Path(raw_dir) if raw_dir else None,
                 build_mode=build_mode,
                 app_log_path=get_log_file_path(),
+                luma_ready=bool(raw_dir) and self._is_lumaplay_ready_in_folder(Path(raw_dir))[0],
+                capture_engine=self.capture_engine_var.get(),
+                ach_core_carrier=self.ach_core_carrier_var.get(),
             )
             self._log_threadsafe(f"[Diagnostics] Exported PII-scrubbed bug report -> {out_path}")
             messagebox.showinfo(
@@ -1141,13 +1162,14 @@ class UbisoftAchHubGUI:
             gse_saves_root=gse_root,
             mirror_goldberg_steam=bool(snap["mirror_goldberg"]),
             dry_run=bool(snap["dry_run"]),
+            relock_log=self.data_root / "relock_times.json",
         )
 
-    def _build_adapter(self, adapter_choice: Optional[str] = None) -> BaseAdapter:
+    def _build_adapter(self, adapter_choice: Optional[str] = None, *, use_log_override: bool = True) -> BaseAdapter:
         snap = self._get_runtime_settings_snapshot()
         choice = adapter_choice or snap["selected_adapter"]
         log_override = snap["log_override"]
-        log_path = Path(log_override) if log_override else None
+        log_path = Path(log_override) if log_override and use_log_override else None
 
         if choice in ("ach_core Universal Hook (JSONL)", "ach_core_events", "ach_core"):
             return AchCoreEventsAdapter(
@@ -2573,6 +2595,8 @@ class UbisoftAchHubGUI:
     # --- Tab 1: Bridge & Diagnostics Handlers ---
 
     def _refresh_game_summary(self) -> None:
+        if not self.games:
+            return
         g = self._current_game()
         ids_str = ", ".join(g.get("uplay_ids", [])) or "(none)"
         prefix = g.get("key_prefix") or "(none)"
@@ -2685,6 +2709,37 @@ class UbisoftAchHubGUI:
             return True, launcher, None
         return False, launcher if launcher.is_file() else None, "LumaPlay files incomplete or cracked loader detected."
 
+    def _confirm_profile_matches_exe(self, main_exe: Optional[Path]) -> bool:
+        """Ask before a setup writes the selected game's IDs into a folder that holds another EXE."""
+        if main_exe is None:
+            return True
+        game = self._current_game()
+        known = {str(x).strip().lower() for x in [game.get("exe"), *(game.get("alt_exes") or [])] if str(x or "").strip()}
+        known |= {f"{Path(x).stem}_d3d11.exe" for x in known}
+        if main_exe.name.lower() in known:
+            return True
+        return messagebox.askyesno(
+            "Check the Selected Game",
+            f"The selected game is '{game['name']}', but this folder contains '{main_exe.name}', which the Hub "
+            "does not know for that game.\n\nAchievements would be saved for the selected game. Continue?",
+            icon="warning",
+        )
+
+    def _confirm_aw_next(self, gdir: Path, resolved_exe: Optional[Path], silent: bool) -> bool:
+        """Ask before a setup in a game that AW Next already handles. Quick Play has asked already."""
+        if silent:
+            return True
+        aw = detect_aw_next_uplay_fix(gdir, resolved_exe.parent if resolved_exe else None)
+        if not aw.detected:
+            return True
+        return bool(
+            messagebox.askyesno(
+                "AW Next Uplay Fix Detected",
+                f"{aw.message}\n\nContinue with the Hub setup anyway?",
+                icon="warning",
+            )
+        )
+
     def _one_click_setup_ach_core(
         self, *, silent_success: bool = False, carrier: Optional[str] = None
     ) -> Optional[ProxyDeploymentReport]:
@@ -2700,10 +2755,15 @@ class UbisoftAchHubGUI:
             carrier_pref = "asi"
         gdir = Path(raw_dir)
         resolved_exe = self._resolve_main_exe_for_game(gdir)
+        if resolved_exe is None and not self._confirm_profile_matches_exe(inspect_game_folder(gdir).main_exe):
+            return None
+        if not self._confirm_aw_next(gdir, resolved_exe, silent_success):
+            return None
 
         report = deploy_ach_core(
             game=game,
             game_dir=gdir,
+            custom_map=load_custom_mappings_for_game(game, self.mappings_dir),
             carrier=carrier_pref,
             main_exe=resolved_exe,
             dry_run=dry,
@@ -2715,8 +2775,9 @@ class UbisoftAchHubGUI:
             messagebox.showerror("ach_core Setup Failed", err_text)
             return None
 
-        self._last_proxy_deploy = report
-        self._last_lumaplay_deploy = None
+        if not dry:
+            self._last_proxy_deploy = report
+            self._last_lumaplay_deploy = None
         self.selected_adapter_var.set("ach_core Universal Hook (JSONL)")
         for warn in report.warnings:
             self._log_threadsafe(f"[ach_core Setup] Note: {warn}")
@@ -2749,6 +2810,10 @@ class UbisoftAchHubGUI:
         gdir = Path(raw_dir)
         resolved_exe = self._resolve_main_exe_for_game(gdir)
         pre_insp = inspect_game_folder(gdir, main_exe=resolved_exe)
+        if resolved_exe is None and not self._confirm_profile_matches_exe(pre_insp.main_exe):
+            return None
+        if not self._confirm_aw_next(gdir, resolved_exe, silent_success):
+            return None
         pre_exe_dir = pre_insp.main_exe.parent if pre_insp.main_exe else gdir
         if not dry and pre_insp.main_exe and detect_ali213_in_inspection(pre_insp, pre_exe_dir) is not None:
             ver_p = pre_exe_dir / "version.dll"
@@ -2793,8 +2858,9 @@ class UbisoftAchHubGUI:
             messagebox.showerror("Light Proxy Setup Failed", err_text)
             return None
 
-        self._last_proxy_deploy = report
-        self._last_lumaplay_deploy = None
+        if not dry:
+            self._last_proxy_deploy = report
+            self._last_lumaplay_deploy = None
         for warn in report.warnings:
             self._log_threadsafe(f"[R1 Proxy Setup] Note: {warn}")
 
@@ -2838,6 +2904,8 @@ class UbisoftAchHubGUI:
             self._one_click_setup_r1_proxy(silent_success=silent_success)
             return None
 
+        if not self._confirm_profile_matches_exe(pre_insp.main_exe):
+            return None
         game = self._current_game()
         dry = bool(self.dry_run_var.get())
         report = deploy_lumaplay_runtime(
@@ -2849,20 +2917,22 @@ class UbisoftAchHubGUI:
             on_log=self._log_threadsafe,
         )
         if not report.ok:
+            if not dry and (report.backups or report.created_files):
+                report.errors.extend(rollback_lumaplay_deployment(report, on_log=self._log_threadsafe))
             err_text = "\n".join(f"- {e}" for e in report.errors)
             self._log_threadsafe(f"[LumaPlay Setup] FAILED:\n{err_text}")
             messagebox.showerror("LumaPlay Setup Failed", err_text)
             return None
 
-        self._last_lumaplay_deploy = report
-        self._last_proxy_deploy = None
         if not dry:
+            self._last_lumaplay_deploy = report
+            self._last_proxy_deploy = None
             lp_deployed: List[Path] = []
             if report.launcher_exe:
                 lp_deployed.append(report.launcher_exe)
             if report.ini_path:
                 lp_deployed.append(report.ini_path)
-            record_deployment_in_manifest(
+            entry = record_deployment_in_manifest(
                 game_dir=gdir,
                 exe_dir=report.exe_dir or gdir,
                 game_id=str(report.uplay_game_id or game.get("steam_appid") or game.get("slug") or ""),
@@ -2874,6 +2944,10 @@ class UbisoftAchHubGUI:
                 backup_root=report.backup_root,
                 had_foreign_version=False,
             )
+            # After a repeated setup the record still holds the first run's originals: roll back to those.
+            if entry:
+                report.backups = [BackupEntry(**b) for b in entry["backups"]]
+                report.created_files = [Path(p) for p in entry["created_files"]]
         self.selected_adapter_var.set("LumaPlay (R1)")
         for warn in report.warnings:
             self._log_threadsafe(f"[LumaPlay Setup] Note: {warn}")
@@ -2989,6 +3063,16 @@ class UbisoftAchHubGUI:
             self._log_threadsafe(f"[Play via LumaPlay] Launch failed: {exc}")
             messagebox.showerror("Launch Failed", f"Could not launch {launcher_path}:\n{exc}")
 
+    def _rollback_done_text(self, game_dir: Path | str | None) -> str:
+        """Success text after a rollback; says so when an earlier Hub setup is still in the game folder."""
+        earlier, _ = get_deployment_manifest_entry(game_dir) if game_dir else (None, None)
+        if earlier is None:
+            return "Original game files have been restored."
+        return (
+            f"The last setup was removed. An earlier {earlier.get('mode') or 'Hub'} setup is still installed in this "
+            "game.\n\nClick Rollback again to remove it too."
+        )
+
     def _rollback_lumaplay_setup(self) -> None:
         raw_dir = self.game_dir_var.get().strip()
         selected_dir = Path(raw_dir) if raw_dir and Path(raw_dir).is_dir() else None
@@ -3015,7 +3099,7 @@ class UbisoftAchHubGUI:
             else:
                 self._log_threadsafe("[Rollback] Restored original files cleanly (Session Tier 1).")
                 self._last_proxy_deploy = None
-                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                messagebox.showinfo("Rollback Complete", self._rollback_done_text(rep.game_dir))
             self._refresh_quick_play_status()
             return
 
@@ -3033,7 +3117,7 @@ class UbisoftAchHubGUI:
                 remove_deployment_manifest_entry(rep.game_dir)
                 self._log_threadsafe("[LumaPlay Rollback] Restored original files cleanly (Session Tier 1).")
                 self._last_lumaplay_deploy = None
-                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                messagebox.showinfo("Rollback Complete", self._rollback_done_text(rep.game_dir))
             self._refresh_quick_play_status()
             return
 
@@ -3054,7 +3138,7 @@ class UbisoftAchHubGUI:
                 messagebox.showwarning("Rollback Warnings", "\n".join(errors))
             else:
                 self._log_threadsafe(f"[Rollback] Restored original files cleanly for {target_dir_str} (Manifest Tier 2).")
-                messagebox.showinfo("Rollback Complete", "Original game files have been restored.")
+                messagebox.showinfo("Rollback Complete", self._rollback_done_text(target_dir_str))
             self._refresh_quick_play_status()
             return
 
@@ -3414,7 +3498,7 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("INI Editor", f"File not found:\n{p}")
             return
         try:
-            content = p.read_text(encoding="utf-8-sig", errors="replace")
+            content, self._editor_encoding = read_text_preserving_encoding(p)
             self.editor_mode_var.set("ini")
             self.editor_box.delete("1.0", "end")
             self.editor_box.insert("1.0", content)
@@ -3428,6 +3512,8 @@ class UbisoftAchHubGUI:
         writer = self._build_writer()
         target = writer.target_path_for(game["steam_appid"])
         data = writer.read_achievements(game["steam_appid"])
+        self._editor_gse_appid = str(game["steam_appid"])
+        self._editor_gse_loaded = data
         self.editor_file_var.set(str(target))
         self.editor_mode_var.set("gse_json")
         self.editor_box.delete("1.0", "end")
@@ -3470,9 +3556,14 @@ class UbisoftAchHubGUI:
                 parsed = json.loads(raw_text)
                 if not isinstance(parsed, dict):
                     raise ValueError("Root JSON value must be an object.")
-                game = self._current_game()
                 writer = self._build_writer()
-                target = writer.write_raw_achievements(game["steam_appid"], parsed)
+                appid = self._editor_gse_appid
+                if writer.read_achievements(appid) != self._editor_gse_loaded:
+                    raise ValueError("achievements.json changed after it was loaded. Load it again before saving.")
+                if writer.target_path_for(appid).is_file():
+                    self.file_deployer.backup_file(writer.target_path_for(appid), operation="gse_editor", note="Auto-backup before GSE editor save")
+                target = writer.write_raw_achievements(appid, parsed)
+                self._editor_gse_loaded = parsed
                 self.editor_status_label.configure(text=f"Saved GSE JSON -> {target.name}")
                 self._log_threadsafe(f"[GSE Editor] Atomically saved {target} ({len(parsed)} entries)")
             except (json.JSONDecodeError, ValueError, OSError) as exc:
@@ -3488,7 +3579,7 @@ class UbisoftAchHubGUI:
             validation = validate_ini_text(raw_text, enforce_restrictions=False)
             if not validation.valid:
                 raise ValueError("\n".join(validation.errors))
-            doc = IniDocument.parse(raw_text)
+            doc = IniDocument.parse(raw_text, encoding=self._editor_encoding)
             self.ini_manager.save(doc, p, create_backup=True, enforce_restrictions=False)
             self.editor_status_label.configure(text=f"Saved INI with backup -> {p.name}")
             self._log_threadsafe(f"[INI Editor] Saved {p} (auto-backup created if pre-existing)")
@@ -3714,6 +3805,11 @@ class UbisoftAchHubGUI:
 
     # --- Tab 2: Save Vault & Auto-Watch Handlers ---
 
+    _auto_save_folder = ""  # value that the Hub, not the user, put into the save-folder field
+    _editor_gse_appid = ""  # game whose achievements.json is in the editor
+    _editor_gse_loaded: Dict[str, Any] = {}
+    _editor_encoding = "utf-8"
+
     def _refresh_detected_save_folders(self) -> None:
         game = self._current_game()
         gdir_str = self.game_dir_var.get().strip()
@@ -3741,6 +3837,9 @@ class UbisoftAchHubGUI:
         first_existing = next((d.path for d in detected if d.exists), None)
         if first_existing:
             self.save_folder_var.set(str(first_existing))
+        elif self.save_folder_var.get() == self._auto_save_folder:
+            self.save_folder_var.set("")
+        self._auto_save_folder = str(first_existing or "")
 
     def _on_detected_save_selected(self, selected_label: str) -> None:
         for path in self._detected_save_paths:
@@ -3871,7 +3970,7 @@ class UbisoftAchHubGUI:
                 game = self._find_game_by_slug(prof.game_key)
                 if not game:
                     continue
-                adapter = self._build_adapter(prof.adapter_name)
+                adapter = self._build_adapter(prof.adapter_name, use_log_override=False)
                 gdir = Path(prof.game_dir) if prof.game_dir else None
                 res = adapter.sync_existing(game, writer, game_dir=gdir)
                 total_written += sum(1 for r in res if r.status == "written")
@@ -3920,7 +4019,7 @@ class UbisoftAchHubGUI:
         if profile.game_key in self._auto_watchers:
             return
         stop_ev = threading.Event()
-        adapter = self._build_adapter(profile.adapter_name)
+        adapter = self._build_adapter(profile.adapter_name, use_log_override=False)
         writer = self._build_writer()
         gdir = Path(profile.game_dir) if profile.game_dir else None
 
@@ -3947,7 +4046,7 @@ class UbisoftAchHubGUI:
                 thread.join(timeout=2.5)
         game = self._find_game_by_slug(profile.game_key)
         if game:
-            adapter = self._build_adapter(profile.adapter_name)
+            adapter = self._build_adapter(profile.adapter_name, use_log_override=False)
             writer = self._build_writer()
             gdir = Path(profile.game_dir) if profile.game_dir else None
             adapter.sync_existing(game, writer, game_dir=gdir)

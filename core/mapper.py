@@ -101,7 +101,7 @@ def load_custom_mappings_for_game(game: Dict[str, Any], mappings_dir: Optional[P
             if path.suffix.lower() == ".ini":
                 merged.update(load_ini_mapping(path))
             elif path.suffix.lower() == ".json":
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8-sig"))
                 if isinstance(data, dict):
                     for k, v in data.items():
                         num = normalize_numeric_id(k)
@@ -179,6 +179,21 @@ def get_achievement_metadata(raw_id: Union[int, str], game: Dict[str, Any]) -> T
     return None, None
 
 
+def _metadata_for_key(
+    api_key: str, num: int, game: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[str]]:
+    """Name and description of `api_key`; those of id `num` only if games_db does not give it another key."""
+    explicit = game.get("achievements")
+    entries = explicit if isinstance(explicit, dict) else {}
+    for meta in entries.values():
+        if isinstance(meta, dict) and str(meta.get("api") or "").strip() == api_key:
+            return meta.get("name"), meta.get("desc")
+    own = entries.get(str(num))
+    if isinstance(own, dict) and own.get("api"):
+        return None, None
+    return get_achievement_metadata(num, game)
+
+
 def resolve_ach_core_unlock(
     raw_id: Optional[Union[int, str]],
     game: Dict[str, Any],
@@ -212,6 +227,12 @@ def resolve_ach_core_unlock(
     if num is not None and custom_map and num in custom_map:
         name, desc = get_achievement_metadata(num, game)
         return custom_map[num], name, desc
+
+    # The [Map] of ach_core.ini comes before games_db: the DLL saves with it, so any other key would unlock a
+    # second achievement.
+    if num is not None and ini_map and num in ini_map:
+        name, desc = _metadata_for_key(ini_map[num], num, game)
+        return ini_map[num], name, desc
 
     explicit = game.get("achievements")
     if isinstance(explicit, dict) and explicit:
@@ -256,10 +277,6 @@ def resolve_ach_core_unlock(
                 return None, None, None
             nm, ds = canonical_meta.get(num, (None, None))
             return resolved_explicit, nm, ds
-
-    if num is not None and ini_map and num in ini_map:
-        name, desc = get_achievement_metadata(num, game)
-        return ini_map[num], name, desc
 
     if rec_key:
         is_cpp_placeholder = num is not None and rec_key == f"Achievement_{num}"

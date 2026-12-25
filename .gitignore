@@ -13,6 +13,7 @@ dist/
 
 # User configuration, secrets, backups, save vaults & runtime logs
 hub_config.json
+relock_times.json
 save_vault/
 deploy_backups/
 logs/

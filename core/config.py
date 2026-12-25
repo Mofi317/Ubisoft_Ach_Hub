@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
 
-from core.atomic_io import atomic_write_json, quarantine_corrupt_file
+from core.atomic_io import atomic_write_json, quarantine_corrupt_file, read_text_with_retry
 from core.runtime_paths import RUNTIME_DIR as DEFAULT_RUNTIME_DIR  # noqa: F401
 
 _LOGGER = logging.getLogger("ubisoft_ach_hub")
@@ -166,11 +166,12 @@ class ConfigManager:
     def __init__(self, config_path: Path) -> None:
         self.config_path = Path(config_path)
 
-    def load(self) -> HubConfig:
+    def load(self, *, strict: bool = False) -> HubConfig:
+        """Read the settings. `strict` raises when the file stays locked, for callers that save it again."""
         if not self.config_path.is_file():
             return HubConfig()
         try:
-            raw = json.loads(self.config_path.read_text(encoding="utf-8-sig"))
+            raw = json.loads(read_text_with_retry(self.config_path, encoding="utf-8-sig", timeout=1.0))
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             backup = quarantine_corrupt_file(self.config_path, move=True)
             _LOGGER.warning(
@@ -181,6 +182,8 @@ class ConfigManager:
             )
             return HubConfig()
         except OSError as exc:
+            if strict:
+                raise
             _LOGGER.warning("Could not read hub_config.json at '%s': %s", self.config_path, exc)
             return HubConfig()
 
@@ -202,7 +205,7 @@ class ConfigManager:
         """Register or update a game profile for Background Auto-Watch and persist."""
         if not profile.game_key or not profile.exe_name:
             raise ValueError("Registered game profile requires both 'game_key' and 'exe_name'.")
-        cfg = self.load()
+        cfg = self.load(strict=True)
         updated = False
         for idx, existing in enumerate(cfg.registered_games):
             if existing.game_key.lower() == profile.game_key.lower():
@@ -216,7 +219,7 @@ class ConfigManager:
 
     def unregister_game(self, game_key: str) -> HubConfig:
         """Remove a registered game by game_key and persist."""
-        cfg = self.load()
+        cfg = self.load(strict=True)
         target = game_key.strip().lower()
         cfg.registered_games = [
             g for g in cfg.registered_games if g.game_key.lower() != target
