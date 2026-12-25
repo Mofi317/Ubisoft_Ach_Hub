@@ -92,11 +92,17 @@ the journal, the save file, and the `notification.log` of Achievement Watcher Ne
 
 ## 5. Release checklist
 
-1. Version: `core/version.py`, `version_info.txt`, `native_proxy/proxy_version.rc`, `README.md`, `build_exe.ps1`, `Ubisoft_Ach_Hub.spec`, `CHANGELOG.md`.
-2. Rebuild the DLLs, update `BUILDING.md`, and run the full check above.
-3. `.\build_exe.ps1 -Mode public`, then start the EXE once from an extracted ZIP.
-4. The CI job "Public Release Build Smoke Test" runs only for tags, the `beta` branch, and manual runs. Run it before publishing.
-5. Merge into `main`, tag `v1.3.0`, and publish the ZIP with `SHA256SUMS.txt`.
+1. Version: `core/version.py`, `version_info.txt`, `native_proxy/proxy_version.rc`, `README.md`, `build_exe.ps1`, `Ubisoft_Ach_Hub.spec`.
+2. `CHANGELOG.md`: a section `## [x.y.z] - date`. It becomes the text of the release page, so write it for users.
+   `python tools/release_notes.py vx.y.z notes.md` shows the result.
+3. Rebuild the DLLs, update `BUILDING.md`, and run the full check above. Test the final DLLs in a real game.
+4. Push to `beta`. This runs the CI job "Public Release Build Smoke Test", which feature branches skip.
+5. Merge into `main` and push the tag `vx.y.z`. CI builds and tests the package again and prepares a **draft** release with the
+   ZIP and `SHA256SUMS.txt`. If anything fails, there is no draft.
+6. Open the draft on the Releases page, download the ZIP from it, start the EXE once, and click **Publish release**.
+
+The draft step was added after v1.3.0, so v1.3.1 is the first release that uses it. If it fails, build the ZIP with
+`.\build_exe.ps1 -Mode public` (MinGW R1 proxies in `runtime\proxy`) and upload it by hand.
 
 ## 6. Open points
 
