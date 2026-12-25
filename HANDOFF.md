@@ -1,6 +1,6 @@
-# Maintainer handoff (v1.3.1)
+# Maintainer handoff (v1.3.2)
 
-For the next developer or AI assistant. State: 2026-12-25, branch `feat/wave1-v130`. User documentation is in
+For the next developer or AI assistant. State: 2026-12-26, branch `feat/wave1-v130`. User documentation is in
 [`README.md`](README.md); every live test is in [`TESTED_GAMES.md`](TESTED_GAMES.md).
 
 ## 1. How an unlock travels

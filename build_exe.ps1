@@ -1,7 +1,7 @@
 # Build `--onedir` standalone release package(s) via PyInstaller and zip into dist/
 # Usage:
-#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.3.1_Full_AIO.zip)
-#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.3.1_Public.zip)
+#   .\build_exe.ps1                -> builds Full All-in-One ZIP (dist\Ubisoft_Ach_Hub_v1.3.2_Full_AIO.zip)
+#   .\build_exe.ps1 -Mode public   -> builds clean Public Release ZIP (dist\Ubisoft_Ach_Hub_v1.3.2_Public.zip)
 #   .\build_exe.ps1 -Mode both     -> builds both Full AIO and Public ZIPs + dist\SHA256SUMS.txt
 param(
     [ValidateSet("full", "public", "both")]

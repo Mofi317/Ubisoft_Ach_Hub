@@ -3,7 +3,7 @@
 
 Builds a fast-launching windowed directory distribution via COLLECT(...):
   - `Ubisoft_Ach_Hub.exe` sits at the root of the output directory with the
-    custom application icon and Windows v1.3.1.0 version metadata.
+    custom application icon and Windows v1.3.2.0 version metadata.
   - Python runtime, CustomTkinter assets, and `assets/app_icon.ico` live cleanly
     inside `_internal/`.
   - `games_db.json`, `runtime/`, and `HOW_TO_USE.txt` are staged by `build_exe.ps1`

@@ -2,7 +2,7 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
-## [Unreleased]
+## [1.3.2] - 2026-12-26
 
 ### Added
 - **Check Game Log explains why nothing was unlocked:** the DLL was never loaded, only a launcher ran, the game closed too early, the game sent no unlock, or the achievement was saved and only the popup is missing. For R2 games it also says if an empty `Ticket` may be the reason. It only explains and changes nothing. If the achievement was caught but could not be saved, it says so and shows the reason.
@@ -16,6 +16,9 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **The log of `ach_core` had no size limit.** It now stops at 1 MiB like the log of the proxies, a new session always has room in it, and a game that reports the same finished actions again and again no longer fills it.
 - **Check Game Log did not understand the log of a DLL without a `SteamAppId`** and gave a wrong reason. It now names the missing ID.
 - **`ach_core` could miss unlocks in a game that loads both `uplay_r1_loader.dll` and `upc_r1_loader.dll`:** it hooked only the one that was loaded first. An unlock sent to the other one was lost if the game looked the function up at run time. Both are hooked now. Quick Play offers the new DLL for games that are already set up.
+
+### Unchanged
+- **The Light Proxy and side-load DLLs are the same files as in 1.3.0.** Only the two `ach_core` DLLs are new; they were live-tested in Far Cry 3 (x86) and Far Cry Primal (x64).
 
 ## [1.3.1] - 2026-12-25
 
