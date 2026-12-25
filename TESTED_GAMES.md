@@ -2,6 +2,26 @@
 
 Verified end-to-end field tests on real game builds (achievement unlock interception, `GSE Saves` / `Goldberg` JSON writes, and Achievement Watcher toast notifications).
 
+## Summary by game
+
+"Game build" is the date inside the game's main EXE or engine DLL. It identifies the version better than the file
+properties, which many Ubisoft games leave empty. "Not recorded" means that nobody wrote it down at the time.
+
+| Game | System | Loader / crack | Game build | `ach_core` | Other methods |
+|---|---|---|---|---|---|
+| **Far Cry 3** | R1 x86 | RELOADED | 2018-05-02 | **Passed** (v1.3.0) | Light Proxy: passed |
+| **Far Cry Primal** | R1 x64 | CPY | 2016-09-14 | **Passed** (v1.3.0) | - |
+| **Scott Pilgrim vs. The World: Complete Edition** | R2 x64 | voices38, Goldberg Uplay R2 | 2021-11-10 (voices38) | **Passed** (v1.3.0, voices38) | Light Proxy: passed (Goldberg) |
+| **Assassin's Creed Rogue** | R1 x64 | ALI213, CODEX | Not recorded | **Passed** (v1.3.0 development builds, both) | Side-load: passed (ALI213) |
+| **Watch_Dogs** | R1 x64 | LumaPlay | Not recorded | Partial (early development build) | - |
+| **Tom Clancy's Splinter Cell: Blacklist** | R1 x86 | RELOADED | Not recorded | Partial (early development build) | - |
+| **Assassin's Creed IV: Black Flag** | R1 x86 | Not recorded | Not recorded | - | LumaPlay: passed (before v1.3.0) |
+| **Assassin's Creed Revelations** | R1 x86 (2011) | Not recorded | Not recorded | - | Light Proxy: passed (before v1.3.0) |
+| **Rayman Legends** | R1 x86 | Not recorded | 2021 | - | Light Proxy: passed (before v1.3.0) |
+| **Far Cry 4** | R1 x64 | Not recorded | Not recorded | - | Light Proxy: passed (before v1.3.0) |
+
+## Every test
+
 | Game | Arch | Loader / Crack | Mode | Runtime ID / Steam AppID | Date | Result |
 |---|---|---|---|---|---|---|
 | **Assassin's Creed Rogue** | x64 | ALI213 (VMProtect) | Side-load IAT (`version.dll` -> `uplay_r1_sideload64.dll`) | UplayId `895` / Steam `311560` | 2026-12-15 | **Passed** — launched cleanly with ALI213 untouched, unlocked `ACRogue_Ach_9`, AW notification + GSE/Goldberg writes verified |
