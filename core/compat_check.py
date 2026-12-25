@@ -54,6 +54,7 @@ LIVE_TESTED: Dict[Tuple[str, str, str], str] = {
     ("R1", "x64", SIDELOAD): "Assassin's Creed Rogue",
     ("R1", "x64", ACH_CORE): "Assassin's Creed Rogue",
     ("R2", "x64", LIGHT_PROXY): "Scott Pilgrim vs. The World: Complete Edition",
+    ("R2", "x64", ACH_CORE): "Scott Pilgrim vs. The World: Complete Edition",
 }
 
 _ACH_FUNCTIONS = frozenset(

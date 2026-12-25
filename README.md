@@ -56,8 +56,9 @@ Ubisoft PC releases span more than a decade of distinct client and loader ABIs â
 | **Uplay / Ubisoft Connect R2 (`upc_r2`)** | `x64` (64-bit) | Light R2 Proxy (`Quick Play`) | Scott Pilgrim vs. The World CE |
 | **Uplay R1, Orbit era** | `x86` (32-bit) | `ach_core` | Far Cry 3 |
 | **Uplay R1** | `x64` (64-bit) | `ach_core` | Far Cry Primal, Assassin's Creed Rogue |
+| **Uplay R2** | `x64` (64-bit) | `ach_core` | Scott Pilgrim vs. The World CE |
 
-`ach_core` has no live test with an R2 game yet; the Light R2 Proxy does. See [`TESTED_GAMES.md`](TESTED_GAMES.md) for every test, including the partial ones.
+See [`TESTED_GAMES.md`](TESTED_GAMES.md) for every test, including the partial ones.
 
 **OS Requirements:** Windows 10 / Windows 11 (64-bit). Compatible with **Achievement Watcher Next** (native `GSE Saves` monitoring) and **Achievement Watcher 1.6.8** (enable *Also Mirror Goldberg Saves*).
 

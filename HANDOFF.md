@@ -100,7 +100,7 @@ the journal, the save file, and the `notification.log` of Achievement Watcher Ne
 
 ## 6. Open points
 
-- **R2 with `ach_core`** has native tests but no live test. Scott Pilgrim vs. The World is the smallest candidate; the Light R2 Proxy already works there.
+- **R2 with `ach_core`** has one live test (Scott Pilgrim vs. The World, `uplay_r2_loader64.dll`). The newer `upc_r2_loader64.dll` and larger games are not tested yet.
 - **Watch_Dogs and Splinter Cell: Blacklist** are recorded as partial with older builds. Test them again.
 - The 8 games added in 1.3.0 are not live-tested.
 - An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.

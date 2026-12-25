@@ -9,7 +9,7 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
   - It saves each unlock to `GSE Saves` itself, so notifications do not depend on the Hub. The Hub reads the same unlocks from an event journal as a backup.
   - It changes only the new unlock in `achievements.json`, never overwrites a file that it cannot read, and leaves a damaged file in place. If the file is in use, it saves the unlock in the background a moment later.
   - About 2 seconds after an unlock it renews the time of the file once. Achievement Watcher Next ignores a change that it notices more than a second late, so slow PCs get a second chance.
-  - Live-tested in Far Cry 3 (x86), Far Cry Primal, and Assassin's Creed Rogue (x64). It has no live test with an R2 game yet.
+  - Live-tested with R1 in Far Cry 3 (x86), Far Cry Primal, and Assassin's Creed Rogue (x64), and with R2 in Scott Pilgrim vs. The World (x64).
 - **AW Next achievement-proxy detection:** the Hub recognises a proxy installed by Achievement Watcher Next and asks before setting up the same game, instead of only recognising AW Next's older Uplay fix.
 - **R2 diagnostics in the bug report:** `R2_TICKET_EMPTY`, `R2_INI_SHADOWED`, and `R2_ACHSAVEPATH_UNSUPPORTED` explain common reasons an R2 game records nothing. Read-only; `Ticket` values are never exported or written.
 - **Proxy options for other tools:** `RecordOnlyAccepted` and `RawUnmappedIds` in `uplay_ach_map.ini`, both off by default. Based on shirow's changes in Achievement Watcher Next.
