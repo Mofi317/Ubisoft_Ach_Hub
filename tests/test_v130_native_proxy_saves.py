@@ -225,3 +225,68 @@ def test_damaged_file_is_set_aside(game: Game) -> None:
     assert set(game.saved()) == {"A_3"}
     copies = [p for p in game.saves.iterdir() if ".corrupt-" in p.name]
     assert [p.read_text(encoding="utf-8") for p in copies] == ['{"A_1": {"earned": true}, oops']
+
+
+@pytest.mark.parametrize("text", [
+    '{"A_1": {"earned": true, "earned_time": 111},}',
+    '{"A_1": {"earned": true, "earned_time": 111,},\n}\n',
+])
+def test_a_trailing_comma_does_not_cost_the_earlier_achievements(game: Game, text: str) -> None:
+    game.file.write_text(text, encoding="utf-8")
+    game.call("3")
+    now = game.saved()
+    assert now["A_1"] == {"earned": True, "earned_time": 111} and now["A_3"]["earned"] is True
+    assert sorted(p.name for p in game.saves.iterdir()) == ["achievements.json"]
+
+
+# The save code alone, with two folders. The DLLs always use the real %APPDATA%, which a test must not touch.
+TWO_FOLDERS = r"""
+#include <cstdio>
+#include <iostream>
+#include "proxy_save.h"
+static void Log(const std::string&) {}
+int main() {
+    std::string cmd, dir, key;
+    while (std::cin >> cmd >> dir >> key) {
+        if (cmd == "save") proxy_save::RetryPending(&Log), proxy_save::Save(std::wstring(dir.begin(), dir.end()), key, &Log);
+        else proxy_save::RetryPending(&Log, true);
+        std::cout << proxy_save::g_pending.size() << std::endl;
+    }
+}
+"""
+
+
+def test_a_blocked_folder_does_not_stop_the_other_one(tmp_path: Path) -> None:
+    tools = _find_mingw64_tools()
+    if tools is None:
+        _skip("MinGW g++ not found")
+    assert tools is not None
+    (tmp_path / "t.cpp").write_text(TWO_FOLDERS, encoding="utf-8")
+    env = dict(os.environ, PATH=f"{tools[0].parent};{os.environ.get('PATH', '')}")
+    subprocess.check_call([str(tools[0]), "-std=c++17", "-O1", "-static", "-Wall", "-Wextra", "-Werror",
+                           "-I", str(ROOT / "native_proxy"), "t.cpp", "-o", "t.exe"], env=env, cwd=tmp_path)
+    for name in ("good", "bad"):
+        (tmp_path / name).mkdir()
+    blocked = tmp_path / "bad" / "achievements.json"
+    blocked.write_text("{}", encoding="utf-8")
+    proc = subprocess.Popen([str(tmp_path / "t.exe")], cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert proc.stdin and proc.stdout
+
+    def run(line: str) -> int:
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(line + "\n")
+        proc.stdin.flush()
+        return int(proc.stdout.readline())
+
+    held = Exclusive(blocked)
+    try:
+        for i, key in enumerate(("K1", "K2", "K3"), 1):
+            assert run(f"save bad {key}") == i
+            assert run(f"save good {key}") == i
+        good = json.loads((tmp_path / "good" / "achievements.json").read_text(encoding="utf-8"))
+        assert sorted(good) == ["K1", "K2", "K3"], "the healthy folder gets every unlock at once"
+    finally:
+        held.release()
+    assert run("quit - -") == 0
+    proc.communicate(timeout=10)
+    assert sorted(json.loads(blocked.read_text(encoding="utf-8"))) == ["K1", "K2", "K3"]

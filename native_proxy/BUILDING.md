@@ -55,26 +55,26 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 1,394,688 | `82e6a571ac21ed853cc35f2c83b7f51de8082f72e320ad7235568a5c3886023c` |
-| `uplay_r1_proxy64.dll` | 1,235,968 | `8dd42ab665eb5be2df51cb68ecbbc6f56c489912500ddcc96d06bf9e867aaa6f` |
-| `uplay_r1_sideload32.dll` | 1,384,960 | `702594606a17d80a9aa9e2d8b0a2266e6a55f1f2d339f8e0cc35554ddb87d252` |
-| `uplay_r1_sideload64.dll` | 1,227,776 | `d069fd513bac30f309877623d9a3d6a653a924e7dd1e11a882ede8804773b760` |
-| `uplay_r2_proxy32.dll` | 1,402,368 | `83c0d6f3d26b39668f077735864d0880b10dc9b07f8a518f6354af64ac2efcb0` |
-| `uplay_r2_proxy64.dll` | 1,235,456 | `503cd1dcf27c95fb6cac7b8e35a55afb8c2027f38582f74a8833d5525008c761` |
+| `uplay_r1_proxy32.dll` | 1,377,280 | `e7f044cc91f37a22416173169dac46f5c542d0c74ea3cfd39c763d51ac0a3fa3` |
+| `uplay_r1_proxy64.dll` | 1,233,408 | `58883396f054a9541d0cf69da7e21831e939414fa3630802a4ec03f935f16012` |
+| `uplay_r1_sideload32.dll` | 1,368,064 | `c334488eda34b42954606aee186ce3c4d28e2c78d28146c59b9d2556f9c94f73` |
+| `uplay_r1_sideload64.dll` | 1,222,144 | `c5ab1f9d8ac1b703141bcb752e8a57d9c2f9769a804d39fdc35a1cbf334b54e0` |
+| `uplay_r2_proxy32.dll` | 1,392,640 | `5cc296d7d3be8f607dbaf35e8aa0b7004288a2277713085a9390e12525166677` |
+| `uplay_r2_proxy64.dll` | 1,231,872 | `252287a3889b8e11591d9586d318e7c4700ea3383e7795332fcf79df618e9b57` |
 
 **MSVC R1 proxies:** toolset 14.44.35207.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `uplay_r1_proxy32.dll` | 351,232 | `ad9357d9cc7f590ffc78a18026736be36e68f1827884692476ca081b705b17af` |
-| `uplay_r1_proxy64.dll` | 432,640 | `e384240fb1340d2a3a1de5ffd4b18933f74a9b5880f1202aeab270020d9401e6` |
+| `uplay_r1_proxy32.dll` | 355,328 | `71dcf498c608a4af5f530e36a62a051a657fa9d31deba07dda5bc105764f65f4` |
+| `uplay_r1_proxy64.dll` | 438,272 | `a4da7afa59de73b8c93917bd663f545b1a55fa7008ef5d449e038f045f2ff160` |
 
 **ach_core:** toolset 14.44.35207.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `ach_core32.dll` | 444,416 | `088761e769ef041a85af9337f335c74d15b8be3de8b7ebd769206740b9863ac6` |
-| `ach_core64.dll` | 540,160 | `0c8b58bfc11c56d868299d2f87f5e82b20e304f5ef99b56198b438c6920da38c` |
+| `ach_core32.dll` | 452,096 | `de7c42b1e0ccc91826988fcc21e546045b5695379ee930bf00e6902f27dda7c0` |
+| `ach_core64.dll` | 550,400 | `70e4339c883507d383613a73f2f12f30f33eff55c55e98dd452adcb4ccbd19e4` |
 
 Update these tables whenever native source, `.def` files, flags, or the version resource change.
 

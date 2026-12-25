@@ -7,6 +7,8 @@
 #include <windows.h>
 
 #include <ctime>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,11 +32,12 @@ struct Pending {
     std::string  key;
     long long    ts;
 };
-// Unlocks that no attempt has saved yet, and when they may be tried again: some games repeat their unlocks
-// on every frame, and one attempt can hold the game thread for a second. Used under the caller's lock.
+// Unlocks that no attempt has saved yet, and when their folder may be tried again: some games repeat their
+// unlocks on every frame, and one attempt can hold the game thread for a second. Every folder counts for
+// itself, so a folder that never works does not stop the others. Used under the caller's lock.
 constexpr ULONGLONG kRetryDelayMs = 5000;
-inline std::vector<Pending> g_pending;
-inline ULONGLONG            g_nextTry = 0;
+inline std::vector<Pending>              g_pending;
+inline std::map<std::wstring, ULONGLONG> g_nextTry;
 
 inline std::string Escape(const std::string& s) {
     static const char kHex[] = "0123456789abcdef";
@@ -128,6 +131,27 @@ inline bool MoveWithRetry(const std::wstring& from, const std::wstring& to) {
     return false;
 }
 
+// Removes commas directly before `}` or `]`, the usual slip in a file edited by hand. Text in quotes stays.
+inline std::string WithoutTrailingCommas(const std::string& s) {
+    std::string out;
+    bool quoted = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (quoted && c == '\\' && i + 1 < s.size()) {
+            out += c;
+            out += s[++i];
+            continue;
+        }
+        if (c == '"') quoted = !quoted;
+        if (!quoted && c == ',') {
+            const size_t next = s.find_first_not_of(" \t\r\n", i + 1);
+            if (next != std::string::npos && (s[next] == '}' || s[next] == ']')) continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
 inline Status SaveOnce(const std::wstring& dir, const std::string& key, long long ts, LogFn log) {
     const DirLock lock(dir);
     if (!lock.held()) {
@@ -135,15 +159,21 @@ inline Status SaveOnce(const std::wstring& dir, const std::string& key, long lon
         return Status::Failed;
     }
     const std::wstring file = dir + L"\\achievements.json";
-    std::string text;
-    if (!ReadAll(file, text)) {
-        log("WARNING: achievements.json is in use by another program and was left as it is; will retry " + key);
-        return Status::Failed;
+    std::string text, merged;
+    ach_core::JsonMergeResult res = ach_core::JsonMergeResult::Corrupt;
+    // A damaged file is read again: a program that does not use the lock may still be writing it.
+    for (int attempt = 0; attempt < 3 && res == ach_core::JsonMergeResult::Corrupt; ++attempt) {
+        if (attempt > 0) Sleep(50);
+        if (!ReadAll(file, text)) {
+            log("WARNING: achievements.json is in use by another program and was left as it is; will retry " + key);
+            return Status::Failed;
+        }
+        if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+        res = ach_core::MergeUnlockIntoJson(text, Escape(key), ts, merged);
     }
-    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
-
-    std::string merged;
-    ach_core::JsonMergeResult res = ach_core::MergeUnlockIntoJson(text, Escape(key), ts, merged);
+    if (res == ach_core::JsonMergeResult::Corrupt) {
+        res = ach_core::MergeUnlockIntoJson(WithoutTrailingCommas(text), Escape(key), ts, merged);
+    }
     if (res == ach_core::JsonMergeResult::AlreadyEarned) return Status::AlreadyEarned;
     if (res == ach_core::JsonMergeResult::TooDeep) {
         log("ERROR: achievements.json is nested too deeply to edit; left as it is");
@@ -174,28 +204,35 @@ inline Status SaveOnce(const std::wstring& dir, const std::string& key, long lon
 
 // Tries the unlocks again that could not be saved before, with their original time. `now` skips the delay.
 inline void RetryPending(LogFn log, bool now = false) {
-    if (g_pending.empty() || (!now && GetTickCount64() < g_nextTry)) return;
     std::vector<Pending> left;
-    bool blocked = false;
+    std::set<std::wstring> blocked;
     for (const Pending& p : g_pending) {
-        blocked = blocked || SaveOnce(p.dir, p.key, p.ts, log) == Status::Failed;
-        if (blocked) left.push_back(p);
-        else log("Saved on retry: " + p.key);
+        if (blocked.count(p.dir) == 0 && (now || GetTickCount64() >= g_nextTry[p.dir])) {
+            if (SaveOnce(p.dir, p.key, p.ts, log) != Status::Failed) {
+                log("Saved on retry: " + p.key);
+                continue;
+            }
+            g_nextTry[p.dir] = GetTickCount64() + kRetryDelayMs;
+        }
+        blocked.insert(p.dir); // keeps the order of the unlocks, and one failure per folder is enough
+        left.push_back(p);
     }
     g_pending.swap(left);
-    if (blocked) g_nextTry = GetTickCount64() + kRetryDelayMs;
 }
 
 // `dir` must exist. After `Failed` the unlock is kept for RetryPending.
 inline Status Save(const std::wstring& dir, const std::string& key, LogFn log) {
+    bool waiting = false;
     for (const Pending& p : g_pending) {
-        if (p.dir == dir && p.key == key) return Status::Failed;
+        if (p.dir != dir) continue;
+        if (p.key == key) return Status::Failed;
+        waiting = true;
     }
     const long long ts = static_cast<long long>(std::time(nullptr));
-    if (g_pending.empty() || GetTickCount64() >= g_nextTry) {
+    if (!waiting || GetTickCount64() >= g_nextTry[dir]) {
         const Status st = SaveOnce(dir, key, ts, log);
         if (st != Status::Failed) return st;
-        g_nextTry = GetTickCount64() + kRetryDelayMs;
+        g_nextTry[dir] = GetTickCount64() + kRetryDelayMs;
     }
     g_pending.push_back({dir, key, ts});
     return Status::Failed;
