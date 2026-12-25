@@ -20,6 +20,7 @@ Tabs:
 
 from __future__ import annotations
 
+import configparser
 import ctypes
 import json
 import os
@@ -112,7 +113,8 @@ from core.file_deployer import (  # noqa: E402
     FileDeployer,
     RestrictedTargetError,
 )
-from core.game_ids import game_uplay_ids, sanitize_game_entry  # noqa: E402
+from core.achievements_repair import RepairPlan, is_earned  # noqa: E402
+from core.game_ids import game_steam_appid, game_uplay_ids, sanitize_game_entry  # noqa: E402
 from core.gse_writer import CorruptAchievementsError, GSESavesWriter, default_gse_saves_root  # noqa: E402
 from core.ini_manager import (  # noqa: E402
     IniDocument,
@@ -124,6 +126,7 @@ from core.mapper import (  # noqa: E402
     export_achievements_schema,
     get_achievement_metadata,
     load_custom_mappings_for_game,
+    load_ini_mapping,
     map_achievement_id,
 )
 from core.pe_detector import (  # noqa: E402
@@ -146,6 +149,7 @@ from core.proxy_deployer import (  # noqa: E402
     find_installed_ach_core_carrier,
     is_universal_proxy_dll,
     is_universal_sideload_dll,
+    load_deployment_manifest,
     parse_proxy_log,
     QuickPlayLaunch,
     record_deployment_in_manifest,
@@ -3498,59 +3502,147 @@ class UbisoftAchHubGUI:
             f"[GSE Editor] Relock [{game['name']}] {raw_id} -> {res.api_key} ({res.status}: {res.target_path})"
         )
 
+    def _folders_of_game(self, game: Dict[str, Any]) -> List[Path]:
+        """Folders that can hold the event journal and `[Map]` of this game: selected, registered, or set up before."""
+        ids = {game_steam_appid(game), str(game.get("slug") or ""), *game_uplay_ids(game)}  # a setup records one of them
+        try:
+            setups = [e for e in load_deployment_manifest()["games"].values() if isinstance(e, dict)]
+        except OSError as exc:
+            self._log_threadsafe(f"[Repair] The list of setups could not be read: {exc}")
+            setups = []
+        found = [prof.game_dir for prof in self.config.registered_games if prof.game_key == game.get("slug")]
+        foreign = [prof.game_dir for prof in self.config.registered_games if prof.game_key != game.get("slug")]
+        for entry in setups:
+            folders = [str(entry.get("game_dir") or ""), str(entry.get("exe_dir") or "")]
+            owner = str(entry.get("game_id") or "")
+            if owner and owner in ids:
+                found += folders
+            elif owner:
+                foreign += folders
+
+        def key(folder: str) -> str:
+            return os.path.normcase(os.path.normpath(folder))
+
+        chosen = self.game_dir_var.get().strip()
+        if chosen and key(chosen) not in {key(folder) for folder in foreign if folder}:  # it may still be the last game's folder
+            found.insert(0, chosen)
+        unique: Dict[str, Path] = {}
+        for folder in found:
+            if folder and os.path.isdir(folder):
+                unique.setdefault(key(folder), Path(folder))
+        return list(unique.values())
+
+    def _titles_by_name(self, game: Dict[str, Any], folders: Sequence[Path]) -> Dict[str, List[str]]:
+        """{achievement name: its titles} for every name that this game can have here, custom names included."""
+        name_maps: List[Dict[int, str]] = [{}, load_custom_mappings_for_game(game, self.mappings_dir)]
+        for folder in folders:
+            for ini in (ini for name in ("ach_core.ini", "uplay_ach_map.ini") for ini in (folder / name, *folder.glob(f"*/{name}"))):
+                if ini.is_file():
+                    try:
+                        name_maps.append(load_ini_mapping(ini))
+                    except (OSError, ValueError, configparser.Error) as exc:
+                        self._log_threadsafe(f"[Repair] '{ini}' could not be read: {exc}")
+        titles: Dict[str, List[str]] = {name: [] for name_map in name_maps for name in name_map.values()}
+        for ach_id in game.get("achievements") or {}:
+            title = get_achievement_metadata(ach_id, game)[0]
+            for name_map in name_maps:
+                name = map_achievement_id(ach_id, game, custom_map=name_map)
+                if name:
+                    own = titles.setdefault(name, [])
+                    if isinstance(title, str) and title and title not in own:
+                        own.append(title)
+        return titles
+
     def _repair_achievements_file(self) -> None:
         """Rebuild a damaged achievements.json from what is still intact in it, then add newer unlocks by a sync."""
         game = self._current_game()
-        appid = str(game["steam_appid"])
+        appid = game_steam_appid(game)
         title = "Repair Achievements File"
-        names = {}
-        for ach_id in game.get("achievements") or {}:
-            title_text = get_achievement_metadata(ach_id, game)[0]
-            if title_text:
-                names[map_achievement_id(ach_id, game)] = title_text
+        if not appid:
+            messagebox.showerror(title, f"'{game.get('name')}' has no valid Steam AppID.")
+            return
+        folders = self._folders_of_game(game)
+        titles = self._titles_by_name(game, folders)
         writer = self._build_writer()
+        target = writer.target_path_for(appid)
         try:
-            plan = writer.plan_repair(appid, names)
-        except OSError as exc:
+            plans = writer.plan_repair(appid, titles)
+        except (ValueError, OSError) as exc:
             messagebox.showerror(title, f"The file could not be read:\n{exc}")
             return
-        if not plan.damaged:
-            state = f"is fine ({len(plan.entries)} entries)" if plan.original else "does not exist yet"
+        if not plans:
+            state = "is fine" if target.is_file() else "does not exist yet"
             messagebox.showinfo(title, f"The achievements file of '{game['name']}' {state}. Nothing to repair.")
             return
-        kept = [
-            str(names.get(key) or entry.get("displayName") or key)
-            for key, entry in plan.entries.items()
-            if isinstance(entry, dict) and entry.get("earned") is True
-        ]
-        listed = "\n".join(f"- {name}" for name in kept[:12]) + (f"\n... and {len(kept) - 12} more" if len(kept) > 12 else "")
-        found = (
-            f"{len(kept)} unlocked achievement(s) can still be read and will be kept:\n{listed}".rstrip(":\n")
-            if plan.entries
-            else "No achievement can be read from it any more, so the new file starts empty."
-        )
+
+        def label(name: str, entry: Any = None) -> str:
+            if titles.get(name):
+                return titles[name][0]
+            own = entry.get("displayName") if isinstance(entry, dict) else None
+            return f"{own} ({name})" if own else name  # not a name of this game, so it is shown
+
+        def listed(labels: Sequence[str]) -> str:
+            labels = list(dict.fromkeys(labels))
+            more = f"\n... and {len(labels) - 12} more" if len(labels) > 12 else ""
+            return "\n".join(f"- {text}" for text in labels[:12]) + more
+
+        def describe(plan: RepairPlan) -> str:
+            what = "Achievements file" if plan.path == target else "Goldberg copy"
+            kept = [label(name, plan.entries[name]) for name in plan.earned]
+            text = f"{what}: {plan.path}\n"
+            text += f"{len(kept)} unlocked achievement(s) can still be read and will be kept" + (f":\n{listed(kept)}" if kept else ".")
+            if plan.doubtful:
+                text += f"\n\nNot certain any more, so they are left out:\n{listed([label(name) for name in plan.doubtful])}"
+            return text
+
+        found = "\n\n".join(describe(plan) for plan in plans)
         if writer.dry_run:
             messagebox.showinfo(title, f"{found}\n\nDry Run is on: nothing was changed.")
             return
         if not messagebox.askyesno(
             title,
-            f"The achievements file of '{game['name']}' is damaged.\n\n{found}\n\n"
-            "The damaged file stays beside it as a copy. Unlocks that the game reported later are added again if its "
-            "event journal has them.\n\nRepair it now?",
+            f"A saved file of '{game['name']}' is damaged.\n\n{found}\n\n"
+            "The damaged file stays beside it as a copy. Unlocks that are missing are added again if the event journal of "
+            "the game has them.\n\nRepair it now?",
             icon="warning",
         ):
             return
-        try:
-            backup = writer.apply_repair(appid, plan)
-        except (ValueError, OSError) as exc:
-            messagebox.showerror(title, f"Nothing was changed:\n{exc}")
+
+        backups, repaired = [], []
+        for plan in plans:
+            try:
+                backups.append(str(writer.apply_repair(appid, plan)))
+                repaired.append(plan)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror(title, f"This file was not changed:\n{plan.path}\n\n{exc}")
+                continue
+            self._log_threadsafe(
+                f"[Repair] {plan.path}: kept {len(plan.entries)} entries, unlocked: {', '.join(plan.earned) or 'none'}; "
+                f"left out: {', '.join(plan.doubtful) or 'none'}; damaged file -> {backups[-1]}"
+            )
+        if not backups:
             return
-        self._log_threadsafe(
-            f"[Repair] {plan.path}: kept {len(plan.entries)} entries, unlocked: {', '.join(kept) or 'none'}; damaged file -> {backup}"
-        )
-        self._sync_existing()
-        total = sum(1 for e in writer.read_achievements(appid).values() if isinstance(e, dict) and e.get("earned") is True)
-        messagebox.showinfo(title, f"Repaired. {total} unlocked achievement(s) are saved now.\n\nCopy of the damaged file:\n{backup}")
+
+        copies = "\n\nCopy of the damaged file:\n" + "\n".join(backups)
+        try:
+            self._build_adapter().sync_existing(game, writer, game_dir=folders[0] if folders else None)
+            for folder in folders:  # the selected adapter may be another one, and then it does not read the journal
+                self._build_adapter("ach_core", use_log_override=False).sync_existing(game, writer, game_dir=folder)
+            results = []
+            for plan in repaired:
+                entries = writer.read_achievements(appid, goldberg_copy=plan.path != target)
+                now = {text for name, entry in entries.items() if is_earned(entry) for text in (name, label(name, entry))}
+                missing = [label(name) for name in plan.doubtful if name not in now and label(name) not in now]
+                count = sum(1 for entry in entries.values() if is_earned(entry))
+                results.append(
+                    f"{'Achievements file' if plan.path == target else 'Goldberg copy'} repaired. "
+                    f"{count} unlocked achievement(s) are saved now."
+                    + (f"\nStill left out:\n{listed(missing)}" if missing else "")
+                )
+        except (ValueError, OSError) as exc:
+            messagebox.showwarning(title, f"Repaired, but newer unlocks could not be added:\n{exc}{copies}")
+            return
+        messagebox.showinfo(title, "\n\n".join(results) + copies)
 
     def _reset_game_achievements(self) -> None:
         game = self._current_game()
@@ -3622,10 +3714,10 @@ class UbisoftAchHubGUI:
     def _load_gse_json_into_editor(self) -> None:
         game = self._current_game()
         writer = self._build_writer()
-        target = writer.target_path_for(game["steam_appid"])
         try:
+            target = writer.target_path_for(game["steam_appid"])
             data = writer.read_achievements(game["steam_appid"])
-        except (CorruptAchievementsError, OSError) as exc:
+        except (ValueError, OSError) as exc:  # CorruptAchievementsError is a ValueError
             messagebox.showerror("GSE JSON Editor", str(exc))
             return
         self._editor_gse_appid = str(game["steam_appid"])

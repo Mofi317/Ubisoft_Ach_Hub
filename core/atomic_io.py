@@ -266,7 +266,6 @@ def quarantine_corrupt_file(path: Path, *, move: bool = True) -> Optional[Path]:
             except OSError:
                 shutil.copy2(target, candidate)
                 return candidate
-        shutil.copy2(target, candidate)
-        return candidate
+        return atomic_copy_file(target, candidate)  # on the disk before the caller replaces the original
     except OSError:
         return None

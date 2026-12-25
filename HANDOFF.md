@@ -40,6 +40,9 @@ Each of these was a real bug or a decision after a live test.
 - Never replace an `achievements.json` that could not be read. "Cannot open" is not "empty".
 - Change only the new unlock. Keep names, progress, locked entries, and unknown fields.
 - Every writer takes `.ach_write.lock` in the game's save folder first.
+- A repair never unlocks anything by mistake. An entry counts only as far as it can be read without a gap from its own `{`;
+  a block of zeros separates what stands on both sides. Without a clear `earned`, the entry is listed as doubtful and left
+  out. An achievement that is locked or was relocked later is never taken from the Goldberg copy.
 - Do not add fields to `achievements.json`; other programs read it. Relock times are in the Hub's own `relock_times.json`.
 - A damaged file stays in place for `ach_core` and the Hub. Light Proxy moves it to `.corrupt-<time>`; that is intended.
 - Achievement Watcher Next ignores a change that it handles more than 1000 ms after the file time. That is why
@@ -61,7 +64,7 @@ Each of these was a real bug or a decision after a live test.
 **Setup**
 - Refuse games with Easy Anti-Cheat or BattlEye in every setup path.
 - Setups in one game are stacked: the older record is kept in `entry["previous"]`. Rollback undoes the newest first.
-- A dry run changes nothing, including the rollback record.
+- A dry run changes nothing, including the rollback record. Looking at a damaged file for a repair must not create a copy of it.
 - Keep the user's INI edits and save the previous file in `ini_history`.
 
 **Facts worth knowing**
@@ -99,7 +102,9 @@ the journal, the save file, and the `notification.log` of Achievement Watcher Ne
 3. Rebuild the DLLs, update `BUILDING.md`, and run the full check above. Test the final DLLs in a real game.
 4. Push to `beta`. This runs the CI job "Public Release Build Smoke Test", which feature branches skip.
 5. Merge into `main` and push the tag `vx.y.z`. CI builds and tests the package again and prepares a **draft** release with the
-   ZIP and `SHA256SUMS.txt`. If anything fails, there is no draft.
+   ZIP and `SHA256SUMS.txt` (`tools/draft_release.sh`). A draft that exists already is replaced, also after the tag was moved or
+   an upload failed, so write the text in `CHANGELOG.md` and not in the draft. A published release is never changed: then the
+   job fails unless the files are the same.
 6. Open the draft on the Releases page, download the ZIP from it, start the EXE once, and click **Publish release**.
 
 The draft step was added after v1.3.0, so v1.3.1 is the first release that uses it. If it fails, build the ZIP with
@@ -109,11 +114,14 @@ The draft step was added after v1.3.0, so v1.3.1 is the first release that uses 
 
 - **R2 with `ach_core`** has one live test (Scott Pilgrim vs. The World, `uplay_r2_loader64.dll`). The newer `upc_r2_loader64.dll` and larger games are not tested yet.
 - **Watch_Dogs and Splinter Cell: Blacklist** are recorded as partial with older builds. Test them again.
-- The 8 games added in 1.3.0 are not live-tested.
+- Of the 8 games added in 1.3.0, only Valiant Hearts is live-tested.
 - An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.
 - If the application folder is read-only, the Hub keeps its first copy of `games_db.json` after an update. Merging the shipped
   file was rejected, because it would bring back games that the user removed.
-- **Repair File** cannot recognise an entry whose own name lost a character if the entry has no title (`ach_core` writes none). That is
-  why the question lists the achievements first.
+- **Repair File** cannot see text that is missing without a trace, for example after a slip in an editor that joins two
+  entries, or a name that lost a character. A title that belongs to another achievement gives it away, but `ach_core` writes no
+  titles. That is why the question lists the achievements first.
+- **Repair File** leaves out an unlock if the damage is before `earned` in its entry. The Hub sorts the fields, so there a wrong
+  character in a description is enough. The journal of `ach_core` brings it back; the proxies have no journal.
 - Unlocks are flushed to disk a moment after the save. A power failure in that moment can lose the newest one.
 - `ach_core_version.rc` has its own version number (2.0.0.0), independent of the Hub.

@@ -8,11 +8,18 @@ import os
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Optional
+from typing import Any, Callable, Collection, Dict, Iterator, List, Mapping, Optional
 
-from core.achievements_repair import RepairPlan, move_misnamed, salvage_entries
+from core.achievements_repair import (
+    MAX_REPAIR_BYTES,
+    RepairPlan,
+    Salvage,
+    is_earned,
+    salvage_entries,
+    without_foreign_titles,
+)
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
     clear_readonly_attribute,
@@ -101,7 +108,7 @@ def normalize_unix_timestamp(value: Any, fallback: Optional[int] = None) -> int:
             num = float(value)
         else:
             return default_val
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default_val
 
     if num <= 0 or num != num or num == float("inf"):  # NaN / <=0 / inf
@@ -225,18 +232,7 @@ class GSESavesWriter:
             raise ValueError(f"Unsafe steam_appid path segment: {steam_appid!r}")
         return appid
 
-    @staticmethod
-    def _is_earned(entry: Any) -> bool:
-        if not isinstance(entry, dict):
-            return False
-        val = entry.get("earned", False)
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, (int, float)):
-            return val != 0
-        if isinstance(val, str):
-            return val.strip().lower() in ("1", "true", "yes")
-        return False
+    _is_earned = staticmethod(is_earned)
 
     @staticmethod
     def _read_existing(path: Path) -> Dict[str, Any]:
@@ -413,9 +409,9 @@ class GSESavesWriter:
             force=force,
         )
 
-    def read_achievements(self, steam_appid: str) -> Dict[str, Any]:
-        """Read current achievements.json payload for `steam_appid` from primary GSE Saves."""
-        target = self.target_path_for(steam_appid)
+    def read_achievements(self, steam_appid: str, *, goldberg_copy: bool = False) -> Dict[str, Any]:
+        """Read current achievements.json payload for `steam_appid` from primary GSE Saves (or from the Goldberg copy)."""
+        target = self.mirror_path_for(steam_appid) if goldberg_copy else self.target_path_for(steam_appid)
         with _locked_target_paths(target):
             return self._read_existing(target)
 
@@ -513,43 +509,78 @@ class GSESavesWriter:
             self._note_relock(appid, "*", relock_data)
         return affected
 
-    def plan_repair(self, steam_appid: str, titles: Optional[Dict[str, str]] = None) -> RepairPlan:
-        """Look at achievements.json and work out what a repair can keep. Changes nothing.
+    def plan_repair(self, steam_appid: str, titles: Optional[Mapping[str, Collection[str]]] = None) -> List[RepairPlan]:
+        """Work out what a repair can keep of achievements.json and of its Goldberg copy. Writes nothing.
 
-        `titles` ({name: title} of the game) helps to recognise entries whose own name is damaged.
+        Returns one plan for each damaged file. `titles` ({name: its titles} of the game) shows which names are real and
+        which unlocks carry the title of another achievement.
         """
-        target = self.target_path_for(steam_appid)
-        mirror = self.mirror_path_for(steam_appid) if self.mirror_goldberg_steam else None
-        with _locked_target_paths(target, mirror):
-            raw = target.read_bytes() if target.is_file() else b""
-            damaged, entries = salvage_entries(raw)
-            if damaged and titles:
-                entries = move_misnamed(entries, titles)
-            if damaged and mirror is not None:
-                try:
-                    copy = self._read_existing(mirror)
-                except (CorruptAchievementsError, OSError):
-                    copy = {}
-                for key, entry in copy.items():  # the second copy may hold what was lost here
-                    if key not in entries or (self._is_earned(entry) and not self._is_earned(entries[key])):
-                        entries[key] = entry
-        return RepairPlan(path=target, original=raw, damaged=damaged, entries=entries)
+        titles = titles or {}
+        files = [self.target_path_for(steam_appid)]
+        if self.mirror_goldberg_steam:
+            files.append(self.mirror_path_for(steam_appid))
+        with _locked_target_paths(*files):
+            contents = [self._read_for_repair(path) for path in files]
+        found = [without_foreign_titles(salvage_entries(raw, titles), titles) for raw in contents]
+        if not any(own.damaged for own in found):
+            return []
+        if len(found) > 1:
+            found[1] = self._without_relocked(steam_appid, found[1], found[0].entries)
 
-    def apply_repair(self, steam_appid: str, plan: RepairPlan) -> Path:
-        """Write the plan and return the copy of the damaged file. Without that copy nothing is changed."""
-        target = self.target_path_for(steam_appid)
-        if plan.path != target or not plan.damaged:
-            raise ValueError("this file does not need a repair")
+        plans = []
+        for index, own in enumerate(found):
+            if not own.damaged:
+                continue
+            entries = dict(own.entries)
+            for other in found:  # the other file may hold what was lost in this one
+                for name, entry in other.entries.items():
+                    entries.setdefault(name, entry)
+            doubtful = tuple(name for name in own.doubtful if name not in entries)
+            plans.append(RepairPlan(files[index], contents[index], entries, doubtful))
+        return plans
+
+    def _without_relocked(self, steam_appid: str, copy: Salvage, main_entries: Mapping[str, Any]) -> Salvage:
+        """The Goldberg copy without unlocks that the user took back: a relock can miss the copy."""
+        relocked = self.relock_times(steam_appid)
+
+        def taken_back(name: str, entry: Any) -> bool:
+            if not is_earned(entry):
+                return False
+            if name in main_entries:
+                return not is_earned(main_entries[name])
+            when = max(relocked.get(name, 0), relocked.get("*", 0))
+            return when > 0 and normalize_unix_timestamp(entry.get("earned_time"), fallback=0) <= when
+
+        return replace(copy, entries={name: entry for name, entry in copy.entries.items() if not taken_back(name, entry)})
+
+    @staticmethod
+    def _read_for_repair(path: Path) -> bytes:
+        if not path.is_file():
+            return b""
+        if path.stat().st_size > MAX_REPAIR_BYTES:
+            raise OSError(f"'{path}' is too large to be an achievements file")
+        return path.read_bytes()
+
+    def apply_repair(self, steam_appid: str, plan: RepairPlan) -> Optional[Path]:
+        """Write the plan and return the copy of the damaged file. Without that copy nothing is changed.
+
+        Returns None in a dry run.
+        """
+        target = plan.path
+        if target not in (self.target_path_for(steam_appid), self.mirror_path_for(steam_appid)):
+            raise ValueError(f"'{target}' does not belong to this game")
+        if self.dry_run:
+            return None
         with _locked_target_paths(target), _file_update_lock(target, dry_run=False):
             if target.read_bytes() != plan.original:
-                raise ValueError("achievements.json has changed since it was checked. Try again.")
+                raise ValueError(f"'{target}' has changed since it was checked. Try again.")
             written = int(target.stat().st_mtime)
             backup = quarantine_corrupt_file(target, move=False)
             if backup is None or backup.read_bytes() != plan.original:
                 raise OSError(f"Could not make a copy of '{target}'")
             entries: Dict[str, Any] = {}
             for key, entry in plan.entries.items():
-                if self._is_earned(entry):  # a time that was lost becomes the time of the damaged file
+                if is_earned(entry):  # a time that was lost becomes the time of the damaged file
                     entry = {**entry, "earned_time": normalize_unix_timestamp(entry.get("earned_time"), fallback=written)}
                 entries[key] = entry
             self._atomic_write_json(target, entries)
