@@ -9392,7 +9392,7 @@
       "key_prefix": "VHTGW_Ach_",
       "zero_pad": 0,
       "achievement_count": 20,
-      "notes": "Achievement data from Steam; not live-tested yet.",
+      "notes": "Achievement data from Steam; live-tested with achievement 1.",
       "achievements": {
         "1": {
           "api": "VHTGW_Ach_1",
