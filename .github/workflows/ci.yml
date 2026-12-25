@@ -8,6 +8,11 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+# If a tag is moved, the run of the old commit must stop: it could replace the draft of the new one with an old ZIP.
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     name: Test (Windows / Python ${{ matrix.python-version }})
@@ -149,14 +154,4 @@ jobs:
       - name: Prepare the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "A release for $TAG already exists and was left unchanged."
-            exit 0
-          fi
-          python3 tools/release_notes.py "$TAG" notes.md
-          (cd package && sha256sum -c SHA256SUMS.txt)
-          gh release create "$TAG" --draft --verify-tag \
-            --title "Universal Ubisoft Achievements Hub $TAG" --notes-file notes.md \
-            "package/Ubisoft_Ach_Hub_${TAG}_Public.zip" package/SHA256SUMS.txt
+        run: bash tools/draft_release.sh "$GITHUB_REF_NAME" package
