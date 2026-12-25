@@ -17,7 +17,6 @@ Achievement Watcher Next (`emuSave.js`, `emuSaveRoots.js`, `rldBlob.js`, `sse.js
 
 from __future__ import annotations
 
-import configparser
 import json
 import re
 import struct

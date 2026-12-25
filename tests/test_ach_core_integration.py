@@ -119,7 +119,7 @@ def _make_legacy_proxy_dll(arch: str = "x64") -> bytes:
         arch=arch,
         is_dll=True,
         static_imports={"KERNEL32.dll": ["LoadLibraryW"]},
-        exports=[PROXY_MARKER_EXPORT, "UPLAY_Startup", "UPLAY_ACH_EarnAchievement"],
+        exports=[PROXY_MARKER_EXPORT, "UPLAY_Startup", "UPLAY_ACH_EarnAchievement", "UPLAY_Quit"],
     )
 
 

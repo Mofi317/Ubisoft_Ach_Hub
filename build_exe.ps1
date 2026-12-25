@@ -172,6 +172,7 @@ Note:
 This Public build ships with ach_core, our open-source Light R1 & R2 Proxies and the version.dll Side-load IAT Hook. Quick Play picks ach_core first; it adds one DLL and leaves the game's Ubisoft loader untouched.
 Optional LumaPlay / signed Ubisoft loaders can be placed inside runtime\ (see runtime\README.md).
 If Windows Defender flags a proxy DLL, add an exclusion for this folder and your game folder.
+Windows 11: Smart App Control blocks programs and DLLs without a signature, and ours have none yet. It has no exception for a single program, so the Hub cannot work while it is on.
 For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
 
 System & Side-load Notes:

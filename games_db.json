@@ -10,7 +10,9 @@
       "exe": "AC4BFSP.exe",
       "uplay_ids": [
         "273",
-        "437"
+        "437",
+        "441",
+        "442"
       ],
       "steam_appid": "242050",
       "key_prefix": "ACBF_Ach_",
@@ -327,7 +329,8 @@
       "arch": "x86",
       "exe": "farcry3.exe",
       "uplay_ids": [
-        "46"
+        "46",
+        "101"
       ],
       "steam_appid": "220240",
       "key_prefix": "FarCry3_Ach_",
@@ -520,7 +523,13 @@
       "arch": "x64",
       "exe": "watch_dogs.exe",
       "uplay_ids": [
-        "274"
+        "274",
+        "541",
+        "543",
+        "545",
+        "741",
+        "828",
+        "1428"
       ],
       "steam_appid": "243470",
       "key_prefix": "WatchDogs_Ach_",
@@ -784,7 +793,10 @@
       "uplay_ids": [
         "895",
         "934",
-        "1187"
+        "1187",
+        "1186",
+        "1661",
+        "1662"
       ],
       "steam_appid": "311560",
       "key_prefix": "ACRogue_Ach_",
@@ -1031,7 +1043,8 @@
       "arch": "x64",
       "exe": "ACOrigins.exe",
       "uplay_ids": [
-        "3539"
+        "3539",
+        "4923"
       ],
       "steam_appid": "582160",
       "key_prefix": "",
@@ -1602,7 +1615,9 @@
       "exe": "ACU.exe",
       "uplay_ids": [
         "720",
-        "857"
+        "857",
+        "944",
+        "945"
       ],
       "steam_appid": "289650",
       "key_prefix": "ACU_Ach_",
@@ -1905,7 +1920,10 @@
       "exe": "ACS.exe",
       "uplay_ids": [
         "1875",
-        "1957"
+        "1957",
+        "1955",
+        "1956",
+        "1958"
       ],
       "steam_appid": "368500",
       "key_prefix": "ACSyn_Ach_",
@@ -2686,7 +2704,8 @@
       "exe": "ACValhalla.exe",
       "uplay_ids": [
         "13504",
-        "13505"
+        "13505",
+        "7013"
       ],
       "steam_appid": "2208920",
       "key_prefix": "ACValhalla_Ach_",
@@ -3173,7 +3192,8 @@
       "arch": "x64",
       "exe": "ACMirage.exe",
       "uplay_ids": [
-        "6100"
+        "6100",
+        "6101"
       ],
       "steam_appid": "3035570",
       "key_prefix": "ACMirage_Ach_",
@@ -3496,7 +3516,8 @@
       "exe": "FarCry4.exe",
       "uplay_ids": [
         "420",
-        "856"
+        "856",
+        "969"
       ],
       "steam_appid": "298110",
       "key_prefix": "FarCry4_Ach_",
@@ -4738,7 +4759,8 @@
       "arch": "x64",
       "exe": "FarCry6.exe",
       "uplay_ids": [
-        "5266"
+        "5266",
+        "920"
       ],
       "steam_appid": "2369390",
       "key_prefix": "FC6_Ach_",
@@ -5543,7 +5565,8 @@
       "arch": "x64",
       "exe": "WatchDogsLegion.exe",
       "uplay_ids": [
-        "3353"
+        "3353",
+        "7017"
       ],
       "steam_appid": "2239550",
       "key_prefix": "WDLegion_Ach_",
@@ -5805,7 +5828,8 @@
       "arch": "x64",
       "exe": "ImmortalsFenyxRising.exe",
       "uplay_ids": [
-        "5405"
+        "5405",
+        "62326"
       ],
       "steam_appid": "2221920",
       "key_prefix": "FenyxRising_Ach_",
@@ -6163,7 +6187,8 @@
       "exe": "Blacklist_DX11_game.exe",
       "uplay_ids": [
         "91",
-        "449"
+        "449",
+        "444"
       ],
       "steam_appid": "235600",
       "key_prefix": "SCBL_Ach_",
@@ -6818,7 +6843,8 @@
       "arch": "x64",
       "exe": "afop.exe",
       "uplay_ids": [
-        "4740"
+        "4740",
+        "5093"
       ],
       "steam_appid": "2840770",
       "key_prefix": "AFOP_Ach_",
@@ -7095,7 +7121,8 @@
       "arch": "x64",
       "exe": "outlaws.exe",
       "uplay_ids": [
-        "17903"
+        "17903",
+        "64181"
       ],
       "steam_appid": "2842040",
       "key_prefix": "Outlaws_Ach_",
@@ -7407,7 +7434,8 @@
       "arch": "x86",
       "exe": "ACRSP.exe",
       "uplay_ids": [
-        "40"
+        "40",
+        "59"
       ],
       "steam_appid": "201870",
       "key_prefix": "ACRevelations_Ach_",

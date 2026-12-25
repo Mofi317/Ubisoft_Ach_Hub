@@ -50,7 +50,9 @@ from core.pe_detector import (
     is_ali213_emulator_dll,
     is_ali213_emulator_pe,
     match_ach_core_for_exe,
+    missing_proxy_exports,
     parse_pe,
+    refuses_replaced_loader,
 )
 from core.runtime_paths import DATA_ROOT, get_writable_data_dir, resolve_runtime_root
 
@@ -110,14 +112,14 @@ class ProxyLogReport:
 _PROXY_INIT_RE = re.compile(
     r"\[(?P<tag>R2-x64|R2-x86|x64|x86)\]\s+Universal(?:\s+R2)?\s+Proxy initialized\.\s+"
     r"Self=(?P<self>[^\s|]+)\s*\|\s*Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LOADED|MISSING)\)\s*\|\s*"
-    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
+    r"SteamAppId=(?P<appid>\(not set\)|[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
     r"MapEntries=(?P<entries>\d+)\s*\|\s*IdOffset=(?P<offset>-?\d+)"
 )
 _PROXY_EARLY_LOAD_RE = re.compile(
     r"\[(?P<tag>R2-x64|R2-x86|x64|x86)\]\s+DLL loaded:\s+"
     r"Self=(?P<self>[^\s|]+)\s*\|\s*Base=0x[0-9a-fA-F]+\s*\|\s*"
     r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LAZY|LOADED|MISSING)\)\s*\|\s*"
-    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
+    r"SteamAppId=(?P<appid>\(not set\)|[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*WriteGoldberg=[01]\s*\|\s*"
     r"MapEntries=(?P<entries>\d+)\s*\|\s*IdOffset=(?P<offset>-?\d+)"
 )
 _PROXY_UNLOCK_RE = re.compile(
@@ -794,6 +796,26 @@ def deploy_r1_proxy(
     elif not proxy_src.is_file():
         report.errors.append(f"Compiled proxy DLL not found: {proxy_src}")
         return report
+    else:
+        refusal = ""
+        if refuses_replaced_loader(inspection.main_exe, orig_loader if already_proxy else target_loader):
+            refusal = (
+                f"'{inspection.main_exe.name}' checks the signature of its Ubisoft loader and does not start "
+                "with another one ('Error 0 checking DLL signature!')."
+            )
+        else:
+            missing = missing_proxy_exports(inspection.main_exe, loader_name, proxy_src)
+            if missing:
+                refusal = (
+                    f"The game needs {len(missing)} function(s) of '{loader_name}' that the Light Proxy does not have "
+                    f"({', '.join(missing[:3])}{', ...' if len(missing) > 3 else ''}), so it would not start."
+                )
+        if refusal:
+            msg = f"{refusal} Use the ach_core engine instead: it leaves the loader as it is."
+            report.errors.append(msg)
+            if on_log:
+                on_log(f"[Proxy Guard] {msg}")
+            return report
 
     try:
         ini_text = generate_proxy_map_ini(
@@ -2655,7 +2677,10 @@ def _resolve_quick_play_plan_impl(
         )
 
     eff_engine = str(capture_engine or "legacy_r1_proxy").strip().lower()
-    if eff_engine in ("auto", "ach_core") and not strict_sig and insp.main_exe is not None:
+    # Watch_Dogs works best with LumaPlay. The Public package has none, and ach_core leaves the signed loader alone, too.
+    lumaplay_available = luma_ready or (p_dir.parent / "lumaplay" / arch / f"LumaPlay_{arch}.exe").is_file()
+    wants_lumaplay = strict_sig and eff_engine == "auto" and lumaplay_available
+    if eff_engine in ("auto", "ach_core") and not wants_lumaplay and insp.main_exe is not None:
         m_ach = match_ach_core_for_exe(insp.main_exe, proxy_dir=p_dir)
         ach_bin_ok = bool(m_ach.ok and m_ach.source_path is not None and m_ach.source_path.is_file())
         if ach_bin_ok or eff_engine == "ach_core":

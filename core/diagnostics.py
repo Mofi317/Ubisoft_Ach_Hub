@@ -415,6 +415,8 @@ class AchCoreDebugLogSummary:
     write_gse: Optional[bool] = None
     write_goldberg: Optional[bool] = None
     hooked_modules: List[str] = field(default_factory=list)
+    can_see_session_start: bool = False  # a start function of the loader is hooked
+    saw_session_start: bool = False
     captured_unlock_count: int = 0
     unlocked_keys: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
@@ -435,6 +437,8 @@ class AchCoreDebugLogSummary:
             "write_gse": self.write_gse,
             "write_goldberg": self.write_goldberg,
             "hooked_modules": list(self.hooked_modules),
+            "can_see_session_start": self.can_see_session_start,
+            "saw_session_start": self.saw_session_start,
             "captured_unlock_count": self.captured_unlock_count,
             "unlocked_keys": list(self.unlocked_keys),
             "warnings": list(self.warnings),
@@ -448,20 +452,24 @@ _DBG_VERSION_TOKEN_RE = re.compile(r"(?i)\bach_core(?:\s+v?|[/_-])(\d+\.\d+(?:\.
 _DBG_DLL_LOADED_RE = re.compile(
     r"DLL loaded:\s*Self=(?P<self>[^\s|]+)\s*\|\s*Base=0x[0-9a-fA-F]+\s*\|\s*"
     r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LAZY|LOADED|MISSING)\)\s*\|\s*"
-    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
+    r"SteamAppId=(?P<appid>\(not set\)|[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
     r"WriteGoldberg=(?P<gb>[01])\s*\|\s*MapEntries=\d+\s*\|\s*IdOffset=-?\d+"
     r"(?:\s*\|\s*ProductId=(?P<pid>[^\s|]+))?(?:\s*\|\s*Exe=(?P<exe>[^\r\n|]+))?"
 )
 _DBG_LEGACY_INIT_RE = re.compile(
     r"Universal(?:\s+R2)?\s+Proxy initialized\.\s+Self=(?P<self>[^\s|]+)\s*\|\s*"
     r"Orig=(?P<orig>[^\s(]+)\s*\((?P<orig_state>LOADED|MISSING)\)\s*\|\s*"
-    r"SteamAppId=(?P<appid>[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
+    r"SteamAppId=(?P<appid>\(not set\)|[^\s|]+)\s*\|\s*WriteGSE=(?P<gse>[01])\s*\|\s*"
     r"WriteGoldberg=(?P<gb>[01])"
 )
 _DBG_HOOKED_EXPORT_RE = re.compile(r"\bHooked\s+(?P<mod>[^!\s|]+)!(?P<fn>[^\s|]+)")
 _DBG_HOOK_SUMMARY_RE = re.compile(r"\bHookEngine summary for\s+(?P<mod>[^\s(]+)")
 _DBG_STAGE3_PATCH_RE = re.compile(r"\bStage3 IAT/DelayLoad patched on\s+(?P<mod>[^\s:|]+)")
 _DBG_MODULE_KV_RE = re.compile(r"\bModule=(?P<mod>[^\s|]+)")
+_DBG_SESSION_START_RE = re.compile(r"\b(?:UPLAY_Init|UPLAY_Start|UPLAY_Startup|UPC_Init) called\b")
+_SESSION_START_FUNCTIONS = frozenset({"UPLAY_Init", "UPLAY_Start", "UPLAY_Startup", "UPC_Init"})
+_DBG_SAVED_LATER_RE = re.compile(r"^Saved in the background: (?P<key>\S+)")
+_UBISOFT_MODULE_RE = re.compile(r"(?:uplay|upc)_r(?P<gen>[12])", re.IGNORECASE)
 _DBG_UNLOCK_LINE_RE = re.compile(
     r"(?:UPLAY_ACH_EarnAchievement|UPLAY_ACH_Write|UPC_AchievementUnlock)\s*->\s*"
     r"RawID=(?P<raw>\d+)\s*\|\s*MappedID=(?P<mapped>-?\d+)\s*->\s*Key=(?P<key>[^\s|]+)"
@@ -570,6 +578,8 @@ def parse_uplay_ach_debug_log(
 
         for m_exp in _DBG_HOOKED_EXPORT_RE.finditer(body):
             _add_module(m_exp.group("mod"))
+            summary.can_see_session_start |= m_exp.group("fn") in _SESSION_START_FUNCTIONS
+        summary.saw_session_start |= _DBG_SESSION_START_RE.search(body) is not None
         m_sum = _DBG_HOOK_SUMMARY_RE.search(body)
         if m_sum:
             _add_module(m_sum.group("mod"))
@@ -604,6 +614,13 @@ def parse_uplay_ach_debug_log(
                 summary.unlocked_keys.append(key)
             continue
 
+        m_later = _DBG_SAVED_LATER_RE.match(body)
+        if m_later:  # what was reported about this achievement before is settled
+            about_key = re.compile(rf"(?<!\w){re.escape(m_later.group('key'))}(?!\w)")
+            summary.errors = [e for e in summary.errors if not about_key.search(e)]
+            summary.warnings = [w for w in summary.warnings if not about_key.search(w)]
+            continue
+
         upper_body = body.upper()
         if upper_body.startswith("ERROR:") or " [FAILED] " in upper_body or "[FAILED]" in upper_body:
             summary.errors.append(body)
@@ -617,6 +634,76 @@ def parse_uplay_ach_debug_log(
     summary.hooked_modules = hooked_seen
     summary.healthy = bool(summary.exists and summary.carrier_dll and not summary.errors)
     return summary
+
+
+def smart_app_control_state() -> str:
+    """Mode of Windows 11's Smart App Control: "on", "evaluation", "off", or "not available". Read-only.
+
+    It blocks every DLL without a signature, and Windows allows no exception for a single program.
+    """
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\CI\Policy") as key:
+            value = winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")[0]
+    except (ImportError, OSError):
+        return "not available"
+    return {0: "off", 1: "on", 2: "evaluation"}.get(value, f"unknown ({value})")
+
+
+def explain_missing_unlocks(summary: AchCoreDebugLogSummary, exe_dir: Path | str) -> List[str]:
+    """What the player can do if the last session brought no achievement, most likely reason first. Read-only."""
+    if not summary.exists:
+        blocked = [
+            "Smart App Control of Windows 11 is on. It blocks DLLs without a signature, and ours have none. Windows Security "
+            "> Protection history shows whether that happened. There is no exception for a single program, and turning it off "
+            "lowers the protection of the whole PC, so that is your decision.",
+        ] if smart_app_control_state() == "on" else []
+        return blocked + [
+            "The game has not loaded the DLL yet. Start the game's own EXE once, then check again.",
+            "Still no log? Then this game does not load a DLL with this name, or the antivirus removed it. "
+            "Try another Capture Engine in the settings.",
+        ]
+    if summary.captured_unlock_count and summary.errors:
+        reason = next((e for e in summary.errors if e.upper().startswith("ERROR:")), summary.errors[0])
+        return [
+            f"The game sent an achievement, but it could not be saved. The log says: {reason}",
+            "If achievements.json is damaged, select the game and click Repair File in the Bridge & Diagnostics tab.",
+        ]
+    if summary.captured_unlock_count and summary.carrier_dll and (summary.write_gse is False or not summary.steam_appid):
+        return [
+            "The game sent an achievement, but the DLL does not save it by itself: its INI file says WriteGSE=0 or has no "
+            "SteamAppId. Keep the Hub open while you play, or correct the INI file.",
+        ]
+    if summary.captured_unlock_count:
+        return [
+            "Saved, but no popup? Use borderless windowed mode, and check that Achievement Watcher is running. "
+            "It shows an achievement only once, also if you unlock it again.",
+        ]
+
+    generations = {m.group("gen") for name in summary.hooked_modules if (m := _UBISOFT_MODULE_RE.match(name))}
+    if summary.engine == "ach_core" and not generations:
+        return [
+            "The game did not load a Ubisoft loader in this session. That is normal for a launcher: check again after "
+            "the game itself was running.",
+        ]
+    if summary.can_see_session_start and not summary.saw_session_start:
+        return ["The game closed before it started its Ubisoft session. Play until you are in the game, then check again."]
+
+    hints = [
+        "The game sent no unlock in this session, and the DLL can only catch what the game sends.",
+        "Most games send an achievement once and not again for a save that already has it. Try one that is still open "
+        "in this save, or start a new game.",
+    ]
+    if ("2" in generations or summary.engine == "legacy_r2_proxy") and any(
+        flag.startswith("R2_TICKET_EMPTY") for flag in diagnose_r2_ini(exe_dir)
+    ):
+        hints.append(
+            "The INI file of the R2 loader has an empty Ticket. Some games (for example Avatar: Frontiers of Pandora) "
+            "then act as signed out and send nothing. Players solved it with 'Ticket = fake' under [Settings]. "
+            "Other games break with it, so keep a copy of the INI file and put it back if the game acts up."
+        )
+    return hints
 
 
 def _is_dir_writable(target_dir: Path) -> bool:
@@ -674,7 +761,7 @@ def export_diagnostic_bundle(
       1) summary.txt
       2) ubisoft_ach_hub.log (if present, tail-capped at max_log_bytes)
       3) uplay_ach_debug.log (if present in game_dir/exe_dir, tail-capped at max_log_bytes)
-      4) uplay_ach_map.ini (if present in game_dir/exe_dir)
+      4) ach_core.ini and uplay_ach_map.ini (if present in game_dir/exe_dir)
       5) rollback_manifest.json (if persistent manifest exists)
     """
     zip_path = Path(output_zip_path)
@@ -692,23 +779,11 @@ def export_diagnostic_bundle(
         insp = inspect_game_folder(gdir, main_exe=known_exe)
     exe_dir = insp.main_exe.parent if (insp and insp.main_exe) else gdir
 
-    debug_log_path: Optional[Path] = None
-    map_ini_path: Optional[Path] = None
-    if exe_dir is not None and exe_dir.is_dir():
-        cand_dbg = exe_dir / "uplay_ach_debug.log"
-        if cand_dbg.is_file():
-            debug_log_path = cand_dbg
-        cand_ini = exe_dir / "uplay_ach_map.ini"
-        if cand_ini.is_file():
-            map_ini_path = cand_ini
-    if debug_log_path is None and gdir is not None and gdir.is_dir():
-        cand_dbg = gdir / "uplay_ach_debug.log"
-        if cand_dbg.is_file():
-            debug_log_path = cand_dbg
-    if map_ini_path is None and gdir is not None and gdir.is_dir():
-        cand_ini = gdir / "uplay_ach_map.ini"
-        if cand_ini.is_file():
-            map_ini_path = cand_ini
+    def _game_file(name: str) -> Optional[Path]:
+        return next((d / name for d in (exe_dir, gdir) if d is not None and (d / name).is_file()), None)
+
+    debug_log_path = _game_file("uplay_ach_debug.log")
+    ini_paths = [p for p in map(_game_file, ("ach_core.ini", "uplay_ach_map.ini")) if p is not None]
 
     # --- AUTO_FLAGS ---
     auto_flags: List[str] = []
@@ -798,6 +873,11 @@ def export_diagnostic_bundle(
         if aw.detected:
             auto_flags.append(f"{'AW_NEXT_PROXY_ACTIVE' if aw.proxy_installed else 'AW_NEXT_FIX_ACTIVE'}: {aw.message}")
 
+    # 8. Windows 11 blocks unsigned DLLs (non-blocking, read-only)
+    smart_app_control = smart_app_control_state()
+    if smart_app_control == "on":
+        auto_flags.append("SMART_APP_CONTROL_ON: Windows blocks DLLs without a signature, so ach_core and the proxies may never load")
+
     lines: List[str] = [
         "=== AUTO_FLAGS ===",
     ]
@@ -813,7 +893,8 @@ def export_diagnostic_bundle(
             f"Hub Version: {__version__}",
             f"Build Mode: {build_mode}",
             f"Frozen EXE: {bool(getattr(sys, 'frozen', False))}",
-            f"OS: {platform.system()} {platform.release()} ({platform.machine()})",
+            f"OS: {platform.system()} {platform.release()} ({platform.machine()}), version {platform.version()}",
+            f"Smart App Control: {smart_app_control}",
             f"Admin Process: {_is_admin_process()}",
             f"GSE Saves Dir: {eff_gse_root} (writable={gse_writable})",
             f"Goldberg Saves Dir: {eff_gb_root} (writable={gb_writable})",
@@ -857,6 +938,9 @@ def export_diagnostic_bundle(
                 else "none"
             )
         )
+        if debug_log_path is not None:
+            hints = explain_missing_unlocks(parse_uplay_ach_debug_log(debug_log_path), debug_log_path.parent)
+            lines.extend(["Last Session:", *(f"  - {hint}" for hint in hints)])
         hash_dir = exe_dir or gdir
         if hash_dir.is_dir():
             lines.append("DLL SHA-256 Inventory:")
@@ -905,10 +989,9 @@ def export_diagnostic_bundle(
             if debug_log_raw:
                 zf.writestr("uplay_ach_debug.log", scrub_pii(debug_log_raw))
 
-            if map_ini_path is not None and map_ini_path.is_file():
+            for ini_path in ini_paths:
                 try:
-                    ini_text = map_ini_path.read_text(encoding="utf-8-sig", errors="replace")
-                    zf.writestr("uplay_ach_map.ini", scrub_pii(ini_text))
+                    zf.writestr(ini_path.name, scrub_pii(ini_path.read_text(encoding="utf-8-sig", errors="replace")))
                 except OSError:
                     pass
 

@@ -80,7 +80,7 @@ class TestGamesDatabaseSchema(unittest.TestCase):
         self.assertEqual(ac4["generation"], "R1")
         self.assertEqual(ac4["arch"], "x86")
         self.assertEqual(ac4["exe"], "AC4BFSP.exe")
-        self.assertEqual(ac4["uplay_ids"], ["273", "437"])
+        self.assertEqual(ac4["uplay_ids"], ["273", "437", "441", "442"])
         self.assertEqual(ac4["steam_appid"], "242050")
         self.assertEqual(ac4["key_prefix"], "ACBF_Ach_")
         self.assertEqual(ac4["zero_pad"], 0)

@@ -35,6 +35,7 @@ from core.pe_detector import (
     find_anti_cheat,
     inspect_ach_core_ownership,
     inspect_game_folder,
+    refuses_replaced_loader,
 )
 from core.proxy_deployer import detect_ali213_in_inspection
 from core.runtime_paths import PROJECT_ROOT
@@ -111,7 +112,8 @@ def _available_methods(insp: GameFolderInspection, exe: Path, api: str) -> Tuple
     report = insp.exe_report
     wanted = {n.lower() for n in (report.imported_loaders if report else [])}
     ali213 = detect_ali213_in_inspection(insp, exe.parent)
-    local_loader = any(ld.path.parent == exe.parent and ld.filename.lower() in wanted for ld in insp.folder_loaders)
+    local_loader = next(
+        (ld.path for ld in insp.folder_loaders if ld.path.parent == exe.parent and ld.filename.lower() in wanted), None)
 
     if ali213 is not None:
         ok, why = can_sideload_version_iat_hook(exe)
@@ -119,6 +121,8 @@ def _available_methods(insp: GameFolderInspection, exe: Path, api: str) -> Tuple
             methods.append(SIDELOAD)
         else:
             notes.append(f"ALI213 loader '{ali213[0]}' refuses the light proxy" + ("" if ok else f"; {' '.join(why)}"))
+    elif local_loader and refuses_replaced_loader(exe, local_loader):
+        notes.append("The game checks the signature of its Ubisoft loader and refuses the light proxy.")
     elif local_loader:
         methods.append(LIGHT_PROXY)
     else:

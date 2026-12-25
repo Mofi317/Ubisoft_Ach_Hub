@@ -69,7 +69,13 @@ Each of these was a real bug or a decision after a live test.
 - A dry run changes nothing, including the rollback record. Looking at a damaged file for a repair must not create a copy of it.
 - Keep the user's INI edits and save the previous file in `ini_history`.
 
+- Never install the Light Proxy if the game checks the signature of its loader (`refuses_replaced_loader`) or imports a function
+  that the proxy lacks (`missing_proxy_exports`): the game would not start.
+- The Hub never writes a `Ticket` into an R2 INI file. It explains the problem, and the player decides.
+
 **Facts worth knowing**
+- What players of similar tools report most is "everything is set up and nothing unlocks". `explain_missing_unlocks` answers that
+  from the log. Add a reason there when a new one turns up.
 - `UPLAY_ACH_Write` returns `0` for success, `1` for refused, `2` for no answer. `UPLAY_ACH_EarnAchievement` returns a C `bool`.
 - The proxies in the Public package are the MinGW builds. The MSVC R1 proxies are an alternative with version info and use
   the same file names, so the last build script that ran decides what is in `runtime/proxy`.
@@ -120,8 +126,20 @@ moved, delete the draft first. A published release is never changed: then the jo
 
 ## 6. Open points
 
+- **Far Cry 3, 2026-12-25:** Windows noted one short hang (`AppHangTransient`) shortly before the game was closed, long after the unlock. Old and
+  new DLL are both idle at that point in an isolated test, and the PC (8 GB) was very short of memory: the likely cause, not proven. If it returns
+  on a PC with free memory, compare a session without `ach_core`.
+- **Smart App Control of Windows 11** blocks our unsigned EXE and DLLs, without an exception for single programs. Only a signature helps.
+  SignPath Foundation signs open-source projects for free, but its terms exclude software that circumvents security measures of its
+  environment, so ask them first whether a DLL that hooks a game loader is acceptable.
+- **Hydra Launcher** reads `GSE Saves\<SteamAppId>\achievements.json` and matches Steam names, so it should show our unlocks. Read in its
+  source (`crates/hydra-core/src/achievement_files.rs`), not tried.
 - **R2 with `ach_core`** has one live test (Scott Pilgrim vs. The World, `uplay_r2_loader64.dll`). The newer `upc_r2_loader64.dll` and larger games are not tested yet.
-- **Watch_Dogs and Splinter Cell: Blacklist** are recorded as partial with older builds. Test them again.
+- **Watch_Dogs and Splinter Cell: Blacklist** are recorded as partial with older builds. Test them again. Players report that
+  LumaPlay, which Quick Play chooses for Watch_Dogs if it is there, no longer works on Windows 11 24H2. Without LumaPlay (Public
+  package) Quick Play uses `ach_core`, which has not been tested alone in this game.
+- **Assassin's Creed Revelations, Steam build of March 2024,** loads `upc_r1_loader.dll` and `uplay_r1_loader.dll`. `ach_core` hooks
+  both, but nobody has tried it in the game.
 - Of the 8 games added in 1.3.0, only Valiant Hearts is live-tested.
 - An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.
 - If the application folder is read-only, the Hub keeps its first copy of `games_db.json` after an update. Merging the shipped

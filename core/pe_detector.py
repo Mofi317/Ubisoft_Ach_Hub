@@ -30,7 +30,7 @@ import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from core.runtime_paths import resolve_runtime_root
 
@@ -1831,6 +1831,81 @@ def _pe_import_names(pe: ParsedPE) -> List[Tuple[str, str]]:
     return names
 
 
+def _walk_game_modules(main_exe: Path, folder: Path, skip: Iterable[str] = ()) -> Iterator[Tuple[Path, ParsedPE]]:
+    """The EXE and the DLLs of `folder` that it imports, directly or through each other (same architecture, bounded)."""
+    exe_pe = parse_pe(main_exe)
+    if not exe_pe.is_pe or exe_pe.is_dll:
+        return
+    try:
+        local_files = {e.name.lower(): e for e in folder.iterdir() if e.is_file() and e.suffix.lower() == ".dll"}
+    except OSError:
+        local_files = {}
+    visited: Set[str] = {name.lower() for name in skip}
+    budget = _CARRIER_SCAN_MAX_LOCAL_DLLS
+    queue: List[Tuple[Path, ParsedPE, int]] = [(main_exe, exe_pe, 0)]
+    while queue:
+        path, pe, depth = queue.pop(0)
+        yield path, pe
+        if depth >= _CARRIER_SCAN_MAX_DEPTH:
+            continue
+        for dll_low, _kind in _pe_import_names(pe):
+            local = local_files.get(dll_low)
+            if local is None or dll_low in visited or budget <= 0:
+                continue
+            visited.add(dll_low)
+            budget -= 1
+            sub_pe = parse_pe(local)
+            if sub_pe.is_pe and not (exe_pe.arch and sub_pe.arch and sub_pe.arch != exe_pe.arch):
+                queue.append((local, sub_pe, depth + 1))
+
+
+# Games that verify the signature of their Ubisoft loader stop with this message once it is replaced.
+_LOADER_CHECK_TEXTS = (b"checking DLL signature", "checking DLL signature".encode("utf-16-le"))
+# Reported by players: Achievement Watcher Next #213 (Watch_Dogs), cs.rin.ru t=112169 (Watch Dogs 2), t=97575 (Legion).
+# These games only refuse the Light Proxy. STRICT_DLL_SIGNATURE_EXES in core/detector.py also sends a game to LumaPlay.
+LOADER_CHECK_EXES = frozenset({"watch_dogs.exe", "watchdogs2.exe", "watchdogslegion.exe"})
+
+
+def refuses_replaced_loader(main_exe: Path | str, loader: Path | str) -> bool:
+    """True if the game checks the signature of its Ubisoft loader, by its name or by the text of its error message.
+
+    The check only matters while Ubisoft's own signed loader is in place. A crack that brings its own loader has switched
+    it off: the Light Proxy works in Far Cry 4 with 3DM's loader, although original copies show the same error.
+    """
+    if not parse_pe(Path(loader)).has_ubisoft_signature:
+        return False
+    exe = Path(main_exe)
+    if exe.name.lower() in LOADER_CHECK_EXES:
+        return True
+    for path, _pe in _walk_game_modules(exe, exe.parent):
+        try:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                if any(data.find(text) >= 0 for text in _LOADER_CHECK_TEXTS):
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def missing_proxy_exports(main_exe: Path | str, loader_name: str, proxy_dll: Path | str) -> List[str]:
+    """Functions that the game imports from `loader_name` but `proxy_dll` does not export.
+
+    Windows refuses to start a game with even one of them. Functions that the game looks up while it runs are not seen here.
+    """
+    provided = set(parse_pe(Path(proxy_dll)).export_names)
+    if not provided:
+        return []
+    exe = Path(main_exe)
+    wanted = loader_name.lower()
+    needed: Set[str] = set()
+    for _path, pe in _walk_game_modules(exe, exe.parent, skip=(wanted,)):
+        for table in (pe.static_imports, pe.delay_imports):
+            for dll, functions in table.items():
+                if dll.lower() == wanted:
+                    needed.update(fn for fn in functions if fn.startswith(("UPLAY_", "UPC_")))
+    return sorted(needed - provided)
+
+
 def analyze_ach_core_carrier_imports(
     main_exe: Path | str,
     exe_dir: Optional[Path | str] = None,
@@ -1853,41 +1928,18 @@ def analyze_ach_core_carrier_imports(
             reason=pe.error or f"'{exe.name}' is not a valid game executable.",
         )
 
-    local_files: Dict[str, Path] = {}
-    try:
-        for entry in folder.iterdir():
-            if entry.is_file() and entry.suffix.lower() == ".dll":
-                local_files[entry.name.lower()] = entry
-    except OSError:
-        local_files = {}
-
     carrier_set = set(ACH_CORE_CARRIER_DLLS)
     importers: Dict[str, List[str]] = {}
     scanned: List[str] = []
-    visited: Set[str] = set()
-    queue: List[Tuple[ParsedPE, str, int]] = [(pe, exe.name, 0)]
-    while queue:
-        cur_pe, cur_label, depth = queue.pop(0)
+    for path, cur_pe in _walk_game_modules(exe, folder, skip=carrier_set):
+        if path != exe:
+            scanned.append(path.name)
         for dll_low, kind in _pe_import_names(cur_pe):
             if dll_low in carrier_set:
-                tag = cur_label if kind == "static" else f"{cur_label} (delay)"
+                tag = path.name if kind == "static" else f"{path.name} (delay)"
                 bucket = importers.setdefault(dll_low, [])
                 if tag not in bucket:
                     bucket.append(tag)
-                continue
-            if depth >= _CARRIER_SCAN_MAX_DEPTH or dll_low in visited:
-                continue
-            local = local_files.get(dll_low)
-            if local is None or len(visited) >= _CARRIER_SCAN_MAX_LOCAL_DLLS:
-                continue
-            visited.add(dll_low)
-            sub_pe = parse_pe(local)
-            if not sub_pe.is_pe:
-                continue
-            if pe.arch and sub_pe.arch and sub_pe.arch != pe.arch:
-                continue
-            scanned.append(local.name)
-            queue.append((sub_pe, local.name, depth + 1))
 
     imported = tuple(c for c in ACH_CORE_CARRIER_DLLS if c in importers)
     if imported:

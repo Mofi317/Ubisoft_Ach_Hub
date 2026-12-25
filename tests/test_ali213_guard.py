@@ -69,7 +69,7 @@ def _make_proxy_dll(arch: str = "x64") -> bytes:
         arch=arch,
         is_dll=True,
         static_imports={"KERNEL32.dll": ["LoadLibraryW"]},
-        exports=[PROXY_MARKER_EXPORT, "UPLAY_ACH_EarnAchievement", "UPLAY_Init", "UPLAY_Quit"],
+        exports=[PROXY_MARKER_EXPORT, "UPLAY_ACH_EarnAchievement", "UPLAY_Init", "UPLAY_Quit", "UPLAY_Startup"],
         section_name=".rdata",
     )
 

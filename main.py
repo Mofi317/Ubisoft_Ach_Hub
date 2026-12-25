@@ -80,7 +80,7 @@ from core.atomic_io import (
     atomic_write_text,
     quarantine_corrupt_file,
 )
-from core.diagnostics import export_diagnostic_bundle, parse_uplay_ach_debug_log  # noqa: E402
+from core.diagnostics import explain_missing_unlocks, export_diagnostic_bundle, parse_uplay_ach_debug_log  # noqa: E402
 from core.app_logger import (  # noqa: E402
     APP_VERSION,
     get_log_file_path,
@@ -3289,8 +3289,8 @@ class UbisoftAchHubGUI:
             if ds.errors:
                 lines.append("Errors:")
                 lines.extend(f"  - {err}" for err in ds.errors[-8:])
-            if not ds.exists:
-                lines.append("Note: uplay_ach_debug.log not created yet — launch the game once to initialize ach_core.")
+            lines.append("What to check:")
+            lines.extend(f"  - {hint}" for hint in explain_missing_unlocks(ds, base_dir))
             msg = "\n".join(lines)
             self._log_threadsafe(f"[Check Game Log — ach_core]\n{msg}")
             if ds.healthy:
@@ -3338,6 +3338,10 @@ class UbisoftAchHubGUI:
             if prep.issues:
                 lines.append("Issues:")
                 lines.extend(f"  - {iss}" for iss in prep.issues)
+            if prep.exists:
+                lines.append("What to check:")
+                ds = dbg_summary or parse_uplay_ach_debug_log(proxy_log_path)
+                lines.extend(f"  - {hint}" for hint in explain_missing_unlocks(ds, base_dir))
             msg = "\n".join(lines)
             self._log_threadsafe(f"[Check Game Log — Proxy]\n{msg}")
             if prep.healthy:

@@ -4,7 +4,17 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 
 ## [Unreleased]
 
+### Added
+- **Check Game Log explains why nothing was unlocked:** the DLL was never loaded, only a launcher ran, the game closed too early, the game sent no unlock, or the achievement was saved and only the popup is missing. For R2 games it also says if an empty `Ticket` may be the reason. It only explains and changes nothing. If the achievement was caught but could not be saved, it says so and shows the reason.
+- **Better bug reports:** the exported report contains `ach_core.ini`, the exact Windows version, the state of Smart App Control (Windows 11 blocks DLLs without a signature while it is on), and what happened in the last session.
+- **More Uplay IDs:** 28 IDs of the Steam, Russian, and Asian editions of 17 games, for example Assassin's Creed Revelations (59) and Far Cry 3 (101) on Steam. The bug report no longer calls them a mismatch.
+
 ### Fixed
+- **Light Proxy no longer breaks games that cannot work with it:** setup now stops before it changes anything if the game checks the signature of Ubisoft's own loader (the Watch Dogs games, and games with the same error message), or if it needs a function that the proxy does not have. It points to `ach_core` instead.
+- **Watch_Dogs could not be set up with the Public package:** Quick Play always wanted LumaPlay, which that package does not contain, even if `ach_core` was chosen in the settings. Without LumaPlay it now uses `ach_core`.
+- **`ach_core` never saved an unlock if `achievements.json` was read-only,** as files copied from some packages are.
+- **The log of `ach_core` had no size limit.** It now stops at 1 MiB like the log of the proxies, a new session always has room in it, and a game that reports the same finished actions again and again no longer fills it.
+- **Check Game Log did not understand the log of a DLL without a `SteamAppId`** and gave a wrong reason. It now names the missing ID.
 - **`ach_core` could miss unlocks in a game that loads both `uplay_r1_loader.dll` and `upc_r1_loader.dll`:** it hooked only the one that was loaded first. An unlock sent to the other one was lost if the game looked the function up at run time. Both are hooked now. Quick Play offers the new DLL for games that are already set up.
 
 ## [1.3.1] - 2026-12-25
