@@ -2,10 +2,17 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
-## [Unreleased]
+## [1.3.1] - 2026-12-25
 
 ### Added
 - **Repair a damaged `achievements.json`:** the new **Repair File** button in the Bridge & Diagnostics tab keeps every achievement that can still be read for certain, even if the file was cut off by a power failure. It never guesses: achievements whose state is no longer clear are listed and left out. It asks first, keeps a copy of the damaged file, and then adds missing unlocks from the game's event journal. A damaged copy in `Goldberg SteamEmu Saves` is repaired too.
+- **Valiant Hearts: The Great War** is live-tested with `ach_core` (Uplay R1, x86). [`TESTED_GAMES.md`](TESTED_GAMES.md) now starts with a summary by game.
+
+### Fixed
+- **JSON editor:** loading a damaged or locked `achievements.json` shows a message instead of doing nothing. For a damaged file it points to **Repair File**.
+
+### Unchanged
+- **The DLLs are the same files as in 1.3.0**, so a game that is already set up needs no new setup.
 
 ## [1.3.0] - 2026-12-25
 

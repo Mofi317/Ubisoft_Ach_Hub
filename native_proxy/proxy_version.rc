@@ -1,11 +1,11 @@
 #include <winver.h>
 
 #ifndef VER_FILEVERSION
-#define VER_FILEVERSION 1,3,0,0
+#define VER_FILEVERSION 1,3,1,0
 #endif
 
 #ifndef VER_PRODUCTVERSION
-#define VER_PRODUCTVERSION 1,3,0,0
+#define VER_PRODUCTVERSION 1,3,1,0
 #endif
 
 #ifndef VER_COMPANY_NAME
@@ -17,7 +17,7 @@
 #endif
 
 #ifndef VER_FILE_VERSION_STR
-#define VER_FILE_VERSION_STR "1.3.0.0"
+#define VER_FILE_VERSION_STR "1.3.1.0"
 #endif
 
 #ifndef VER_INTERNAL_NAME
@@ -33,7 +33,7 @@
 #endif
 
 #ifndef VER_PRODUCT_VERSION_STR
-#define VER_PRODUCT_VERSION_STR "1.3.0.0"
+#define VER_PRODUCT_VERSION_STR "1.3.1.0"
 #endif
 
 VS_VERSION_INFO VERSIONINFO

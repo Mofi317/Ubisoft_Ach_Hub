@@ -1,4 +1,4 @@
-# Universal Ubisoft Achievements Hub (v1.3.0)
+# Universal Ubisoft Achievements Hub (v1.3.1)
 
 > Modern dark-mode Windows utility for **Offline / Legacy Uplay R1 & R2 Achievement Tracking**, static PE diagnostics, and non-destructive **Local JSON mirroring to Achievement Watcher** across **Orbit**, **Uplay R1**, **Ubisoft Connect R1**, and **Uplay / Ubisoft Connect R2** titles (`x86` & `x64`).
 
@@ -87,7 +87,7 @@ If an R2 game launches but never records anything, use **Export Bug Report** and
 ## Quick Start
 
 ### Option A — Standalone Portable Release ZIP (Recommended)
-1. Download the release `.zip` archive (`Ubisoft_Ach_Hub_v1.3.0_Public.zip` from GitHub Releases) and **extract the entire folder** anywhere writable (for example `C:\Tools\Ubisoft_Ach_Hub`).
+1. Download the release `.zip` archive (`Ubisoft_Ach_Hub_v1.3.1_Public.zip` from GitHub Releases) and **extract the entire folder** anywhere writable (for example `C:\Tools\Ubisoft_Ach_Hub`).
 2. Double-click **`Ubisoft_Ach_Hub.exe`** (no Python installation required; launches immediately with no temporary extraction). `games_db.json`, `runtime\`, and `logs\ubisoft_ach_hub.log` all reside directly beside `Ubisoft_Ach_Hub.exe`.
 3. In the **Quick Play** tab:
    - Click **Browse Folder** (select the game root or `bin\` folder) and click **Auto-Detect**.
@@ -96,7 +96,7 @@ If an R2 game launches but never records anything, use **Export Bug Report** and
 
 > **Verify archive integrity:** Compare the downloaded `.zip` against `SHA256SUMS.txt` using PowerShell:
 > ```powershell
-> Get-FileHash .\Ubisoft_Ach_Hub_v1.3.0_*.zip -Algorithm SHA256
+> Get-FileHash .\Ubisoft_Ach_Hub_v1.3.1_*.zip -Algorithm SHA256
 > ```
 
 ### Option B — Run from Source
@@ -113,10 +113,10 @@ See [`native_proxy/BUILDING.md`](native_proxy/BUILDING.md) for the toolchains, e
 ```powershell
 pip install pyinstaller
 
-# Full local build (bundles local runtime/ assets beside the EXE) -> dist\Ubisoft_Ach_Hub_v1.3.0_Full_AIO.zip
+# Full local build (bundles local runtime/ assets beside the EXE) -> dist\Ubisoft_Ach_Hub_v1.3.1_Full_AIO.zip
 .\build_exe.ps1
 
-# Clean open-source Public Release ZIP (for GitHub Releases; excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.3.0_Public.zip
+# Clean open-source Public Release ZIP (for GitHub Releases; excludes third-party/Ubisoft DLLs) -> dist\Ubisoft_Ach_Hub_v1.3.1_Public.zip
 .\build_exe.ps1 -Mode public
 
 # Build both ZIP packages + regenerate dist\SHA256SUMS.txt
@@ -156,7 +156,7 @@ Ubisoft_Ach_Hub/
 ├── main.py                  # Modern CustomTkinter Dark-Mode GUI (5 tabs)
 ├── games_db.json            # Built-in Ubisoft catalog & Steam achievement schemas
 ├── assets/app_icon.ico      # Multi-resolution application icon (16–256 px)
-├── version_info.txt         # Windows PE FileVersion / ProductVersion metadata (1.3.0.0)
+├── version_info.txt         # Windows PE FileVersion / ProductVersion metadata (1.3.1.0)
 ├── core/
 │   ├── app_logger.py        # Rotating persistent logger & global crash hooks
 │   ├── detector.py          # Game folder matcher & Game Doctor diagnostics
