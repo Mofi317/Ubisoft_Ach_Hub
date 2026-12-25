@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -137,6 +138,8 @@ struct HookedModule {
 };
 std::unordered_map<uintptr_t, HookedModule> g_hookedUbiModules;
 uint64_t g_nextModuleGeneration = 0;
+// Loaded Ubisoft modules whose slot belongs to another one. They are hooked when that one is unloaded.
+std::set<uintptr_t> g_waitingUbiModules;
 
 // Hooked LoadLibraryExW calls that have not returned yet. The pool thread leaves their modules to them.
 std::atomic<int> g_loadsInFlight{0};
@@ -1097,14 +1100,17 @@ void HookUbisoftModuleLocked(HMODULE hMod, const TargetModuleMatch& match, const
         // Every patch is back to its original bytes: the DLL was unloaded and loaded again at this address.
         ForgetModuleLocked(base);
     }
-    g_hookedUbiModules[base] = HookedModule{imageSize, ++g_nextModuleGeneration};
-
     SlotState& slot = g_slots[match.slot];
     const HMODULE owner = slot.hModule.load(std::memory_order_acquire);
     if (owner != nullptr && owner != hMod && g_hookedUbiModules.count(reinterpret_cast<uintptr_t>(owner)) != 0) {
-        LogDebug("HookEngine: slot already belongs to " + std::string(slot.moduleName) + "; exports of a second module are not hooked.");
+        if (g_waitingUbiModules.insert(base).second) {
+            LogDebug("HookEngine: " + std::string(modDisplayName ? modDisplayName : "a second module") +
+                     " waits, because " + std::string(slot.moduleName) + " uses the same slot.");
+        }
         return;
     }
+    g_waitingUbiModules.erase(base);
+    g_hookedUbiModules[base] = HookedModule{imageSize, ++g_nextModuleGeneration};
     slot.hModule.store(hMod, std::memory_order_release);
     std::snprintf(slot.moduleName, sizeof(slot.moduleName), "%s", modDisplayName ? modDisplayName : "ubi_module");
 
@@ -1738,6 +1744,7 @@ void HandleModuleUnloaded(uintptr_t base) {
         pinned = nullptr;
     }
     bool rehook = false;
+    bool slotIsFree = false;
     {
         std::lock_guard<std::mutex> lock(g_hookMtx);
         const auto it = g_hookedUbiModules.find(base);
@@ -1752,10 +1759,12 @@ void HandleModuleUnloaded(uintptr_t base) {
             if (!sameBase || CheckModulePatchesLocked(base, size).ours == 0) {
                 ForgetModuleLocked(base);
                 rehook = sameBase;
+                slotIsFree = !sameBase && !g_waitingUbiModules.empty();
             }
         }
     }
     if (rehook) InspectSingleModuleHandle(pinned, nullptr);
+    if (slotIsFree) ScanAllLoadedModulesPass();
     if (pinned) FreeLibrary(pinned);
 }
 
@@ -1941,6 +1950,11 @@ void StartHookEngine(HMODULE /*hSelf*/) noexcept {
         InitSystemDirectoriesCache();
         RegisterLdrNotificationEngine();
         InstallLoadLibraryExWPostHook();
+    } catch (...) {}
+}
+
+void ScanLoadedModules() noexcept {
+    try {
         ScanAllLoadedModulesPass();
         DrainRingBufferInternal();
     } catch (...) {}

@@ -29,10 +29,23 @@ BOOL CALLBACK CoreBootstrapOnceCallback(PINIT_ONCE /*InitOnce*/, PVOID /*Paramet
     return TRUE;
 }
 
+// The scan can wait for a DllMain on another thread, so nobody may wait for the scan: it runs after the INIT_ONCE,
+// and the version.dll / dinput8.dll exports do not start anything while the worker thread does it.
+void StartCore() noexcept {
+    EnsureCoreBootstrapped();
+    if (!g_coreDetaching.load(std::memory_order_acquire)) ScanLoadedModules();
+}
+
+std::atomic<bool> g_workerStarted{false};
+
+void StartCoreFromExport() noexcept {
+    if (!g_workerStarted.load(std::memory_order_acquire)) StartCore();
+}
+
 DWORD WINAPI DeferredBootstrapWorkerThread(LPVOID lpParam) {
     HMODULE hPinned = reinterpret_cast<HMODULE>(lpParam);
     if (!g_coreDetaching.load(std::memory_order_acquire)) {
-        EnsureCoreBootstrapped();
+        StartCore();
     }
     HMODULE forever = nullptr; // threads can be inside our hooks at any time, so the DLL must never leave the process
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&DeferredBootstrapWorkerThread), &forever);
@@ -140,7 +153,7 @@ BOOL CALLBACK InitVersionProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID Parameter,
 }
 
 const VersionProxyTable& GetVersionProxy() noexcept {
-    EnsureCoreBootstrapped();
+    StartCoreFromExport();
     BOOL pending = FALSE;
     if (!InitOnceBeginInitialize(&g_versionOnce, INIT_ONCE_CHECK_ONLY, &pending, nullptr)) {
         // LoadLibrary can wait for the loader lock, so it must not run inside the INIT_ONCE
@@ -180,7 +193,7 @@ BOOL CALLBACK InitDInput8ProxyCallback(PINIT_ONCE /*InitOnce*/, PVOID Parameter,
 }
 
 const DInput8ProxyTable& GetDInput8Proxy() noexcept {
-    EnsureCoreBootstrapped();
+    StartCoreFromExport();
     BOOL pending = FALSE;
     if (!InitOnceBeginInitialize(&g_dinput8Once, INIT_ONCE_CHECK_ONLY, &pending, nullptr)) {
         // LoadLibrary can wait for the loader lock, so it must not run inside the INIT_ONCE
@@ -233,7 +246,7 @@ extern "C" {
 
 // Ultimate-ASI-Loader entrypoint (also supports direct rename to ach_core.asi)
 void __cdecl InitializeASI() {
-    ach_core::EnsureCoreBootstrapped();
+    ach_core::StartCore();
 }
 
 int __cdecl ACH_CORE_IsUniversalEngine() {
@@ -389,6 +402,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReser
                     nullptr, 0, &ach_core::DeferredBootstrapWorkerThread, hPin, 0, nullptr
                 );
                 if (hThread != nullptr) {
+                    ach_core::g_workerStarted.store(true, std::memory_order_release);
                     CloseHandle(hThread);
                 } else if (hPin != nullptr) {
                     FreeLibrary(hPin);

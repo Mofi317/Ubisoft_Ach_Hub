@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <algorithm>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -371,7 +372,7 @@ private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
 };
 
-// The hooked game thread waits here, so keep this short; the Hub saves the unlock if it runs out.
+// The hooked game thread waits here, so keep this short; a background thread saves the unlock if it runs out.
 constexpr DWORD kSaveLockTimeoutMs = 1000;
 
 // Lets the game thread finish its log and journal lines first; a running flush slows those down too.
@@ -572,24 +573,25 @@ std::wstring BackUpCorruptFileW(const std::wstring& path, const std::string& con
 enum class SaveStatus {
     Wrote,
     AlreadyEarned,
-    Failed
+    Failed,
+    Busy    // like Failed, but only for now: another program or a busy disk was in the way
 };
 
 SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string& apiKey, long long unlockTs) {
     EnsureDirectoriesW(dir);
     const SaveDirLock lock(dir, kSaveLockTimeoutMs);
     if (!lock.held()) {
-        WriteDebugLogRaw("WARNING: " + WideToUtf8(dir) + " is locked by another program; left " + apiKey +
-                         " to the Hub.");
-        return SaveStatus::Failed;
+        WriteDebugLogRaw("WARNING: " + WideToUtf8(dir) + " is locked by another program; will try " + apiKey +
+                         " again.");
+        return SaveStatus::Busy;
     }
 
     const std::wstring filePath = dir + L"\\achievements.json";
     std::string existing;
     if (!ReadSaveFileW(filePath, existing)) {
-        WriteDebugLogRaw("ERROR: Could not read " + WideToUtf8(filePath) + "; left " + apiKey +
-                         " to the Hub instead of overwriting it.");
-        return SaveStatus::Failed;
+        WriteDebugLogRaw("ERROR: Could not read " + WideToUtf8(filePath) + "; it was not overwritten, will try " + apiKey +
+                         " again.");
+        return SaveStatus::Busy;
     }
     const std::string original = existing;
     StripUtf8Bom(existing);
@@ -624,18 +626,87 @@ SaveStatus SaveGoldbergJsonImmediateW(const std::wstring& dir, const std::string
     );
     const std::wstring tmpPath = dir + tmpSuffix;
     if (!WriteAllTempFileW(tmpPath, merged)) {
-        WriteDebugLogRaw("ERROR: Could not write " + WideToUtf8(tmpPath) + "; left " + apiKey + " to the Hub.");
-        return SaveStatus::Failed;
+        WriteDebugLogRaw("ERROR: Could not write " + WideToUtf8(tmpPath) + "; will try " + apiKey + " again.");
+        return SaveStatus::Busy;
     }
     // Swap only, never copy over the target: a copy cut short would leave a broken file.
     if (!AtomicMoveWithRetryW(tmpPath, filePath)) {
         WriteDebugLogRaw("ERROR: Could not replace " + WideToUtf8(filePath) + " (error " +
-                         std::to_string(GetLastError()) + "); left " + apiKey + " to the Hub.");
+                         std::to_string(GetLastError()) + "); will try " + apiKey + " again.");
         DeleteFileW(tmpPath.c_str());
-        return SaveStatus::Failed;
+        return SaveStatus::Busy;
     }
     FlushInBackground(dir, filePath);
     return SaveStatus::Wrote;
+}
+
+// Unlocks that were in the way of something for a moment. They are already in the event journal, but the Hub that
+// reads it may not be running, so a background thread saves them as soon as the file is free again.
+struct BusySave {
+    std::wstring dir;
+    std::string  key;
+    long long    ts;
+};
+std::mutex            g_busyMtx;
+std::vector<BusySave> g_busySaves;
+bool                  g_busyThreadRuns = false;
+DWORD                 g_busyRetryMs    = 2000; // doubles up to a minute
+
+DWORD WINAPI BusySaveThread(LPVOID self) {
+    DWORD delay = g_busyRetryMs;
+    for (;;) {
+        Sleep(delay);
+        delay = (delay < 30000) ? delay * 2 : 60000;
+        try {
+            std::vector<BusySave> todo;
+            {
+                std::lock_guard<std::mutex> lock(g_busyMtx);
+                todo = g_busySaves;
+            }
+            for (const BusySave& s : todo) {
+                // Same rule as the Hub (live_earned_time): Achievement Watcher Next skips an unlock that is 10 s old.
+                const long long now = static_cast<long long>(std::time(nullptr));
+                const long long ts = (now - s.ts >= 3 && now - s.ts <= 60) ? now : s.ts;
+                const SaveStatus st = SaveGoldbergJsonImmediateW(s.dir, s.key, ts);
+                if (st == SaveStatus::Busy) break;
+                if (st == SaveStatus::Wrote) WriteDebugLogRaw("Saved in the background: " + s.key);
+                std::lock_guard<std::mutex> lock(g_busyMtx);
+                g_busySaves.erase(std::remove_if(g_busySaves.begin(), g_busySaves.end(),
+                                                 [&](const BusySave& o) { return o.dir == s.dir && o.key == s.key; }),
+                                  g_busySaves.end());
+            }
+        } catch (...) {}
+        std::lock_guard<std::mutex> lock(g_busyMtx);
+        if (g_busySaves.empty()) {
+            g_busyThreadRuns = false;
+            break;
+        }
+    }
+    FreeLibraryAndExitThread(static_cast<HMODULE>(self), 0);
+}
+
+// SaveGoldbergJsonImmediateW, and later in the background if something was in the way.
+SaveStatus SaveNowOrSoon(const std::wstring& dir, const std::string& apiKey, long long unlockTs) {
+    const SaveStatus st = SaveGoldbergJsonImmediateW(dir, apiKey, unlockTs);
+    if (st != SaveStatus::Busy) return st;
+    std::lock_guard<std::mutex> lock(g_busyMtx);
+    for (const BusySave& s : g_busySaves) {
+        if (s.dir == dir && s.key == apiKey) return st;
+    }
+    g_busySaves.push_back({dir, apiKey, unlockTs});
+    if (g_busyThreadRuns) return st;
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&BusySaveThread), &self)) {
+        return st;
+    }
+    HANDLE thread = CreateThread(nullptr, 0, &BusySaveThread, self, 0, nullptr);
+    if (thread == nullptr) {
+        FreeLibrary(self);
+        return st;
+    }
+    g_busyThreadRuns = true;
+    CloseHandle(thread);
+    return st;
 }
 
 void SaveCodexIniImmediate(const std::string& apiKey, long long unlockTs) {
@@ -694,7 +765,7 @@ void FlushAchievementKeyTargetsLocked(
     outPrimaryStatus = "journal_only";
 
     if (!g_customJsonDirW.empty()) {
-        const SaveStatus st = SaveGoldbergJsonImmediateW(g_customJsonDirW, apiKey, unlockTs);
+        const SaveStatus st = SaveNowOrSoon(g_customJsonDirW, apiKey, unlockTs);
         outPrimaryStatus = (st == SaveStatus::Wrote) ? "written"
                          : (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed";
         WriteDebugLogRaw(std::string("CustomJsonDir [") + outPrimaryStatus + "] -> " +
@@ -706,7 +777,7 @@ void FlushAchievementKeyTargetsLocked(
         const std::wstring appDataW = GetAppDataPathW();
         if (g_writeGSE && !appDataW.empty()) {
             const std::wstring gseDir = appDataW + L"\\GSE Saves\\" + appIdW;
-            const SaveStatus st = SaveGoldbergJsonImmediateW(gseDir, apiKey, unlockTs);
+            const SaveStatus st = SaveNowOrSoon(gseDir, apiKey, unlockTs);
             outPrimaryStatus = (st == SaveStatus::Wrote) ? "written"
                              : (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed";
             WriteDebugLogRaw(std::string("GSE Saves [") + outPrimaryStatus + "] -> " +
@@ -714,7 +785,7 @@ void FlushAchievementKeyTargetsLocked(
         }
         if (g_writeGoldberg && !appDataW.empty()) {
             const std::wstring gbDir = appDataW + L"\\Goldberg SteamEmu Saves\\" + appIdW;
-            const SaveStatus st = SaveGoldbergJsonImmediateW(gbDir, apiKey, unlockTs);
+            const SaveStatus st = SaveNowOrSoon(gbDir, apiKey, unlockTs);
             WriteDebugLogRaw(std::string("Goldberg Saves [") +
                              ((st == SaveStatus::Wrote) ? "written" :
                               (st == SaveStatus::AlreadyEarned) ? "already_earned" : "failed") +

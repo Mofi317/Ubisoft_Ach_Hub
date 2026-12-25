@@ -13,6 +13,9 @@ void DrainPendingModuleNotifications() noexcept;
 
 // Cleanly unhooks and unregisters notifications ONLY on explicit FreeLibrary (lpvReserved == nullptr).
 // Must NEVER be called during process termination (lpvReserved != nullptr).
+// Hooks the modules that are already loaded. Can wait for a DllMain that another thread is running.
+void ScanLoadedModules() noexcept;
+
 // Process exit: makes every hook pass straight through, because global objects are about to be destroyed.
 void MarkHookEngineExiting() noexcept;
 

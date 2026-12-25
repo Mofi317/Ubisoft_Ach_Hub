@@ -155,6 +155,30 @@ foreach ($m in $Matrix) {
         ('link.exe /nologo /OUT:"{0}" "{1}" kernel32.lib shell32.lib' -f $saveExe, $saveObj)
     )
 
+    # DLLs that are loaded after ach_core has started: `forward` and `packed` hold different loaders with the same name.
+    $late = Join-Path $sandbox "late"
+    $mock = 'cl.exe /nologo /LD /O2 /MT /W4 /WX /DPART_{0} /Fo"{1}\late_{0}.obj" /Fe"{2}" "ach_core\tests\mock_late_dlls.cpp" {3}'
+    foreach ($kind in @("forward", "packed")) {
+        $dir = Join-Path $late $kind
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $loader = Join-Path $dir $m.R1LoaderDll
+        if ($kind -eq "forward") {
+            $cmds += ($mock -f "CORE", $objDir, (Join-Path $dir $m.R1CoreDll), "")
+            $cmds += ($mock -f "FORWARDER", $objDir, $loader, "")
+            $cmds += ($mock -f "BLOCKER", $objDir, (Join-Path $dir "blocker.dll"), "")
+            # An import library with the plain names, because a forwarder has no code of its own.
+            $lib = Join-Path $objDir "forward_loader.lib"
+            $def = Join-Path $objDir "forward_loader.def"
+            [System.IO.File]::WriteAllLines($def, @("LIBRARY $($m.R1LoaderDll)", "EXPORTS", "UPLAY_ACH_EarnAchievement"))
+            $cmds += ('lib.exe /nologo /machine:{0} /def:"{1}" /out:"{2}"' -f $m.Arch, $def, $lib)
+        } else {
+            $cmds += ($mock -f "PACKED", $objDir, $loader, "")
+            $lib = [System.IO.Path]::ChangeExtension($loader, ".lib")
+        }
+        $cmds += ($mock -f "ENGINE", $objDir, (Join-Path $dir "engine.dll"), "/link `"$lib`"")
+        $cmds += ('cl.exe /nologo /O2 /MT /W4 /WX /EHsc /D_CRT_SECURE_NO_WARNINGS /Fo"{0}\test_late_loading.obj" /Fe"{1}\test_late_loading.exe" "ach_core\tests\test_late_loading.cpp" user32.lib' -f $objDir, $dir)
+    }
+
     Invoke-VcBuildBatch -VcArch $m.VcArch -WorkDir $RepoRoot -BatchDir $objDir -Cmds $cmds
 
     # White-box hook installer tests (callers racing the install, checked patch writes).
@@ -174,6 +198,27 @@ foreach ($m in $Matrix) {
     if ($saveExit -ne 0 -or -not ($saveOut -match '^SAVE WRITER TESTS PASSED')) {
         throw "test_save_writer.exe failed or did not run for $($m.Arch) (exit code $saveExit)"
     }
+
+    # A hang or crash depends on timing, so every case runs several times.
+    $r1Core = Join-Path $late "forward\$($m.R1CoreDll)"
+    Copy-Item -LiteralPath $r1Core -Destination (Join-Path $late ("forward\" + $m.R1LoaderDll.Replace("uplay_", "upc_")))
+    $lateRuns = @()
+    foreach ($kind in @("forward", "packed")) {
+        $dir = Join-Path $late $kind
+        Copy-Item -LiteralPath (Join-Path $RepoRoot $m.AchCoreDll) -Destination (Join-Path $dir "version.dll")
+        Copy-Item -LiteralPath $r1Core -Destination (Join-Path $dir "plugin.dll")
+        foreach ($i in 1..4) { $lateRuns += , @($dir, @("engine")); $lateRuns += , @($dir, @("direct")) }
+    }
+    foreach ($ms in @(0, 5, 10, 20, 30, 45, 60, 90)) { $lateRuns += , @((Join-Path $late "forward"), @("startup", "$ms")) }
+    foreach ($i in 1..2) { $lateRuns += , @((Join-Path $late "forward"), @("slot")) }
+    foreach ($run in $lateRuns) {
+        $runArgs = $run[1]
+        $lateOut = @(& (Join-Path $run[0] "test_late_loading.exe") @runArgs)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Late loading test '$(Split-Path $run[0] -Leaf) $runArgs' failed for $($m.Arch): exit code $LASTEXITCODE (88 = hung) $lateOut"
+        }
+    }
+    Write-Host "LATE LOADING TESTS PASSED ($($m.Arch), $($lateRuns.Count) runs)"
 
     # Stage ach_core as `version.dll` + isolated `ach_core.ini` inside sandbox
     Copy-Item -LiteralPath (Join-Path $RepoRoot $m.AchCoreDll) -Destination (Join-Path $sandbox "version.dll") -Force
