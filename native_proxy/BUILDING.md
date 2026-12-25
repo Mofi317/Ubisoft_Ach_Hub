@@ -73,8 +73,8 @@ mean the DLL is wrong.
 
 | DLL | Bytes | SHA-256 |
 |---|---:|---|
-| `ach_core32.dll` | 455,680 | `a012f476f88e8b70900db932d7ba9f71edd442be5879edf6e5057b39c3ea486a` |
-| `ach_core64.dll` | 552,960 | `781f6e7d4d008f320ceba88daa1761a567e10965e8f26edf07f9a2559277a06d` |
+| `ach_core32.dll` | 455,680 | `7921ec810b836f8670c34be39a891f5e6134fc401749b339fb8807c39b583283` |
+| `ach_core64.dll` | 553,472 | `3599dece6f0c1665fedb31b53bb77fd899c0c57d3268a10ddd87ea9ff362bbfa` |
 
 Update these tables whenever native source, `.def` files, flags, or the version resource change, and only after the new DLLs were
 tested in a real game: `tools/check_package.py` lets a package into a release only if its DLLs match them.

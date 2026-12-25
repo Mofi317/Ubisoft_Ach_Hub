@@ -173,8 +173,11 @@ std::wstring GetPublicDocsPathW() {
     return L"C:\\Users\\Public\\Documents";
 }
 
-// True only if the whole line reached the file.
-bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line) {
+// The debug log stops at this size, like the one of the proxies. The journals have no limit: they hold unlocks.
+constexpr LONGLONG kMaxLogBytes = 1024 * 1024;
+
+// True only if the whole line reached the file. With `maxBytes`, a file of that size is left as it is.
+bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& line, LONGLONG maxBytes = 0) {
     if (filePath.empty()) return false;
     HANDLE hFile = CreateFileW(
         filePath.c_str(),
@@ -186,6 +189,11 @@ bool WriteAppendLineImmediateW(const std::wstring& filePath, const std::string& 
         nullptr
     );
     if (hFile == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (maxBytes > 0 && GetFileSizeEx(hFile, &size) && size.QuadPart >= maxBytes) {
+        CloseHandle(hFile);
+        return false;
+    }
     DWORD written = 0;
     const bool ok = WriteFile(hFile, line.data(), static_cast<DWORD>(line.size()), &written, nullptr) &&
                     written == line.size();
@@ -211,7 +219,18 @@ void WriteDebugLogRaw(const std::string& msg) {
         kArchName
     );
     std::string line = std::string(tsBuf) + msg + "\r\n";
-    WriteAppendLineImmediateW(g_debugLogPathW, line);
+    WriteAppendLineImmediateW(g_debugLogPathW, line, kMaxLogBytes);
+}
+
+// A session that finds the log half full starts a new one. Otherwise the limit could cut off the session that the
+// player wants to look at, and "Check Game Log" would explain a problem that is not there.
+void MakeRoomInDebugLog() {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!g_enableLog || !GetFileAttributesExW(g_debugLogPathW.c_str(), GetFileExInfoStandard, &info)) return;
+    if (info.nFileSizeHigh == 0 && info.nFileSizeLow < kMaxLogBytes / 2) return;
+    HANDLE h = CreateFileW(g_debugLogPathW.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, TRUNCATE_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 }
 
 bool LoadAchCoreIniFromPath(const std::wstring& cfgPath) {
@@ -507,6 +526,12 @@ bool AtomicMoveWithRetryW(const std::wstring& srcPath, const std::wstring& dstPa
         err = GetLastError();
         if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION && err != ERROR_LOCK_VIOLATION) {
             return false;
+        }
+        // Files copied from some packages are read-only, and Windows never replaces such a file. The Hub clears it too.
+        const DWORD attr = GetFileAttributesW(dstPath.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) != 0 &&
+            SetFileAttributesW(dstPath.c_str(), attr & ~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY))) {
+            continue;
         }
         Sleep(static_cast<DWORD>(10 * (attempt + 1)));
     }
@@ -884,6 +909,7 @@ void EnsureInitializedLocked(HMODULE hSelf) {
 
     const std::wstring envLogPath = GetEnvVarW(L"UBI_ACH_LOG_PATH");
     g_debugLogPathW = !envLogPath.empty() ? envLogPath : (baseDirW + L"\\uplay_ach_debug.log");
+    MakeRoomInDebugLog();
 
     const std::wstring envEventsPath = GetEnvVarW(L"UBI_ACH_EVENTS_PATH");
     g_eventsJsonlPathW = !envEventsPath.empty() ? envEventsPath : (baseDirW + L"\\ach_core_events.jsonl");
@@ -1085,8 +1111,7 @@ void RecordActionsCompletedImmediate(
         }
         if (!actionsBatch.empty()) {
             WriteAppendLineImmediateW(g_actionsJsonlPathW, actionsBatch);
-        }
-        if (!joined.empty()) {
+            // Only if something is new: some games report all their finished actions again and again.
             WriteDebugLogRaw("UPLAY_WIN_SetActionsCompleted -> " + joined + " | Module=" + modStr);
         }
     } catch (...) {}

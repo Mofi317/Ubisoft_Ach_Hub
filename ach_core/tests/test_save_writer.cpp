@@ -104,6 +104,11 @@ void TestFiles(const std::wstring& dir) {
     }
     Check(SaveGoldbergJsonImmediateW(dir, "SECOND", 30) == SaveStatus::Wrote, "save works once released");
     Check(ReadSaveFileW(file, after) && Has(after, "FIRST") && Has(after, "SECOND"), "both unlocks are present");
+
+    // Files copied from some packages keep the read-only attribute.
+    Check(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY) != 0, "made the file read-only");
+    Check(SaveGoldbergJsonImmediateW(dir, "THIRD", 40) == SaveStatus::Wrote, "a read-only file is updated");
+    Check(ReadSaveFileW(file, after) && Has(after, "FIRST") && Has(after, "THIRD"), "and keeps its unlocks");
 }
 
 // The game thread must not wait for the disk; an unlock right behind another one must still be saved.
@@ -289,6 +294,34 @@ void TestBusySaveIsMadeUpFor(const std::wstring& dir) {
     g_busyRetryMs = 600000; // the other tests hold folders, too, and must not be changed from behind
 }
 
+// The log has a limit, a new session has room in it, and repeated game calls do not fill it.
+void TestLogStaysSmall(const std::wstring& dir) {
+    EnsureDirectoriesW(dir);
+    g_debugLogPathW = dir + L"\\debug.log";
+    g_actionsJsonlPathW = dir + L"\\actions.jsonl";
+    std::string text;
+    const char* actions[] = {"LOG_A", "LOG_B"};
+    for (int i = 0; i < 50; ++i) RecordActionsCompletedImmediate(actions, 2, "test");
+    Check(ReadSaveFileW(g_debugLogPathW, text) && Has(text, "LOG_A, LOG_B") && std::count(text.begin(), text.end(), '\n') == 1,
+          "the same finished actions are logged once");
+
+    const size_t limit = static_cast<size_t>(kMaxLogBytes);
+    Check(WriteAllTempFileW(g_debugLogPathW, std::string(limit - 10, 'x')), "nearly full log prepared");
+    for (int i = 0; i < 5; ++i) WriteDebugLogRaw("line");
+    Check(ReadSaveFileW(g_debugLogPathW, text) && text.size() > limit - 10 && text.size() < limit + 200, "a full log stops growing");
+    Check(WriteAppendLineImmediateW(g_debugLogPathW, "unlock\n"), "a journal has no limit");
+
+    MakeRoomInDebugLog();
+    WriteDebugLogRaw("new session");
+    Check(ReadSaveFileW(g_debugLogPathW, text) && Has(text, "new session") && text.size() < 200, "a new session starts a new log");
+    MakeRoomInDebugLog();
+    Check(ReadSaveFileW(g_debugLogPathW, text) && Has(text, "new session"), "a small log is kept");
+    DeleteFileW(g_debugLogPathW.c_str());
+    MakeRoomInDebugLog();
+    Check(!FileExistsW(g_debugLogPathW), "without a log nothing is created");
+    g_debugLogPathW.clear();
+}
+
 // ach_core.ini saved as ANSI: a folder name that is not UTF-8 is read with the ANSI code page.
 void TestAnsiText() {
     wchar_t ansi[8] = {0};
@@ -358,6 +391,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
     TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
     TestGameLookup(std::wstring(argv[1]) + L"\\lookup");
+    TestLogStaysSmall(std::wstring(argv[1]) + L"\\log");
     TestAnsiText();
     if (g_failures != 0) {
         std::printf("SAVE WRITER TESTS FAILED (%d)\n", g_failures);
