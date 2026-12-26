@@ -2,7 +2,7 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
-## [Unreleased]
+## [1.3.3] - 2026-12-26
 
 ### Added
 - **Check Game Log suggests the next step:** if a method keeps bringing nothing, it names the next one that fits the game: `ach_core`, then the Light Proxy, and LumaPlay only as the last one for Uplay R1 games. It judges by what the DLL recorded over several sessions, says nothing if the method has worked before, and never changes anything by itself. The bug report contains the suggestion too.
@@ -16,6 +16,9 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 - **Rollback after a repeated setup** no longer removes an `uplay_r1_orig64.dll` that was there before the Hub.
 - **Check Game Log** no longer calls an achievement saved if only one of two save folders got it.
 - **`ach_core`:** a save folder that stays blocked no longer keeps the other ones waiting; an achievement that the Hub saved first is no longer reported as lost; an achievement from `[ActionMap]` that could not be saved is in the journal, so the Hub can add it; extremely short loader functions and imports that another tool has redirected are left alone instead of being hooked in an unsafe way.
+
+### Unchanged
+- **The Light Proxy and side-load DLLs are the same files as in 1.3.0.** Only the two `ach_core` DLLs are new; they were live-tested in Far Cry 3 (x86) and Far Cry Primal (x64).
 
 ## [1.3.2] - 2026-12-26
 
