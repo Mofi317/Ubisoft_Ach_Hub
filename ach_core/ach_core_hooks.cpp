@@ -950,8 +950,13 @@ bool TryInstallInlineOrHotpatchLocked(
         return true;
     };
 
+    const hde::DecodedInst firstInst = (maxAllowedBytes > 0)
+        ? hde::Decode(reinterpret_cast<const uint8_t*>(entryAddr), maxAllowedBytes, kIs64Bit)
+        : hde::DecodedInst{};
+
     auto tryHotpatchAbove = [&]() -> bool {
-        if (maxAllowedBytes < 2 || !CheckHotpatchPaddingAbove(entryAddr, moduleBase)) {
+        // The two bytes must belong to one instruction: a caller can already stand behind a one-byte `push`.
+        if (!firstInst.valid || firstInst.length < 2 || !CheckHotpatchPaddingAbove(entryAddr, moduleBase)) {
             return false;
         }
         uintptr_t hpDest = jmpDest;
@@ -1005,9 +1010,6 @@ bool TryInstallInlineOrHotpatchLocked(
     // When the first instruction is 2-4 bytes and hotpatch padding exists above the entry point,
     // prefer Tier 1B (2-byte EB F9 inside the first instruction) over Tier 1A (5-byte inline) so
     // live patching never crosses an instruction boundary while other threads may be executing.
-    const hde::DecodedInst firstInst = (maxAllowedBytes > 0)
-        ? hde::Decode(reinterpret_cast<const uint8_t*>(entryAddr), maxAllowedBytes, kIs64Bit)
-        : hde::DecodedInst{};
     const bool preferHotpatch = firstInst.valid && !firstInst.unsupported &&
         firstInst.length >= 2 && firstInst.length < 5 &&
         CheckHotpatchPaddingAbove(entryAddr, moduleBase);
@@ -1342,6 +1344,8 @@ int FindOwningSlotForTargetAddress(uintptr_t targetAddr, HookFuncId fnId, UbiGen
             );
         }
         g_slots[extSlot].callableOrig[fnId].store(reinterpret_cast<void*>(targetAddr), std::memory_order_release);
+    } else if (existing != reinterpret_cast<void*>(targetAddr)) {
+        return -1; // the slot calls another function, so this import would end up in the wrong one
     }
     return extSlot;
 }

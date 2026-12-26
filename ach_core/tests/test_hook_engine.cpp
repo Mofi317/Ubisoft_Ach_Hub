@@ -154,6 +154,30 @@ void TestChangedPrologueIsLeftAlone() {
 
 // The 8-byte swap also covers 3 bytes we do not own. If they change meanwhile, the swap fails and must
 // be retried; success may only be reported when the jump is really there.
+// The two-byte jump must lie inside the first instruction: a caller may already stand behind a one-byte one.
+void TestVeryShortFunctionIsLeftAlone() {
+    const uint8_t body[] = {0x50, 0x58, 0xC3}; // push, pop, ret
+    uint8_t* page = NewCodePage();
+    uint8_t* entry = page + 0x100;
+    std::memcpy(entry, body, sizeof(body));
+    std::atomic<void*> slot{nullptr};
+    const char* method = "none";
+    const bool ok = InstallHook(reinterpret_cast<uintptr_t>(page), reinterpret_cast<uintptr_t>(entry), sizeof(body),
+                                reinterpret_cast<uintptr_t>(&Detour), slot, method);
+    Check(!ok && std::memcmp(entry, body, sizeof(body)) == 0, "a jump is never written across two instructions");
+}
+
+// Imports that another tool redirected to its own functions, one per loader: each caller must keep its own.
+void TestTwoForeignWrappersAreNotMixedUp() {
+    const uintptr_t first = 0x10001000, second = 0x20002000;
+    const int a = FindOwningSlotForTargetAddress(first, FN_R1_ACH_WRITE, UbiGeneration::R1, nullptr);
+    const int b = FindOwningSlotForTargetAddress(second, FN_R1_ACH_WRITE, UbiGeneration::R1, nullptr);
+    const int again = FindOwningSlotForTargetAddress(first, FN_R1_ACH_WRITE, UbiGeneration::R1, nullptr);
+    Check(a == SLOT_IAT_EXT_R1 && again == a, "a redirected import is hooked");
+    Check(b < 0, "a second one with another target is left alone");
+    g_slots[SLOT_IAT_EXT_R1].callableOrig[FN_R1_ACH_WRITE].store(nullptr);
+}
+
 void TestSuccessMeansJumpIsWritten() {
     uint8_t* page = NewCodePage();
     uint8_t* entry = page + 0x100;
@@ -190,6 +214,8 @@ int main() {
     TestCallersDuringInstall("hotpatch-preferred", hotpatchCode, sizeof(hotpatchCode), sizeof(hotpatchCode), "Stage1-HotpatchAbove");
     TestChangedPrologueIsLeftAlone();
     TestSuccessMeansJumpIsWritten();
+    TestVeryShortFunctionIsLeftAlone();
+    TestTwoForeignWrappersAreNotMixedUp();
     std::printf("%s (%d failure(s))\n", g_failures ? "HOOK INSTALL TESTS FAILED" : "HOOK INSTALL TESTS PASSED", g_failures);
     return g_failures ? 1 : 0;
 }

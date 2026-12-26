@@ -5,6 +5,8 @@
 #include "../ach_core_persistence.cpp"
 
 #include <algorithm>
+#include <functional>
+#include <thread>
 
 namespace ach_core {
 HMODULE GetSelfModule() noexcept { return GetModuleHandleW(nullptr); }
@@ -247,6 +249,8 @@ void TestUnlockIsRetried(const std::wstring& dir) {
         const SaveDirLock held(dir, 5000);
         RecordActionsCompletedImmediate(same, 1, "test");
     }
+    Check(ReadSaveFileW(g_eventsJsonlPathW, text) && Has(text, "UPLAY_WIN_SetActionsCompleted") && Has(text, "Achievement_9"),
+          "a mapped action that was not saved is in the journal for the Hub");
     RecordAchievementUnlockImmediate(9, UbiGeneration::R1, "test", "test");
     Check(ReadSaveFileW(file, text) && Has(text, "Achievement_9"), "a failed action does not hold back the real unlock");
     Check(GetCapturedUnlockCount() == 3, "a journaled unlock counts as stored");
@@ -322,6 +326,136 @@ void TestLogStaysSmall(const std::wstring& dir) {
     g_debugLogPathW.clear();
 }
 
+// Runs `work` on a thread while another one holds the Windows loader lock, as it does in every DllMain. The game would
+// hang if `work` needed that lock: the DllMain may be waiting for our mutex at the same time.
+bool FinishesUnderLoaderLock(const std::function<void()>& work, DWORD waitMs) {
+    using LockFn = LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*);
+    using UnlockFn = LONG(NTAPI*)(ULONG, ULONG_PTR);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto lockFn = reinterpret_cast<LockFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrLockLoaderLock")));
+    const auto unlockFn = reinterpret_cast<UnlockFn>(reinterpret_cast<void*>(GetProcAddress(ntdll, "LdrUnlockLoaderLock")));
+    HANDLE locked = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<int> ready{0};
+    std::thread worker([&] {
+        ++ready;
+        WaitForSingleObject(locked, INFINITE);
+        work();
+        SetEvent(done);
+    });
+    std::thread dllMain([&] {
+        ++ready;
+        while (ready.load() < 2) Sleep(1); // a thread cannot start while the lock is held
+        ULONG_PTR cookie = 0;
+        lockFn(0, nullptr, &cookie);
+        SetEvent(locked);
+        WaitForSingleObject(release, INFINITE);
+        unlockFn(0, cookie);
+    });
+    const bool finished = WaitForSingleObject(done, waitMs) == WAIT_OBJECT_0;
+    SetEvent(release);
+    worker.join();
+    dllMain.join();
+    for (HANDLE h : {locked, release, done}) CloseHandle(h);
+    return finished;
+}
+
+void TestSavingNeverNeedsTheLoaderLock(const std::wstring& dir) {
+    EnsureDirectoriesW(dir);
+    g_customJsonDirW = dir;
+    g_eventsJsonlPathW = dir + L"\\events.jsonl";
+    const auto unlock = [](uint32_t id) { RecordAchievementUnlockImmediate(id, UbiGeneration::R1, "test", "test"); };
+    Check(!FinishesUnderLoaderLock([] { LoadLibraryW(L"winmm.dll"); }, 500), "loading a DLL does wait, so the lock is really held");
+    Check(FinishesUnderLoaderLock([&] { unlock(501); }, 3000), "an unlock is saved while another DLL is starting");
+    Sleep(kFlushDelayMs + 200);
+    const SaveDirLock held(dir, 5000);
+    Check(FinishesUnderLoaderLock([&] { unlock(502); }, kSaveLockTimeoutMs + 3000), "and also if its folder is busy");
+    g_customJsonDirW.clear();
+
+    // The CODEX file lies in the public documents folder, whose path must not come from a shell call.
+    wchar_t before[MAX_PATH] = {0};
+    GetEnvironmentVariableW(L"PUBLIC", before, MAX_PATH);
+    SetEnvironmentVariableW(L"PUBLIC", dir.c_str());
+    g_steamAppId = "1";
+    g_writeCodex = true;
+    Check(FinishesUnderLoaderLock([&] { unlock(503); }, 3000), "and also with WriteCodex");
+    Check(FileExistsW(dir + L"\\Documents\\Steam\\CODEX\\1\\achievements.ini"), "which is written to the public documents folder");
+    g_writeCodex = false;
+    g_steamAppId.clear();
+    SetEnvironmentVariableW(L"PUBLIC", before);
+}
+
+bool WaitForBusyThread() {
+    for (int i = 0; i < 400; ++i) {
+        Sleep(20);
+        std::lock_guard<std::mutex> lock(g_busyMtx);
+        if (!g_busyThreadRuns) return true;
+    }
+    return false;
+}
+
+void TestRetryThread(const std::wstring& dir) {
+    const std::wstring broken = dir + L"\\broken", good = dir + L"\\good", log = dir + L"\\debug.log";
+    EnsureDirectoriesW(broken);
+    EnsureDirectoriesW(good);
+    g_debugLogPathW = log;
+    g_busyRetryMs = 100;
+    const long long ts = static_cast<long long>(std::time(nullptr));
+    std::string text;
+    {
+        const SaveDirLock held(good, 5000);
+        Check(FinishesUnderLoaderLock([&] { SaveNowOrSoon(good, "FIRST", ts); }, kSaveLockTimeoutMs + 3000),
+              "the retry thread is started without the loader lock");
+        Check(WriteAllTempFileW(good + L"\\achievements.json", "{\"FIRST\": {\"earned\": true, \"earned_time\": 5}}"), "the Hub saves it first");
+    }
+    Check(WaitForBusyThread() && ReadSaveFileW(log, text) && Has(text, "Saved in the background: FIRST"),
+          "an unlock that the Hub saved meanwhile is logged as saved");
+    {
+        const SaveDirLock never(broken, 5000);
+        SaveNowOrSoon(broken, "FIRST", ts);
+        Sleep(8500); // the pause between two rounds has grown to more than 3 s
+        ULONGLONG freedAt = 0;
+        {
+            const SaveDirLock held(good, 5000);
+            SaveNowOrSoon(good, "SECOND", ts);
+            freedAt = GetTickCount64();
+        }
+        while (GetTickCount64() - freedAt < 6000 && !(ReadSaveFileW(good + L"\\achievements.json", text) && Has(text, "SECOND"))) Sleep(20);
+        const ULONGLONG took = GetTickCount64() - freedAt;
+        std::printf("  saved %llu ms after the folder was free\n", took);
+        Check(took < 2500, "a new unlock does not wait behind a folder that never works");
+    }
+    Check(WaitForBusyThread(), "the retry thread ends");
+    g_debugLogPathW.clear();
+}
+
+// A folder that stays blocked must not keep the others waiting.
+void TestOneBlockedFolderDoesNotStopTheOther(const std::wstring& dir) {
+    const std::wstring blocked = dir + L"\\blocked", freed = dir + L"\\freed";
+    EnsureDirectoriesW(blocked);
+    EnsureDirectoriesW(freed);
+    g_busyRetryMs = 100;
+    const long long ts = static_cast<long long>(std::time(nullptr));
+    {
+        const SaveDirLock always(blocked, 5000);
+        {
+            const SaveDirLock briefly(freed, 5000);
+            SaveNowOrSoon(blocked, "FIRST", ts);
+            SaveNowOrSoon(freed, "FIRST", ts);
+        }
+        for (int i = 0; i < 80 && !FileExistsW(freed + L"\\achievements.json"); ++i) Sleep(50);
+        Check(FileExistsW(freed + L"\\achievements.json"), "a free folder is saved although another one stays blocked");
+    }
+    for (int i = 0; i < 200 && !FileExistsW(blocked + L"\\achievements.json"); ++i) Sleep(50);
+    Check(FileExistsW(blocked + L"\\achievements.json"), "the blocked one is saved once it is free");
+    for (int i = 0; i < 100; ++i) { // the next test needs a thread of its own
+        Sleep(20);
+        std::lock_guard<std::mutex> lock(g_busyMtx);
+        if (!g_busyThreadRuns) break;
+    }
+}
+
 // ach_core.ini saved as ANSI: a folder name that is not UTF-8 is read with the ANSI code page.
 void TestAnsiText() {
     wchar_t ansi[8] = {0};
@@ -384,6 +518,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc != 2) return 2;
     TestMerge();
+    TestRetryThread(std::wstring(argv[1]) + L"\\retry_thread");
+    TestOneBlockedFolderDoesNotStopTheOther(std::wstring(argv[1]) + L"\\two");
     TestBusySaveIsMadeUpFor(std::wstring(argv[1]) + L"\\busy");
     TestFiles(argv[1]);
     TestSaveIsFast(std::wstring(argv[1]) + L"\\fast");
@@ -391,6 +527,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCorruptFileStays(std::wstring(argv[1]) + L"\\corrupt");
     TestUnlockIsRetried(std::wstring(argv[1]) + L"\\retry");
     TestGameLookup(std::wstring(argv[1]) + L"\\lookup");
+    TestSavingNeverNeedsTheLoaderLock(std::wstring(argv[1]) + L"\\loader");
     TestLogStaysSmall(std::wstring(argv[1]) + L"\\log");
     TestAnsiText();
     if (g_failures != 0) {

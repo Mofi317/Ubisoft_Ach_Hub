@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <algorithm>
 #include <string>
@@ -166,6 +167,9 @@ std::wstring GetAppDataPathW() {
 }
 
 std::wstring GetPublicDocsPathW() {
+    // The shell call can load a DLL. That needs the loader lock, which must not happen while we hold our mutex.
+    const std::wstring shared = GetEnvVarW(L"PUBLIC");
+    if (!shared.empty()) return shared + L"\\Documents";
     wchar_t buf[MAX_PATH] = {0};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_COMMON_DOCUMENTS, nullptr, 0, buf))) {
         return std::wstring(buf);
@@ -675,12 +679,20 @@ struct BusySave {
 std::mutex            g_busyMtx;
 std::vector<BusySave> g_busySaves;
 bool                  g_busyThreadRuns = false;
+bool                  g_busyFresh      = false; // something was added while the thread was waiting
 DWORD                 g_busyRetryMs    = 2000; // doubles up to a minute
 
 DWORD WINAPI BusySaveThread(LPVOID self) {
-    DWORD delay = g_busyRetryMs;
+    const DWORD shortest = g_busyRetryMs;
+    DWORD delay = shortest;
     for (;;) {
-        Sleep(delay);
+        // In short steps: a new unlock must not wait behind a folder that never works.
+        for (DWORD waited = 0; waited < delay; waited += shortest) {
+            Sleep((std::min)(shortest, delay - waited));
+            std::lock_guard<std::mutex> lock(g_busyMtx);
+            if (g_busyFresh) delay = shortest;
+            g_busyFresh = false;
+        }
         delay = (delay < 30000) ? delay * 2 : 60000;
         try {
             std::vector<BusySave> todo;
@@ -688,13 +700,19 @@ DWORD WINAPI BusySaveThread(LPVOID self) {
                 std::lock_guard<std::mutex> lock(g_busyMtx);
                 todo = g_busySaves;
             }
+            std::set<std::wstring> blocked; // one try per folder and round, and a blocked one must not hold up the others
             for (const BusySave& s : todo) {
+                if (blocked.count(s.dir) != 0) continue;
                 // Same rule as the Hub (live_earned_time): Achievement Watcher Next skips an unlock that is 10 s old.
                 const long long now = static_cast<long long>(std::time(nullptr));
                 const long long ts = (now - s.ts >= 3 && now - s.ts <= 60) ? now : s.ts;
                 const SaveStatus st = SaveGoldbergJsonImmediateW(s.dir, s.key, ts);
-                if (st == SaveStatus::Busy) break;
-                if (st == SaveStatus::Wrote) WriteDebugLogRaw("Saved in the background: " + s.key);
+                if (st == SaveStatus::Busy) {
+                    blocked.insert(s.dir);
+                    continue;
+                }
+                // Also if the Hub was faster: "Check Game Log" would call the unlock lost otherwise.
+                if (st != SaveStatus::Failed) WriteDebugLogRaw("Saved in the background: " + s.key);
                 std::lock_guard<std::mutex> lock(g_busyMtx);
                 g_busySaves.erase(std::remove_if(g_busySaves.begin(), g_busySaves.end(),
                                                  [&](const BusySave& o) { return o.dir == s.dir && o.key == s.key; }),
@@ -719,6 +737,7 @@ SaveStatus SaveNowOrSoon(const std::wstring& dir, const std::string& apiKey, lon
         if (s.dir == dir && s.key == apiKey) return st;
     }
     g_busySaves.push_back({dir, apiKey, unlockTs});
+    g_busyFresh = g_busyThreadRuns;
     if (g_busyThreadRuns) return st;
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&BusySaveThread), &self)) {
@@ -1092,16 +1111,17 @@ void RecordActionsCompletedImmediate(
                 g_sessionSavedActions.count(actName) == 0 && SaveAttemptAllowedLocked("action:" + actName)) {
                 std::string st;
                 FlushAchievementKeyTargetsLocked(mapIt->second, nowTs, st);
-                bool stored = (st != "failed");
-                if (st == "journal_only") {
-                    // No save file is written (WriteGSE=0), so the Hub must learn it from the event journal
+                bool stored = (st == "written" || st == "already_earned");
+                if (!stored) {
+                    // No save file has it (WriteGSE=0, or the save failed), so the Hub must learn it from the event journal
                     std::ostringstream el;
                     el << "{\"event\":\"achievement_unlock\",\"gen\":\"R1\",\"source_fn\":\"UPLAY_WIN_SetActionsCompleted\""
                        << ",\"module\":\"" << JsonEscape(modStr)
                        << "\",\"product_id\":\"" << JsonEscape(prodStr)
                        << "\",\"steam_appid\":\"" << JsonEscape(g_steamAppId)
                        << "\",\"api_key\":\"" << JsonEscape(mapIt->second)
-                       << "\",\"status\":\"journal_only\",\"earned_time\":" << nowTs << "}\n";
+                       << "\",\"status\":\"" << JsonEscape(st)
+                       << "\",\"earned_time\":" << nowTs << "}\n";
                     stored = WriteAppendLineImmediateW(g_eventsJsonlPathW, el.str());
                 }
                 NoteSaveResultLocked("action:" + actName, stored);
