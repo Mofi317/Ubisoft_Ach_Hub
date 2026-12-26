@@ -1,2 +1,4 @@
 # Shell scripts must keep LF, also in a Windows checkout.
 *.sh text eol=lf
+# cmd.exe can miss a goto label in a batch file with LF, also in the source ZIP from GitHub.
+*.bat text eol=crlf
