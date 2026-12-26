@@ -80,6 +80,22 @@ class BaseAdapter(ABC):
             )
             return None
 
+    def _relock_times(self, writer: GSESavesWriter, steam_appid: str) -> Optional[Dict[str, int]]:
+        """What the user relocked, or None if that cannot be read now. Then nothing may be recorded in this pass."""
+        try:
+            return writer.relock_times(steam_appid)
+        except OSError as exc:
+            self._warn_once("relock_times", f"[{self.display_name}] Waiting for the list of relocked achievements: {exc}")
+            return None
+
+    def _is_relocked(self, relocked: Dict[str, int], api_key: str, earned_time: int) -> bool:
+        """True if the user relocked `api_key` after it was earned. `earned_time` is 0 if the source only knows that it was before."""
+        when = max(relocked.get(api_key, 0), relocked.get("*", 0))
+        if when <= 0 or earned_time > when:
+            return False
+        self._warn_once(f"relocked:{api_key}", f"[{self.display_name}] '{api_key}' stays locked, because you relocked it.")
+        return True
+
     @abstractmethod
     def sync_existing(
         self,

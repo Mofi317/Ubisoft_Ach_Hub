@@ -30,9 +30,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+from contextlib import contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 def _show_fatal_startup_dialog(title: str, message: str) -> None:
@@ -78,6 +80,7 @@ from core.atomic_io import (
     read_text_with_retry,  # noqa: E402
     atomic_write_json,
     atomic_write_text,
+    interprocess_dir_lock,
     quarantine_corrupt_file,
 )
 from core.compat_check import methods_to_try  # noqa: E402
@@ -206,6 +209,29 @@ def detect_ali213_in_game_dir(
 ) -> Optional[Tuple[str, List[str]]]:
     """Return (filename, reasons) if an ALI213 loader DLL is present in the game folder."""
     return detect_ali213_in_inspection(insp, exe_dir)
+
+
+@contextmanager
+def _windows_dll_search_for_children() -> Iterator[None]:
+    """Start a program without the DLL folder of the packaged Hub.
+
+    PyInstaller sets it to `_internal`, and child programs inherit it: a 64-bit game would load the Hub's VCRUNTIME140.dll,
+    zlib1.dll, or libcrypto-3.dll instead of the ones of Windows.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    kernel32 = ctypes.WinDLL("kernel32")
+    folder = ctypes.create_unicode_buffer(32768)
+    kernel32.GetDllDirectoryW(len(folder), folder)
+    if not folder.value:
+        yield
+        return
+    kernel32.SetDllDirectoryW(None)
+    try:
+        yield
+    finally:
+        kernel32.SetDllDirectoryW(folder)
 
 
 def snapshot_proxy_log_state(exe_dir: Path) -> Tuple[bool, Optional[int], Optional[int]]:
@@ -965,6 +991,7 @@ class UbisoftAchHubGUI:
             exit_grace_seconds=10.0,
         )
 
+        self._shown_slug = str(self.games[0].get("slug") or "") if self.games else ""
         self._build_ui()
         self._sync_reg_uplay_id_for_current_game()
         self._refresh_game_summary()
@@ -977,6 +1004,11 @@ class UbisoftAchHubGUI:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_request)
         self.root.bind("<Unmap>", self._on_window_unmap)
+        if self.config_manager.unread:
+            self._log_threadsafe(
+                "WARNING: hub_config.json is in use by another program, so the Hub runs with default settings. "
+                "Your settings are kept. Close the Hub and start it again."
+            )
         self._pump_ui_queues()
 
     # --- Helper utilities ---
@@ -1032,7 +1064,14 @@ class UbisoftAchHubGUI:
         """Populate reg_uplay_id_var with the selected game's first uplay_id (still user-editable)."""
         self.reg_uplay_id_var.set(first_uplay_id_for_game(self._current_game() if self.games else None))
 
+    _shown_slug = ""  # game that was selected before
+
     def _on_game_changed(self) -> None:
+        slug = str(self._current_game().get("slug") or "") if self.games else ""
+        if self._shown_slug and slug != self._shown_slug and self.log_override_var.get().strip():
+            self.log_override_var.set("")
+            self._log_threadsafe("Cleared the optional log file, because it belonged to the previous game.")
+        self._shown_slug = slug
         self._sync_reg_uplay_id_for_current_game()
         self._refresh_game_summary()
         self._refresh_detected_save_folders()
@@ -1899,7 +1938,8 @@ class UbisoftAchHubGUI:
     def _launch_executable(self, exe_path: Path, cwd: Path) -> Optional[subprocess.Popen]:
         """Launch a Windows executable, falling back to ShellExecuteW('runas') on WinError 740."""
         try:
-            return subprocess.Popen([str(exe_path)], cwd=str(cwd))
+            with _windows_dll_search_for_children():
+                return subprocess.Popen([str(exe_path)], cwd=str(cwd))
         except OSError as exc:
             if os.name == "nt" and getattr(exc, "winerror", None) == 740:
                 ret = ctypes.windll.shell32.ShellExecuteW(
@@ -2673,11 +2713,11 @@ class UbisoftAchHubGUI:
     def _browse_game_dir(self) -> None:
         chosen = filedialog.askdirectory(title="Select Ubisoft Game Folder")
         if chosen:
+            previous = self.game_dir_var.get().strip()
             self.game_dir_var.set(chosen)
-            if not self.schema_target_dir_var.get().strip():
-                self.schema_target_dir_var.set(chosen)
-            if not self.deploy_dest_var.get().strip():
-                self.deploy_dest_var.set(chosen)
+            for field in (self.schema_target_dir_var, self.deploy_dest_var):
+                if field.get().strip() in ("", previous):  # never a folder that the user chose there
+                    field.set(chosen)
             self._scan_game_dir()
 
     def _browse_gse_root(self) -> None:
@@ -3419,6 +3459,16 @@ class UbisoftAchHubGUI:
         writer = self._build_writer()
         game_dir_str = self.game_dir_var.get().strip()
         game_dir = Path(game_dir_str) if game_dir_str else None
+        if (
+            isinstance(adapter, (GoldbergR2Adapter, MiniUplayR1Adapter))
+            and game_dir is not None
+            and any((game_dir / name).is_file() for name in ("upc_r1.log", "upc_r2.log"))
+            and self._resolve_main_exe_for_game(game_dir) is None
+            and not self._confirm_profile_matches_exe(inspect_game_folder(game_dir).main_exe)
+        ):
+            # These logs do not say which game they belong to.
+            self._log_threadsafe(f"The log in '{game_dir}' is not read, because the folder belongs to another game.")
+            game_dir = None
 
         stop_ev = threading.Event()
         self._watch_stop_event = stop_ev
@@ -3718,6 +3768,7 @@ class UbisoftAchHubGUI:
             self.editor_mode_var.set("ini")
             self.editor_box.delete("1.0", "end")
             self.editor_box.insert("1.0", content)
+            self._editor_ini_loaded = (str(p), content)
             self.editor_status_label.configure(text=f"Loaded INI: {p.name}")
             self._log_threadsafe(f"[INI Editor] Loaded {p}")
         except OSError as exc:
@@ -3780,6 +3831,9 @@ class UbisoftAchHubGUI:
                 appid = self._editor_gse_appid
                 if writer.read_achievements(appid) != self._editor_gse_loaded:
                     raise ValueError("achievements.json changed after it was loaded. Load it again before saving.")
+                if writer.dry_run:
+                    messagebox.showinfo("GSE JSON Editor", "Dry Run is on: nothing was changed.")
+                    return
                 if writer.target_path_for(appid).is_file():
                     self.file_deployer.backup_file(writer.target_path_for(appid), operation="gse_editor", note="Auto-backup before GSE editor save")
                 target = writer.write_raw_achievements(appid, parsed)
@@ -3795,12 +3849,20 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("Save INI", "Specify a target INI file path first.")
             return
         p = Path(raw_path)
+        raw_text = raw_text.removesuffix("\n")  # the text box adds one line break
         try:
+            if p.is_file() and self._editor_ini_loaded != (str(p), read_text_preserving_encoding(p)[0]):
+                raise ValueError(
+                    f"'{p.name}' is not the file in the editor, or it has changed since it was loaded. "
+                    "Click Load INI first. Nothing was saved."
+                )
             validation = validate_ini_text(raw_text, enforce_restrictions=False)
             if not validation.valid:
                 raise ValueError("\n".join(validation.errors))
             doc = IniDocument.parse(raw_text, encoding=self._editor_encoding)
-            self.ini_manager.save(doc, p, create_backup=True, enforce_restrictions=False)
+            self.file_deployer.backup_file(p, operation="ini_editor", note="Auto-backup before INI editor save")
+            self.ini_manager.save(doc, p, create_backup=False, enforce_restrictions=False)
+            self._editor_ini_loaded = (str(p), read_text_preserving_encoding(p)[0])
             self.editor_status_label.configure(text=f"Saved INI with backup -> {p.name}")
             self._log_threadsafe(f"[INI Editor] Saved {p} (auto-backup created if pre-existing)")
         except (ValueError, OSError) as exc:
@@ -3857,6 +3919,8 @@ class UbisoftAchHubGUI:
                     confirmed=True,
                 )
                 msg = f"[File Deployer] {res.action} ({res.status}): {res.message}"
+                if res.status in ("failed", "blocked"):
+                    raise OSError(res.message)
             self._log_threadsafe(msg)
             messagebox.showinfo("Dry-Run Preview" if dry_run else "Deploy Complete", msg)
         except (RestrictedTargetError, DLLValidationError, ConfirmationRequiredError, OSError, ValueError) as exc:
@@ -3888,6 +3952,11 @@ class UbisoftAchHubGUI:
                 f"skipped={batch.skipped_count}, failed={batch.failed_count})"
             )
             self._log_threadsafe(msg)
+            failed = [r for r in batch.results if r.status in ("failed", "blocked")]
+            if failed:
+                names = "\n".join(f"- {r.dest_path.name}: {r.message}" for r in failed[:8])
+                messagebox.showwarning("Folder Deploy Not Complete", f"{len(failed)} file(s) were not copied:\n{names}\n\n{msg}")
+                return
             messagebox.showinfo("Folder Deploy Preview" if dry_run else "Folder Deploy Complete", msg)
         except (ConfirmationRequiredError, OSError, ValueError) as exc:
             self._log_threadsafe(f"[Folder Deployer Error] {exc}")
@@ -3986,9 +4055,18 @@ class UbisoftAchHubGUI:
                 messagebox.showerror("Folder Restore Failed", str(exc))
             return
 
+        target = Path(latest.original_path)
+        try:
+            when = datetime.fromisoformat(latest.timestamp.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            when = latest.timestamp
+        undo_note = "" if source_kind == "dll" else (
+            "\n\nAnything that was added to the file since then is not in this copy. The file as it is now is saved first: "
+            "click Restore Last Backup again to get it back."
+        )
         if not messagebox.askyesno(
             "Restore Last Deployment Backup",
-            f"Restore backup '{latest.backup_id}' back to:\n{latest.original_path}?",
+            f"Put the copy from {when} back in the place of:\n{target}?{undo_note}",
         ):
             return
         try:
@@ -3996,7 +4074,11 @@ class UbisoftAchHubGUI:
                 rec = self.dll_manager.restore_backup(latest.backup_id, confirmed=True)
                 msg = f"Restored DLL backup {latest.backup_id} -> {rec.target_path}"
             else:
-                res = self.file_deployer.restore_backup(latest.backup_id, confirmed=True)
+                # The game may be writing to its achievements file, and then both use this lock.
+                in_saves = target.name.lower() == "achievements.json" and target.parent.is_dir()
+                with interprocess_dir_lock(target.parent) if in_saves else nullcontext():
+                    self.file_deployer.backup_file(target, operation="pre_restore", note=f"Before restoring {latest.backup_id}")
+                    res = self.file_deployer.restore_backup(latest.backup_id, confirmed=True)
                 msg = res.message
             self._log_threadsafe(f"[File Deployer] Restored {latest.backup_id}: {msg}")
             messagebox.showinfo("Backup Restored", msg)
@@ -4025,16 +4107,19 @@ class UbisoftAchHubGUI:
 
     # --- Tab 2: Save Vault & Auto-Watch Handlers ---
 
+    _shared_save_paths: Sequence[Path] = ()  # folders that hold the saves of several games
     _auto_save_folder = ""  # value that the Hub, not the user, put into the save-folder field
     _editor_gse_appid = ""  # game whose achievements.json is in the editor
     _editor_gse_loaded: Dict[str, Any] = {}
     _editor_encoding = "utf-8"
+    _editor_ini_loaded = ("", "")  # path and text of the INI file in the editor
 
     def _refresh_detected_save_folders(self) -> None:
         game = self._current_game()
         gdir_str = self.game_dir_var.get().strip()
         detected = detect_save_folders(game, game_dir=Path(gdir_str) if gdir_str else None)
         self._detected_save_paths = [d.path for d in detected]
+        self._shared_save_paths = [d.path for d in detected if d.shared]
         labels = [
             f"{'[Found]' if d.exists else '[Missing]'} {d.label} — {d.path}"
             for d in detected
@@ -4054,7 +4139,7 @@ class UbisoftAchHubGUI:
                     ),
                 )
         # Auto-fill first existing save folder if input is empty
-        first_existing = next((d.path for d in detected if d.exists), None)
+        first_existing = next((d.path for d in detected if d.exists and not d.shared), None)
         if first_existing:
             self.save_folder_var.set(str(first_existing))
         elif self.save_folder_var.get() == self._auto_save_folder:
@@ -4078,6 +4163,15 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("Create Snapshot", "Select a savegame folder first.")
             return
         game = self._current_game()
+        if os.path.normcase(os.path.normpath(raw_dir)) in {os.path.normcase(str(p)) for p in self._shared_save_paths}:
+            if not messagebox.askyesno(
+                "This Folder Belongs to Several Games",
+                f"'{raw_dir}' holds the saves of all games that use this crack, not only of '{game['name']}'.\n\n"
+                "Restoring this snapshot later would set all of them back. If you can, select the folder of this game "
+                "inside it instead.\n\nMake a snapshot of all of them anyway?",
+                icon="warning",
+            ):
+                return
         try:
             meta = self.save_vault.create_snapshot(
                 game_key=game["slug"],
@@ -4125,6 +4219,8 @@ class UbisoftAchHubGUI:
             messagebox.showinfo("Restore Complete", res.message)
         except Exception as exc:
             messagebox.showerror("Restore Failed", str(exc))
+        finally:
+            self._refresh_snapshots_list()  # the saves from before are a snapshot now
 
     def _open_vault_folder(self) -> None:
         self._open_folder_in_explorer(self.vault_root)
@@ -4149,11 +4245,15 @@ class UbisoftAchHubGUI:
                 "Selected game profile has no executable name configured.",
             )
             return
+        raw_dir = self.game_dir_var.get().strip()
+        if raw_dir and Path(raw_dir).is_dir() and self._resolve_main_exe_for_game(Path(raw_dir)) is None:
+            if not self._confirm_profile_matches_exe(inspect_game_folder(Path(raw_dir)).main_exe):
+                return
         profile = RegisteredGameProfile(
             game_key=game["slug"],
             game_name=game["name"],
             exe_name=exe_name,
-            game_dir=self.game_dir_var.get().strip(),
+            game_dir=raw_dir,
             adapter_name=self.selected_adapter_var.get(),
             extra_exe_names=[
                 str(x).strip()

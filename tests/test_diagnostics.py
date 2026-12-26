@@ -24,46 +24,46 @@ def _make_game_exe(arch: str = "x64") -> bytes:
 
 
 def test_scrub_pii_masks_all_windows_path_variants_emails_and_codex_fallback(monkeypatch) -> None:
-    monkeypatch.setenv("USERNAME", "mahamd")
+    monkeypatch.setenv("USERNAME", "johnny")
     raw = (
-        "Path1=C:\\Users\\mahamd\\Desktop\\Ubisoft_Ach_Hub\n"
-        "Path2=C:/Users/mahamd/AppData/Roaming/GSE Saves\n"
-        'JsonPath="C:\\\\Users\\\\mahamd\\\\Documents\\\\save"\n'
-        "Email=player.mahamd@example.com\n"
+        "Path1=C:\\Users\\johnny\\Desktop\\Ubisoft_Ach_Hub\n"
+        "Path2=C:/Users/johnny/AppData/Roaming/GSE Saves\n"
+        'JsonPath="C:\\\\Users\\\\johnny\\\\Documents\\\\save"\n'
+        "Email=player.johnny@example.com\n"
         "Fallback=C:\\Tools\\runtime\\codex_fallback\\x64\\uplay_r1_loader64.dll\n"
     )
     scrubbed = scrub_pii(raw)
-    assert "mahamd" not in scrubbed.lower()
-    assert "player.mahamd@example.com" not in scrubbed
+    assert "johnny" not in scrubbed.lower()
+    assert "player.johnny@example.com" not in scrubbed
     assert "codex_fallback" not in scrubbed.lower()
     assert "%USERPROFILE%" in scrubbed
     assert "<REDACTED>" in scrubbed
 
 
 def test_export_diagnostic_bundle_scrubs_all_members_excludes_saves_and_caps_512kb(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("USERNAME", "mahamd")
+    monkeypatch.setenv("USERNAME", "johnny")
     game_dir = tmp_path / "Game"
     game_dir.mkdir()
     (game_dir / "ACC.exe").write_bytes(_make_game_exe("x64"))
     # Simulate player save / achievements.json that MUST NEVER appear in ZIP
     (game_dir / "achievements.json").write_text('{"ACRogue_Ach_1": {"earned": true}}', encoding="utf-8")
     (game_dir / "uplay_ach_map.ini").write_text(
-        "[Settings]\nSteamAppId = 311560\nCustomJsonDir = C:\\Users\\mahamd\\Saves\n",
+        "[Settings]\nSteamAppId = 311560\nCustomJsonDir = C:\\Users\\johnny\\Saves\n",
         encoding="utf-8",
     )
     # 1 MB debug log with PII, email, codex_fallback line, and runtime ID
     dbg_log = game_dir / "uplay_ach_debug.log"
-    filler = ("2026-12-15 [INFO] C:/Users/mahamd/Game/tick ok | contact=testuser@domain.org\n") * 15000
+    filler = ("2026-12-15 [INFO] C:/Users/johnny/Game/tick ok | contact=testuser@domain.org\n") * 15000
     tail_marker = (
         "2026-12-15 [INFO] UPLAY_Startup called -> UplayId=9999 | GameVersion=0\n"
-        "2026-12-15 [INFO] Fallback=C:\\Users\\mahamd\\runtime\\codex_fallback\\x64\\uplay_r1_loader64.dll\n"
+        "2026-12-15 [INFO] Fallback=C:\\Users\\johnny\\runtime\\codex_fallback\\x64\\uplay_r1_loader64.dll\n"
     )
     dbg_log.write_text(filler + tail_marker, encoding="utf-8")
     assert dbg_log.stat().st_size > 512 * 1024
 
     app_log = tmp_path / "ubisoft_ach_hub.log"
     app_log.write_text(
-        filler + '2026-12-15 [INFO] "C:\\\\Users\\\\mahamd\\\\Hub"\n',
+        filler + '2026-12-15 [INFO] "C:\\\\Users\\\\johnny\\\\Hub"\n',
         encoding="utf-8",
     )
 
@@ -115,7 +115,7 @@ def test_export_diagnostic_bundle_scrubs_all_members_excludes_saves_and_caps_512
         for member in names:
             raw_bytes = zf.read(member)
             text = raw_bytes.decode("utf-8")
-            assert "mahamd" not in text.lower(), f"Leaked username in {member}"
+            assert "johnny" not in text.lower(), f"Leaked username in {member}"
             assert "testuser@domain.org" not in text, f"Leaked email in {member}"
             assert "codex_fallback" not in text.lower(), f"Leaked codex_fallback in {member}"
             if member in ("ubisoft_ach_hub.log", "uplay_ach_debug.log"):
@@ -167,17 +167,17 @@ def test_diagnostics_steamid64_computername_manifest_filtering_last_session_and_
 ) -> None:
     import json
 
-    monkeypatch.setenv("USERNAME", "mahamd")
-    monkeypatch.setenv("COMPUTERNAME", "MAHAMD-RIG01")
+    monkeypatch.setenv("USERNAME", "johnny")
+    monkeypatch.setenv("COMPUTERNAME", "JOHNNY-RIG01")
 
-    # 1. scrub_pii covers SteamID64 and COMPUTERNAME (without turning MAHAMD-RIG01 into <REDACTED>-RIG01)
-    sample = "Host=MAHAMD-RIG01 | SteamUser=76561198012345678 | User=mahamd\n"
+    # 1. scrub_pii covers SteamID64 and COMPUTERNAME (without turning JOHNNY-RIG01 into <REDACTED>-RIG01)
+    sample = "Host=JOHNNY-RIG01 | SteamUser=76561198012345678 | User=johnny\n"
     scrubbed = scrub_pii(sample)
     assert "<STEAMID64>" in scrubbed
     assert "76561198012345678" not in scrubbed
     assert "<COMPUTERNAME>" in scrubbed
-    assert "mahamd-rig01" not in scrubbed.lower()
-    assert "mahamd" not in scrubbed.lower()
+    assert "johnny-rig01" not in scrubbed.lower()
+    assert "johnny" not in scrubbed.lower()
 
     # 2. Selected-game manifest filtering, last-session DB_MISMATCH, and partial leading line drop
     game_a = tmp_path / "GameA"

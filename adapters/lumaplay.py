@@ -433,6 +433,7 @@ class LumaPlayAdapter(BaseAdapter):
         self._custom_event_watcher = event_watcher
         self._active_watch_mode: str = "polling"
         self._seen: Set[Tuple[str, str, str]] = set()
+        self._polled = False  # what the first poll finds was there before
 
     @property
     def watch_mode(self) -> str:
@@ -441,6 +442,7 @@ class LumaPlayAdapter(BaseAdapter):
 
     def reset(self) -> None:
         self._seen.clear()
+        self._polled = False
 
     def _process_registry_bucket(
         self,
@@ -456,6 +458,7 @@ class LumaPlayAdapter(BaseAdapter):
         steam_appid: str,
         now_ts: int,
         use_dedup: bool,
+        relocked: Dict[str, int],
     ) -> List[WriteResult]:
         results: List[WriteResult] = []
         for entry in self.backend.enum_values(reg_path):
@@ -483,7 +486,7 @@ class LumaPlayAdapter(BaseAdapter):
             # so mapper maps it cleanly without tripping the global Action_<N> exclusion guard.
             raw_for_mapper = val_name if bucket_tag == "ach" else m.group(1)
             api_key = map_achievement_id(raw_for_mapper, game, custom_map=custom_map)
-            if not api_key:
+            if not api_key or self._is_relocked(relocked, api_key, 0):
                 continue
             name, desc = get_achievement_metadata(raw_for_mapper, game)
             res = self._safe_record_unlock(
@@ -517,6 +520,11 @@ class LumaPlayAdapter(BaseAdapter):
         if not steam_appid or not uplay_ids:
             return results
 
+        relocked = self._relock_times(writer, steam_appid)
+        if relocked is None:
+            return results
+        if use_dedup and self._polled:
+            relocked = {}  # LumaPlay saves no time, but this came in while we were watching
         custom_map = load_custom_mappings_for_game(game, self.mappings_dir)
         accounts = [self.account_id] if self.account_id else self.backend.enum_subkeys(self.ROOT_PATH)
         now_ts = int(time.time())
@@ -538,6 +546,7 @@ class LumaPlayAdapter(BaseAdapter):
                         steam_appid=steam_appid,
                         now_ts=now_ts,
                         use_dedup=use_dedup,
+                        relocked=relocked,
                     )
                 )
                 if include_actions:
@@ -555,8 +564,10 @@ class LumaPlayAdapter(BaseAdapter):
                             steam_appid=steam_appid,
                             now_ts=now_ts,
                             use_dedup=use_dedup,
+                            relocked=relocked,
                         )
                     )
+        self._polled = self._polled or use_dedup
         return results
 
     def sync_existing(

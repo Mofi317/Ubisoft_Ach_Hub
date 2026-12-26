@@ -51,6 +51,7 @@ class RuneParseResult:
     valid: bool
     achievements: Dict[str, Tuple[bool, int]]  # canonical_id -> (earned, earned_time_sec)
     error: Optional[str] = None
+    in_use: bool = False  # it could not be opened, which says nothing about its content
 
 
 def resolve_documents_dir() -> Path:
@@ -255,15 +256,20 @@ def read_rune_achievements_cfg_file(path: Path) -> RuneParseResult:
             )
         text = target.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as exc:
-        return RuneParseResult(valid=False, achievements={}, error=str(exc))
+        return RuneParseResult(valid=False, achievements={}, error=str(exc), in_use=True)
     return parse_rune_achievements_cfg(text)
 
 
-def merge_rune_user_files(paths: Sequence[Path]) -> Dict[str, Tuple[bool, int]]:
-    """Merge multiple `<userId>/<uplayId>/achievements.cfg` files keeping earliest positive earned_time."""
+def merge_rune_user_files(paths: Sequence[Path], in_use: Optional[List[Path]] = None) -> Dict[str, Tuple[bool, int]]:
+    """Merge multiple `<userId>/<uplayId>/achievements.cfg` files keeping earliest positive earned_time.
+
+    Files that could not be opened are added to `in_use`.
+    """
     merged: Dict[str, Tuple[bool, int]] = {}
     for path in paths:
         parsed = read_rune_achievements_cfg_file(path)
+        if parsed.in_use and in_use is not None:
+            in_use.append(path)
         if not parsed.valid:
             continue
         for cid, (earned, ts) in parsed.achievements.items():
@@ -363,7 +369,13 @@ class RuneUplayAdapter(BaseAdapter):
             if not changed_any:
                 continue
 
-            merged = merge_rune_user_files(paths)
+            relocked = self._relock_times(writer, steam_appid)
+            in_use: List[Path] = [] if relocked is not None else list(paths)
+            merged = merge_rune_user_files(paths, in_use) if relocked is not None else {}
+            for p in in_use:  # read it again with the next poll
+                self._fingerprints.pop(p, None)
+                self._warn_once(f"in_use:{p}", f"[RUNE_Uplay] '{p}' is in use; trying again.")
+            relocked = relocked or {}
             if not merged:
                 continue
 
@@ -387,6 +399,10 @@ class RuneUplayAdapter(BaseAdapter):
 
                 api_key = map_achievement_id(cid, game, custom_map=custom_map)
                 if not api_key:
+                    continue
+                changed = max((int(self._fingerprints[p][0] // 10**9) for p in paths if p in self._fingerprints), default=0)
+                if self._is_relocked(relocked, api_key, earned_ts if earned_ts > 0 else changed):
+                    self._seen.discard(dedup_key)  # it may be earned again
                     continue
                 name, desc = get_achievement_metadata(cid, game)
                 res = self._safe_record_unlock(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 import zipfile
 from pathlib import Path
@@ -199,3 +201,30 @@ def test_session_stops_watcher_only_after_exit(tmp_path: Path, outcome: str) -> 
     assert monitor.call_args.args[:2] == ("watch_dogs.exe", ("watch_dogs.exe", "LumaPlay_x64.exe"))
     assert app._watch_stop_event.is_set() is (outcome == "exited")
     assert app._build_adapter.called is (outcome == "exited")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="SetDllDirectoryW is a Windows function")
+def test_a_game_does_not_get_the_dll_folder_of_the_packaged_hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The packaged EXE points Windows at `_internal`; a 64-bit game would load the Hub's VCRUNTIME140.dll from there."""
+    kernel32 = ctypes.WinDLL("kernel32")
+
+    def dll_folder() -> str:
+        text = ctypes.create_unicode_buffer(1024)
+        kernel32.GetDllDirectoryW(1024, text)
+        return text.value
+
+    seen: List[str] = []
+    before = dll_folder()
+    kernel32.SetDllDirectoryW(str(tmp_path))
+    try:
+        monkeypatch.setattr(app_main.subprocess, "Popen", lambda *_a, **_k: seen.append(dll_folder()))
+        app_main.UbisoftAchHubGUI._launch_executable(SimpleNamespace(), tmp_path / "game.exe", tmp_path)
+        assert seen == [""]
+        assert dll_folder() == str(tmp_path)  # the Hub itself still needs it
+
+        monkeypatch.setattr(app_main.subprocess, "Popen", mock.Mock(side_effect=OSError("no such file")))
+        with pytest.raises(OSError):
+            app_main.UbisoftAchHubGUI._launch_executable(SimpleNamespace(), tmp_path / "game.exe", tmp_path)
+        assert dll_folder() == str(tmp_path)
+    finally:
+        kernel32.SetDllDirectoryW(before or None)

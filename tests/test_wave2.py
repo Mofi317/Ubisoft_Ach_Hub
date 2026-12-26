@@ -883,6 +883,7 @@ class TestUnrestrictedReadWriteMode(unittest.TestCase):
         stub.game_labels = ["AC4", "Far Cry 5", "Custom"]
         stub.selected_game_var = _FakeVar("AC4")
         stub.reg_uplay_id_var = _FakeVar("")
+        stub.log_override_var = _FakeVar("")
         stub._refresh_game_summary = lambda: None
         stub._refresh_detected_save_folders = lambda: None
         stub._refresh_snapshots_list = lambda: None

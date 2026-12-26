@@ -71,6 +71,7 @@ class DetectedSaveFolder:
     label: str
     path: Path
     exists: bool
+    shared: bool = False  # holds the saves of several games
 
 
 @dataclass(frozen=True)
@@ -171,12 +172,12 @@ def detect_save_folders(
     candidates: List[DetectedSaveFolder] = []
     seen = set()
 
-    def _add(label: str, path: Path) -> None:
+    def _add(label: str, path: Path, *, shared: bool = False) -> None:
         key = str(path).lower()
         if key in seen:
             return
         seen.add(key)
-        candidates.append(DetectedSaveFolder(label=label, path=path, exists=path.is_dir()))
+        candidates.append(DetectedSaveFolder(label=label, path=path, exists=path.is_dir(), shared=shared))
 
     # 1. In-folder save directories & side-loaded codex.ini prefix (read-only check)
     codex_saves_root = appdata / "uplay" / "CODEX" / "Saves"
@@ -212,7 +213,7 @@ def detect_save_folders(
     for pref, safe_dir in codex_targets:
         _add(f"AppData uplay CODEX Saves ({pref})", safe_dir)
     if not codex_targets and codex_saves_root.is_dir():
-        _add("AppData uplay CODEX Saves", codex_saves_root)
+        _add("AppData uplay CODEX Saves (all games)", codex_saves_root, shared=True)
 
     # 2. AppData emulator & Uplay save directories across all configured Uplay IDs
     uplay_ids = [str(uid).strip() for uid in game.get("uplay_ids", []) if str(uid).strip()]
@@ -223,8 +224,8 @@ def detect_save_folders(
         if uplay_sub.is_dir():
             _add(f"AppData uplay ({uid})", uplay_sub)
 
-    _add("AppData uplay (root)", appdata / "uplay")
-    return candidates
+    _add("AppData uplay (root, all games)", appdata / "uplay", shared=True)
+    return sorted(candidates, key=lambda folder: folder.shared)  # a folder of this game alone comes first
 
 
 class SaveVault:
@@ -245,6 +246,11 @@ class SaveVault:
         if not src.is_dir():
             raise FileNotFoundError(f"Save directory does not exist: {src}")
 
+        # Never copy game executables or DLLs into a save snapshot
+        items = [p for p in sorted(src.rglob("*")) if p.is_file() and p.suffix.lower() not in SKIPPED_BINARY_EXTENSIONS]
+        if not items:
+            raise ValueError(f"There are no save files in '{src}'.")
+
         key_clean = sanitize_game_key(game_key)
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
         snap_dir = _safe_resolve_under(self.vault_root, Path(key_clean) / ts)
@@ -258,12 +264,7 @@ class SaveVault:
 
         entries: List[SnapshotFileEntry] = []
         total_bytes = 0
-        for item in sorted(src.rglob("*")):
-            if not item.is_file():
-                continue
-            # Never copy game executables or DLLs into a save snapshot
-            if item.suffix.lower() in SKIPPED_BINARY_EXTENSIONS:
-                continue
+        for item in items:
             rel = item.relative_to(src)
             dest = data_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -383,6 +384,7 @@ class SaveVault:
 
         # 3. Pre-restore safety snapshot of existing save files in target_dir
         safety_backup_id: Optional[str] = None
+        safety_data: Optional[Path] = None
         if create_safety_backup and target_dir.is_dir():
             has_existing_saves = any(
                 item.is_file() and item.suffix.lower() not in SKIPPED_BINARY_EXTENSIONS
@@ -397,22 +399,60 @@ class SaveVault:
                     note=f"Pre-restore safety snapshot before restoring {snapshot.snapshot_id}",
                 )
                 safety_backup_id = safety_meta.snapshot_id
+                safety_data = Path(safety_meta.snapshot_dir) / "data"
 
         restored = 0
         skipped = 0
+        done: List[tuple[Path, bool, Optional[Path]]] = []  # (file, whether it was there before, its copy from before)
         for entry, src_file, dst_file in validated_entries:
             if dst_file.suffix.lower() in SKIPPED_BINARY_EXTENSIONS:
                 skipped += 1
                 continue
-            atomic_copy_file(src_file, dst_file, prefix=".restore_")
+            existed = dst_file.is_file()
+            before = safety_data / entry.rel_path if safety_data is not None and existed else None
+            try:
+                atomic_copy_file(src_file, dst_file, prefix=".restore_")
+            except OSError as exc:
+                raise OSError(self._undo_restore(dst_file, exc, done, safety_backup_id)) from exc
+            done.append((dst_file, existed, before))
             restored += 1
 
+        wanted = {dst_file for _entry, _src, dst_file in validated_entries}
+        kept = sum(
+            1 for p in target_dir.resolve().rglob("*")
+            if p.is_file() and p not in wanted and p.suffix.lower() not in SKIPPED_BINARY_EXTENSIONS
+        )
+        kept_note = f" {kept} file(s) that are not in the snapshot were left as they are." if kept else ""
         safety_note = f" (pre-restore safety snapshot: {safety_backup_id})" if safety_backup_id else ""
         return RestoreResult(
             snapshot_id=snapshot.snapshot_id,
             target_dir=target_dir,
             restored_files=restored,
             skipped_files=skipped,
-            message=f"Restored {restored} save file(s) to '{target_dir}'{safety_note}.",
+            message=f"Restored {restored} save file(s) to '{target_dir}'{safety_note}.{kept_note}",
             safety_backup_id=safety_backup_id,
         )
+
+    @staticmethod
+    def _undo_restore(
+        blocked: Path, reason: OSError, done: List[tuple[Path, bool, Optional[Path]]], safety_backup_id: Optional[str]
+    ) -> str:
+        """Put back what a restore has replaced before it was stopped: half old, half new saves can be unusable."""
+        left: List[str] = []
+        for dst_file, existed, before in reversed(done):
+            try:
+                if before is not None:
+                    atomic_copy_file(before, dst_file, prefix=".restore_")
+                elif existed:
+                    left.append(dst_file.name)  # no safety copy was made; never delete it
+                else:
+                    dst_file.unlink(missing_ok=True)
+            except OSError:
+                left.append(dst_file.name)
+        text = f"'{blocked.name}' is in use or blocked ({reason}). "
+        if not left:
+            return text + "Your saves are as they were before. Close the game and try again."
+        text += f"These files already hold the state of the snapshot and could not be put back: {', '.join(left)}. "
+        if safety_backup_id:
+            text += f"Close the game and restore the snapshot '{safety_backup_id}', which holds your saves from before."
+        return text

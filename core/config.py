@@ -165,6 +165,7 @@ class ConfigManager:
 
     def __init__(self, config_path: Path) -> None:
         self.config_path = Path(config_path)
+        self._unread = False  # the Hub works with default settings, because the file was in use at the start
 
     def load(self, *, strict: bool = False) -> HubConfig:
         """Read the settings. `strict` raises when the file stays locked, for callers that save it again."""
@@ -185,6 +186,7 @@ class ConfigManager:
             if strict:
                 raise
             _LOGGER.warning("Could not read hub_config.json at '%s': %s", self.config_path, exc)
+            self._unread = True
             return HubConfig()
 
         if not isinstance(raw, dict):
@@ -198,7 +200,20 @@ class ConfigManager:
             return HubConfig()
         return HubConfig.from_dict(raw)
 
+    @property
+    def unread(self) -> bool:
+        return self._unread
+
     def save(self, config: HubConfig) -> Path:
+        """Raises `OSError` if the settings could not be read before: `config` would replace them with defaults."""
+        if self._unread:
+            raise OSError(
+                f"'{self.config_path.name}' was in use when the Hub started, so your settings could not be read. "
+                "Nothing was saved, to keep them. Close the Hub and start it again."
+            )
+        return self._write(config)
+
+    def _write(self, config: HubConfig) -> Path:
         return atomic_write_json(self.config_path, config.to_dict(), prefix=".hubcfg_")
 
     def register_game(self, profile: RegisteredGameProfile) -> HubConfig:
@@ -214,7 +229,7 @@ class ConfigManager:
                 break
         if not updated:
             cfg.registered_games.append(profile)
-        self.save(cfg)
+        self._write(cfg)  # what was just read, so nothing is lost
         return cfg
 
     def unregister_game(self, game_key: str) -> HubConfig:
@@ -224,5 +239,5 @@ class ConfigManager:
         cfg.registered_games = [
             g for g in cfg.registered_games if g.game_key.lower() != target
         ]
-        self.save(cfg)
+        self._write(cfg)  # what was just read, so nothing is lost
         return cfg

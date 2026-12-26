@@ -106,6 +106,8 @@ python main.py
 ```
 *(Or double-click `Run_Hub.bat`.)*
 
+The source contains no DLLs, so a setup fails until they are there. Build them (see below), or copy the folder `runtime\proxy` from the release ZIP into the project.
+
 ### Building the Native DLLs
 See [`native_proxy/BUILDING.md`](native_proxy/BUILDING.md) for the toolchains, exact commands, and reference SHA-256 hashes.
 

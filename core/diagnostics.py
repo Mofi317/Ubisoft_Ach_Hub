@@ -30,7 +30,7 @@ from core.compat_check import ACH_CORE, LIGHT_PROXY, LUMAPLAY, SIDELOAD, methods
 from core.detector import STRICT_DLL_SIGNATURE_EXES, detect_aw_next_uplay_fix
 from core.file_deployer import compute_sha256
 from core.gse_writer import default_gse_saves_root
-from core.ini_manager import IniDocument
+from core.ini_manager import IniDocument, read_text_preserving_encoding
 from core.pe_detector import inspect_game_folder, is_ach_core_binary, resolve_known_game_exe
 from core.proxy_deployer import (
     canonical_game_dir_key,
@@ -93,7 +93,8 @@ def scrub_pii(text: str) -> str:
         }
         for variant in sorted(variants, key=len, reverse=True):
             if variant:
-                out = re.compile(re.escape(variant), re.IGNORECASE).sub("%USERPROFILE%", out)
+                # Only the whole folder name: "C:\\Users\\Johnny Miller" is another account, which step 3 takes out.
+                out = re.compile(re.escape(variant) + r"(?=[\\/\"'<>|\r\n]|$)", re.IGNORECASE).sub("%USERPROFILE%", out)
 
     # 3. Generic Windows profile paths (single/double backslash and forward slash)
     out = _GENERIC_WIN_PROFILE_RE.sub("%USERPROFILE%", out)
@@ -106,11 +107,11 @@ def scrub_pii(text: str) -> str:
     out = _STEAMID64_RE.sub("<STEAMID64>", out)
     out = _STEAM_KEY_QUERY_RE.sub(r"\1<REDACTED>", out)
 
-    # 6. Explicit COMPUTERNAME (run before USERNAME so e.g. MAHAMD-PC -> <COMPUTERNAME>)
+    # 6. Explicit COMPUTERNAME (run before USERNAME so e.g. JOHNNY-PC -> <COMPUTERNAME>)
     computername = (os.environ.get("COMPUTERNAME") or "").strip()
     if len(computername) >= 4 and computername.lower() not in _GENERIC_HOST_TOKENS:
         esc_comp = re.escape(computername)
-        out = re.compile(rf"(?i)\b{esc_comp}\b").sub("<COMPUTERNAME>", out)
+        out = re.compile(rf"(?i)(?<![^\W\d_]){esc_comp}(?![^\W\d_])").sub("<COMPUTERNAME>", out)
 
     # 7. Explicit OS USERNAME in paths/identity fields (and standalone if >= 4 chars)
     username = (os.environ.get("USERNAME") or "").strip()
@@ -120,7 +121,8 @@ def scrub_pii(text: str) -> str:
             rf"(?i)(users(?:\\+|/)|(?:user(?:name)?|player(?:name)?|account(?:_?id)?)\s*[=:]\s*[\"']?){escaped}"
         ).sub(r"\1<REDACTED>", out)
         if len(username) >= 4:
-            out = re.compile(rf"(?i)\b{escaped}\b").sub("<REDACTED>", out)
+            # `\b` would miss "johnny_games" and "johnny2".
+            out = re.compile(rf"(?i)(?<![^\W\d_]){escaped}(?![^\W\d_])").sub("<REDACTED>", out)
 
     return out
 
@@ -1077,7 +1079,7 @@ def export_diagnostic_bundle(
 
             for ini_path in ini_paths:
                 try:
-                    zf.writestr(ini_path.name, scrub_pii(ini_path.read_text(encoding="utf-8-sig", errors="replace")))
+                    zf.writestr(ini_path.name, scrub_pii(read_text_preserving_encoding(ini_path)[0]))
                 except OSError:
                     pass
 

@@ -53,6 +53,11 @@ Each of these was a real bug or a decision after a live test.
 - "Locked" and "damaged" are different answers for every file of the Hub (`games_db.json`, `relock_times.json`, manifests,
   settings). Use `read_text_with_retry`, and set a file aside only if its content is damaged.
 
+- A relocked achievement must not come back from an old source. Every adapter asks `_is_relocked`. LumaPlay and the `upc_r*.log` files have no times:
+  there only what was present before the watcher started counts as old.
+- Restoring anything saves the present file first. A restore of several files that is stopped puts back what it has replaced.
+- Take Uplay IDs from the number in the Steam name, never from the position in a list. IDs have gaps.
+
 **Hooks**
 - Never call the Windows loader (`GetProcAddress` on a forwarded export, `LoadLibrary`) while `g_hookMtx` is held.
 - Hook a Ubisoft module only after its `DllMain` has finished. Packed loaders contain no real code before that.
@@ -151,7 +156,18 @@ moved, delete the draft first. A published release is never changed: then the jo
 - **Assassin's Creed Revelations, Steam build of March 2024,** loads `upc_r1_loader.dll` and `uplay_r1_loader.dll`. `ach_core` hooks
   both, but nobody has tried it in the game.
 - Of the 8 games added in 1.3.0, only Valiant Hearts is live-tested.
-- An unlock sent from inside another Uplay call is recorded for R2 only. The R1 hooks still skip it.
+- An unlock sent from inside another Uplay call is recorded by `ach_core` for R2 only. The R1 hooks still skip it, and so does the R2 Light Proxy
+  (`uplay_r2_proxy.cpp`, both checks for a nested call): if the loader calls back inside `UPC_AchievementUnlock` and the game sends the next unlock
+  there, only the first one is saved (reproduced with a stub loader). Fix: the rule of `ach_core`, skip only a nested call with the same ID.
+- `ach_core`, found on 2026-12-26 and reproduced outside a game: if the EXE delay-loads its Ubisoft loader, and something loads and frees that
+  loader before the first call, `UPLAY_Start` never reaches it. No game is known that does this. Fix in `PatchThunkPairTableLocked`: leave
+  delay-load entries that are not resolved yet alone (`if (pointsToInternalDelayStub) continue;`). Tried with MinGW only.
+- The proxies read `achievements.json` again for every repeated unlock (5 to 8 ms, measured on a busy PC), and their log fills up. `ach_core` remembers
+  what it saved. Fix: a set of names that all targets have saved in this session.
+- These three need new DLLs, so also the native harness and a live test. The 8 DLLs of v1.3.3 are unchanged.
+- `core/uplay_catalogue.py` lists Uplay ID 1182 for Assassin's Creed Rogue (Steam), `games_db.json` has 1187 only. Not checked which one is right.
+- The three Assassin's Creed Chronicles games have no EXE name in `games_db.json`, so Auto-Detect does not recognize them.
+- The package has the license of the project, but not yet the notices of the libraries in `_internal` (Python, Tcl/Tk, OpenSSL, CustomTkinter, ...).
 - If the application folder is read-only, the Hub keeps its first copy of `games_db.json` after an update. Merging the shipped
   file was rejected, because it would bring back games that the user removed.
 - **Repair File** cannot see text that is missing without a trace, for example after a slip in an editor that joins two

@@ -273,6 +273,9 @@ class UbisoftSpoolAdapter(BaseAdapter):
                 self.log(f"[UbisoftSpool] Skipped unreadable spool {spool_path}: {exc}")
                 continue
 
+            relocked = self._relock_times(writer, steam_appid)
+            if relocked is None:
+                continue
             self._fingerprints[spool_path] = fp
             if not records:
                 continue
@@ -297,6 +300,9 @@ class UbisoftSpoolAdapter(BaseAdapter):
                 raw_id = str(rec.achievement_id)
                 api_key = map_achievement_id(raw_id, game, custom_map=custom_map)
                 if not api_key:
+                    continue
+                if self._is_relocked(relocked, api_key, rec.earned_time if rec.earned_time > 0 else int(st.st_mtime)):
+                    self._seen.discard(dedup_key)  # it may be earned again
                     continue
                 name, desc = get_achievement_metadata(raw_id, game)
                 res = self._safe_record_unlock(

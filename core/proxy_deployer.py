@@ -3043,7 +3043,7 @@ def _resolve_quick_play_plan_impl(
             ali213_hit=ali213_hit,
         )
 
-    if has_upc_r1 or has_cracked_loader:
+    if has_upc_r1 or has_cracked_loader or (eff_engine == "legacy_r1_proxy" and not lumaplay_available):
         return QuickPlayPlan(
             action="setup_r1_proxy",
             status_line="Auto Plan: Will install Light R1 Proxy (writes directly to GSE Saves)",

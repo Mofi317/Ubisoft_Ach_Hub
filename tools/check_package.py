@@ -40,12 +40,12 @@ def reference_hashes(building: str) -> dict[str, str]:
 
 
 def package_hashes(path: Path) -> dict[str, str]:
-    """`{DLL name: SHA-256}` of `runtime/proxy` in the ZIP."""
+    """`{name: SHA-256}` of the DLLs in `runtime/proxy` and of every other program file in `runtime`, with its path."""
     with zipfile.ZipFile(path) as package:
         return {
-            name.rsplit("/", 1)[1]: hashlib.sha256(package.read(name)).hexdigest()
+            name.rsplit("/", 1)[1] if "/runtime/proxy/" in name else name.split("/runtime/", 1)[1]: hashlib.sha256(package.read(name)).hexdigest()
             for name in package.namelist()
-            if "/runtime/proxy/" in name and name.lower().endswith(".dll")
+            if "/runtime/" in name and name.lower().endswith((".dll", ".exe", ".asi"))
         }
 
 

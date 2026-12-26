@@ -122,12 +122,12 @@ If Windows Defender flags LumaPlay or a proxy DLL, add an exclusion for this fol
 For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
 
 System & Side-load Notes:
-- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Windows 10 or 11 (64-bit) is required.
 - Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
 - Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     } else {
-        # Clean Public Release: ONLY open-source metadata, R1/R2 proxies, and our dynamic x86 loader
+        # Clean Public Release: ONLY open-source metadata, and R1/R2 proxies
         foreach ($meta in @("README.md", "manifest.json")) {
             $mf = Join-Path $srcRuntime $meta
             if (Test-Path $mf) {
@@ -149,13 +149,7 @@ System & Side-load Notes:
                 throw "Missing required open-source proxy/sideload DLL for Public build: $dllSrcPath (run native_proxy\build_proxies.ps1 first)."
             }
         }
-        $dynLoader = Join-Path $srcRuntime "loaders\r1_x86\uplay_r1_loader_dynamic_all.dll"
-        $dstR1x86 = Join-Path $dstRuntime "loaders\r1_x86"
-        New-Item -ItemType Directory -Path $dstR1x86 -Force | Out-Null
-        if (Test-Path $dynLoader) {
-            Copy-Item -Path $dynLoader -Destination (Join-Path $dstR1x86 "uplay_r1_loader_dynamic_all.dll") -Force
-        }
-        foreach ($emptySub in @("loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64")) {
+        foreach ($emptySub in @("loaders\r1_x86", "loaders\r1_x64", "loaders\r2_x86", "loaders\r2_x64")) {
             New-Item -ItemType Directory -Path (Join-Path $dstRuntime $emptySub) -Force | Out-Null
         }
 
@@ -176,12 +170,13 @@ Windows 11: Smart App Control blocks programs and DLLs without a signature, and 
 For troubleshooting, click "Export Bug Report" or "App Log" in the app header, or open logs\ubisoft_ach_hub.log.
 
 System & Side-load Notes:
-- UCRT Requirement: x64 native proxies target Universal CRT (built into Windows 10/11 automatically; Windows 7/8.1 require the Microsoft Universal CRT update).
+- Windows 10 or 11 (64-bit) is required.
 - Side-load IAT Hook (version.dll): Hooking runs on a background thread right after DLL load, so very early calls before pass 1 (such as UPLAY_Startup) may occasionally be missed, while in-game achievement calls later in the session are reliably intercepted.
 - Overlay Coexistence (Side-load): If another overlay re-hooks a Uplay IAT slot, Side-load preserves the original Uplay target and restores its own IAT slot (logged in uplay_ach_debug.log).
 "@
     }
 
+    Copy-Item -Path (Join-Path $PSScriptRoot "LICENSE") -Destination (Join-Path $outDir "LICENSE.txt") -Force
     [System.IO.File]::WriteAllText((Join-Path $outDir "HOW_TO_USE.txt"), ($howTo -replace "`r`n", "`n" -replace "`n", "`r`n"), $utf8NoBom)
 
     # Compress with Python zipfile (fast, deterministic, clean top-level folder inside ZIP)

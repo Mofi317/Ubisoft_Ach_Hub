@@ -19,7 +19,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.config import DEFAULT_UBISOFT_CACHE_PATH
 from core.mapper import normalize_numeric_id
@@ -72,6 +72,19 @@ def _default_http_get(url: str, timeout: float = 10.0) -> str:
 # --- Source 1: Steam Fetch (API key or Keyless Community/Store fallback) ---
 
 
+def _uplay_ids_from_names(names: Sequence[str]) -> Tuple[List[str], bool]:
+    """Uplay IDs for a list of Steam names: the number at the end, `FarCry4_Ach_7` -> `7`.
+
+    IDs have gaps, so the position in the list is wrong for most games. It is only used if the names have no unique
+    numbers; then the second value is False.
+    """
+    found = [re.search(r"([0-9]+)$", name) for name in names]
+    ids = [str(int(match.group(1))) for match in found if match]
+    if len(set(ids)) == len(names):
+        return ids, True
+    return [str(position) for position in range(1, len(names) + 1)], False
+
+
 def parse_steam_api_schema(payload: Dict[str, Any], steam_appid: str = "") -> FetchedSchema:
     """Parse ISteamUserStats/GetSchemaForGame/v2 JSON response into a FetchedSchema."""
     game_obj = payload.get("game")
@@ -85,20 +98,23 @@ def parse_steam_api_schema(payload: Dict[str, Any], steam_appid: str = "") -> Fe
         raise ValueError("No achievements found in Steam GetSchemaForGame response.")
 
     achievements: Dict[str, Dict[str, str]] = {}
-    for idx, item in enumerate(raw_list, start=1):
-        if not isinstance(item, dict):
-            continue
-        api_name = str(item.get("name") or idx).strip()
+    items = [item for item in raw_list if isinstance(item, dict)]
+    names = [str(item.get("name") or idx).strip() for idx, item in enumerate(items, start=1)]
+    ids, from_names = _uplay_ids_from_names(names)
+    for uplay_id, api_name, item in zip(ids, names, items):
         disp = str(item.get("displayName") or api_name).strip()
         desc = str(item.get("description") or "").strip()
-        achievements[str(idx)] = {"api": api_name, "name": disp, "desc": desc}
+        achievements[uplay_id] = {"api": api_name, "name": disp, "desc": desc}
 
+    notes = [f"Fetched {len(achievements)} achievements via Steam Web API (GetSchemaForGame)."]
+    if not from_names:
+        notes.append("The Steam names have no unique numbers, so the position in the list is used as Uplay ID. Check a few of them.")
     return FetchedSchema(
         source="steam_api",
         game_name=game_name,
         steam_appid=str(steam_appid).strip(),
         achievements=achievements,
-        notes=[f"Fetched {len(achievements)} achievements via Steam Web API (GetSchemaForGame)."],
+        notes=notes,
     )
 
 
@@ -193,21 +209,12 @@ def parse_steam_community_html(html_text: str, steam_appid: str = "", fallback_n
     ssr_items = _extract_steam_ssr_achievements(html_text)
     if ssr_items:
         achievements: Dict[str, Dict[str, str]] = {}
-        # Check if every api_name ends with a unique positive integer suffix (e.g., FarCry3_Ach_1)
-        numeric_keys: List[Optional[str]] = []
-        for item in ssr_items:
-            api = str(item.get("api_name", "") or "").strip()
-            m_num = re.search(r"(\d+)$", api)
-            numeric_keys.append(str(int(m_num.group(1))) if m_num else None)
-        use_api_nums = all(k is not None for k in numeric_keys) and len(set(numeric_keys)) == len(ssr_items)
-
+        ids, _from_names = _uplay_ids_from_names([str(item.get("api_name", "") or "").strip() for item in ssr_items])
         for idx, item in enumerate(ssr_items, start=1):
             api = str(item.get("api_name", "") or idx).strip()
             name_clean = str(item.get("name", "") or api).replace("\xa0", " ").strip()
             desc_clean = str(item.get("description", "") or "").replace("\xa0", " ").strip()
-            slot = numeric_keys[idx - 1] if use_api_nums else str(idx)
-            assert slot is not None
-            achievements[slot] = {
+            achievements[ids[idx - 1]] = {
                 "api": api,
                 "name": name_clean,
                 "desc": desc_clean,
@@ -527,12 +534,11 @@ def _extract_from_json_object(data: Any, key_prefix: str = "") -> Dict[str, Dict
             data = avail["achievements"]
 
     if isinstance(data, list):
-        for idx, item in enumerate(data, start=1):
-            if not isinstance(item, dict):
-                continue
-            raw_api = str(item.get("name") or item.get("api") or item.get("id") or idx).strip()
+        items = [item for item in data if isinstance(item, dict)]
+        names = [str(i.get("name") or i.get("api") or i.get("id") or idx).strip() for idx, i in enumerate(items, start=1)]
+        for item, raw_api, from_name in zip(items, names, _uplay_ids_from_names(names)[0]):
             num = normalize_numeric_id(item.get("id", raw_api), key_prefix=key_prefix)
-            slot = str(num) if num is not None else str(idx)
+            slot = str(num) if num is not None else from_name
             achievements[slot] = {
                 "api": raw_api,
                 "name": str(item.get("displayName") or item.get("title") or raw_api).strip(),
@@ -541,9 +547,9 @@ def _extract_from_json_object(data: Any, key_prefix: str = "") -> Dict[str, Dict
         return achievements
 
     if isinstance(data, dict):
-        for idx, (k, v) in enumerate(data.items(), start=1):
+        for (k, v), from_name in zip(data.items(), _uplay_ids_from_names([str(k).strip() for k in data])[0]):
             num = normalize_numeric_id(k, key_prefix=key_prefix)
-            slot = str(num) if num is not None else str(idx)
+            slot = str(num) if num is not None else from_name
             if isinstance(v, dict):
                 api = str(
                     v.get("api")
@@ -717,6 +723,18 @@ def save_profile_to_games_db(games_db_path: Path, profile: Dict[str, Any]) -> Di
         }
 
     games = list(db.get("games", []))
+    known = next((g for g in games if str(g.get("slug", "")).lower() == slug), {}).get("achievements")
+    for ach_id, entry in ach_clean.items():
+        if entry["api"] != ach_id:
+            continue
+        # The Ubisoft cache does not know the Steam names. A bare number must not replace a name or switch off the prefix.
+        old = known.get(ach_id) if isinstance(known, dict) else None
+        old_name = str(old.get("api") or "").strip() if isinstance(old, dict) else ""
+        if old_name and old_name != ach_id:
+            entry["api"] = old_name
+        elif key_prefix or zero_pad:
+            del entry["api"]
+
     replaced = False
     for idx, existing in enumerate(games):
         if str(existing.get("slug", "")).lower() == slug:

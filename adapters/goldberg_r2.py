@@ -62,6 +62,7 @@ class GoldbergR2Adapter(BaseAdapter):
         self._warned_large_logs: Set[Path] = set()
         self._seen: Set[Tuple[str, str]] = set()
         self._last_log_sizes: Dict[Path, int] = {}
+        self._old_log_bytes: Dict[Path, int] = {}  # what was in the log before the watcher started
         self._retry_log_ids: Set[str] = set()
 
     def reset(self) -> None:
@@ -70,6 +71,7 @@ class GoldbergR2Adapter(BaseAdapter):
         self._warned_large_logs.clear()
         self._seen.clear()
         self._last_log_sizes.clear()
+        self._old_log_bytes.clear()
         self._retry_log_ids.clear()
 
     def _resolve_log_path(self, game_dir: Optional[Path]) -> Optional[Path]:
@@ -106,6 +108,9 @@ class GoldbergR2Adapter(BaseAdapter):
             fp = (stat.st_mtime_ns, stat.st_size)
             if use_dedup and self._fingerprints.get(ach_file) == fp:
                 continue
+            relocked = self._relock_times(writer, steam_appid)
+            if relocked is None:
+                continue
 
             try:
                 raw_text = ach_file.read_text(encoding="utf-8-sig", errors="replace").strip()
@@ -134,6 +139,9 @@ class GoldbergR2Adapter(BaseAdapter):
                 db_name, db_desc = get_achievement_metadata(str(raw_key), game)
                 raw_ts = payload.get("earned_time")
                 earned_ts = normalize_unix_timestamp(raw_ts, fallback=now_ts)
+                if self._is_relocked(relocked, api_key, normalize_unix_timestamp(raw_ts, fallback=int(stat.st_mtime))):
+                    self._seen.discard(dedup_key)  # it may be earned again
+                    continue
 
                 res = self._safe_record_unlock(
                     writer,
@@ -182,12 +190,17 @@ class GoldbergR2Adapter(BaseAdapter):
             return results
 
         offset = self._log_offsets.get(log_file, 0)
+        old_bytes = self._old_log_bytes.setdefault(log_file, size)
         if size < offset:
             offset = 0  # log truncated/rotated (game restarted)
+            old_bytes = self._old_log_bytes[log_file] = 0
         size_is_stable = self._last_log_sizes.get(log_file) == size
         self._last_log_sizes[log_file] = size
         pending_retry = sorted(self._retry_log_ids)
         if size == offset and not pending_retry:
+            return results
+        relocked = self._relock_times(writer, steam_appid)
+        if relocked is None:
             return results
 
         chunk = b""
@@ -211,14 +224,14 @@ class GoldbergR2Adapter(BaseAdapter):
             self._log_offsets[log_file] = offset + len(chunk)
 
         now_ts = int(time.time())
-        ach_nums: List[str] = list(pending_retry)
+        ach_nums: List[Tuple[str, bool]] = [(num, False) for num in pending_retry]  # (id, from before the start)
         self._retry_log_ids.clear()
         for line in chunk.decode("utf-8", errors="replace").splitlines():
             m = _R2_LOG_RE.search(line)
             if m:
-                ach_nums.append(m.group(1))
+                ach_nums.append((m.group(1), offset < old_bytes))
 
-        for ach_num in ach_nums:
+        for ach_num, from_before in ach_nums:
             dedup_key = ("log", ach_num)
             if dedup_key in self._seen:
                 continue
@@ -226,6 +239,9 @@ class GoldbergR2Adapter(BaseAdapter):
 
             api_key = map_achievement_id(ach_num, game, custom_map=custom_map)
             if not api_key:
+                continue
+            if from_before and self._is_relocked(relocked, api_key, 0):
+                self._seen.discard(dedup_key)  # it may be earned again
                 continue
             name, desc = get_achievement_metadata(ach_num, game)
             res = self._safe_record_unlock(

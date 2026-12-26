@@ -2,6 +2,30 @@
 
 All notable changes to **Universal Ubisoft Achievements Hub** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Save Vault could set back the saves of other games:** it filled in the common folder of all games with a CODEX crack. It now prefers the folder of the selected game, never fills in a common one, and asks before it makes a snapshot of it.
+- **A restore of saves that hit a file in use** left a mix of old and new saves. The saves are now put back as they were, and the message says so. An empty folder no longer gives an empty snapshot.
+- **Restore Last Backup** replaced `achievements.json` with an older copy, and newer unlocks were gone. The present file is saved first, the question shows the date of the copy, and a second click brings the present file back.
+- **The INI editor** kept only one backup, which the second save overwrote, and it could overwrite a file that had changed or was never loaded. It keeps every version now and refuses to save in these cases.
+- **Settings and registered games were lost** if another program held `hub_config.json` while the Hub started. The Hub now leaves the file alone and says that it has to be started again.
+- **A relocked achievement came back** with the next start if it was tracked with LumaPlay, Goldberg, Mini_Uplay, RUNE, or Ubisoft Connect. It stays locked until it is earned again.
+- **Fetch from Steam with an API key** gave most games wrong Uplay IDs, for example 54 of 57 in Far Cry 4. It now takes the ID from the Steam name, like the way without a key. **If you added a game this way, fetch it again and repeat the setup.**
+- **Read Cache for a game in the list** replaced its Steam names with bare numbers, so its next unlocks could not be recognized.
+- **Start Live Watcher** could add the log of one game to another one. It asks now if the folder belongs to another game, and an optional log file is cleared when you select another game.
+- **Games started from the packaged EXE** could load DLLs of the Hub, such as `VCRUNTIME140.dll`, instead of the ones of Windows (64-bit games only).
+- **Quick Play with the Light Proxy engine** asked for LumaPlay in simple R1 games, which the Public package does not contain.
+- **The bug report** could contain the Windows user name inside other folder names, for example `D:\name_games`.
+- **RUNE:** an unlock was missed if the file was in use at that moment.
+- **Deploy** said "Complete" although a file could not be copied, and the JSON editor said "Saved" in a dry run.
+
+### Changed
+- The package contains the license.
+
+### Unchanged
+- **All 8 DLLs are the same files as in 1.3.3.**
+
 ## [1.3.3] - 2026-12-26
 
 ### Added
