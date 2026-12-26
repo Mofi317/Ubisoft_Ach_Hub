@@ -59,7 +59,12 @@ Each of these was a real bug or a decision after a live test.
 - The first scan can wait for a `DllMain` on another thread. So nothing may wait for the scan: it runs after the start-up
   `INIT_ONCE`, and the `version.dll` / `dinput8.dll` exports never wait for it.
 - `ach_core` stays loaded until the process ends. At exit the hooks only pass calls through; nothing is torn down.
-- If an import was already redirected by a crack, call the crack's function, not the real loader.
+- If an import was already redirected by a crack, call the crack's function, not the real loader. A second redirected import with another
+  target is left alone: one slot cannot serve two functions.
+- The two-byte jump may only replace a first instruction of two bytes or more. A caller can already stand behind a one-byte one.
+- Saving must not need the Windows loader lock: a `DllMain` on another thread may hold it and wait for our mutex. `test_save_writer.cpp`
+  holds the lock and checks this. It passes on Windows 10 22H2, although `GetModuleHandleExW` is called under the mutex. Shell functions such as
+  `SHGetFolderPathW` do need the lock, because they can load a DLL.
 - Every loader name has its own slot (`ModuleSlot`), because a game can load `uplay_r1_loader` and `upc_r1_loader` together. Two
   copies of the same name share a slot: the second one waits until the first is unloaded.
 
@@ -71,6 +76,9 @@ Each of these was a real bug or a decision after a live test.
 
 - Never install the Light Proxy if the game checks the signature of its loader (`refuses_replaced_loader`) or imports a function
   that the proxy lacks (`missing_proxy_exports`): the game would not start.
+- The loader that the Light Proxy keeps as `uplay_r*_orig*.dll` can be the last copy (`_needs_preserved_loader`): put it back before anything is
+  removed, and never delete it while its place is empty or holds our proxy. Two proxies in one folder would share that name.
+- Rollback opens every file it may replace first. A file that cannot be read looks like a file from a game update, and then the wrong one is deleted.
 - The Hub never writes a `Ticket` into an R2 INI file. It explains the problem, and the player decides.
 
 **Facts worth knowing**
@@ -129,7 +137,7 @@ moved, delete the draft first. A published release is never changed: then the jo
 ## 6. Open points
 
 - **Far Cry 3, 2026-12-25:** Windows noted one short hang (`AppHangTransient`) shortly before the game was closed, long after the unlock. Old and
-  new DLL are both idle at that point in an isolated test, and the PC (8 GB) was very short of memory: the likely cause, not proven. If it returns
+  new DLL are both idle at that point in an isolated test, and the PC (8 GB) was very short of memory: the likely cause, not proven. It did not come back in the test of 2026-12-26. If it returns
   on a PC with free memory, compare a session without `ach_core`.
 - **Smart App Control of Windows 11** blocks our unsigned EXE and DLLs, without an exception for single programs. Only a signature helps.
   SignPath Foundation signs open-source projects for free, but its terms exclude software that circumvents security measures of its
@@ -151,5 +159,7 @@ moved, delete the draft first. A published release is never changed: then the jo
   titles. That is why the question lists the achievements first.
 - **Repair File** leaves out an unlock if the damage is before `earned` in its entry. The Hub sorts the fields, so there a wrong
   character in a description is enough. The journal of `ach_core` brings it back; the proxies have no journal.
+- The proxies copy over `achievements.json` if swapping the file fails five times. A power failure in that moment could damage the file, but
+  without the copy the unlock would be lost, because the proxies have no journal. `ach_core` never copies.
 - Unlocks are flushed to disk a moment after the save. A power failure in that moment can lose the newest one.
 - `ach_core_version.rc` has its own version number (2.0.0.0), independent of the Hub.

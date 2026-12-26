@@ -20,7 +20,7 @@ import stat
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.atomic_io import (
     atomic_write_json as _core_atomic_write_json,
@@ -531,13 +531,37 @@ def _find_latest_non_proxy_backup(deployer: FileDeployer, target_loader: Path) -
         if _path_key(entry.original_path) != target_key:
             continue
         bak_path = Path(entry.backup_path)
+        if not bak_path.is_file():
+            bak_path = Path(deployer.backup_root) / "files" / bak_path.name  # the portable Hub folder was moved or renamed
         if (
             bak_path.is_file()
             and not is_universal_proxy_dll(bak_path)
             and not is_universal_sideload_dll(bak_path)
         ):
-            return entry
+            return replace(entry, backup_path=str(bak_path))
     return None
+
+
+def _last_proxy_record(game_dir: Path, manifest_path: Path) -> Optional[Dict[str, Any]]:
+    """The newest Light Proxy setup of this game, also if another setup lies on top of it."""
+    record: Any = get_deployment_manifest_entry(game_dir, manifest_path=manifest_path)[0]
+    while isinstance(record, dict) and record.get("mode") != "light_proxy":
+        record = record.get("previous")
+    return record if isinstance(record, dict) else None
+
+
+def _unreadable(paths: Iterable[Optional[Path]]) -> List[str]:
+    """One error for each existing file that cannot be opened. Without its content nobody can tell whose file it is."""
+    errors: List[str] = []
+    for path in paths:
+        if path is None or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as handle:
+                handle.read(1)
+        except OSError as exc:
+            errors.append(f"'{path.name}' is in use or blocked ({exc}). Nothing was changed. Close the game, allow the file in the antivirus, and try again.")
+    return errors
 
 
 def _has_backup_for_path(deployer: FileDeployer, target_path: Path) -> bool:
@@ -734,6 +758,10 @@ def deploy_r1_proxy(
         loader_name = upc_candidate
     else:
         loader_name = uplay_candidate
+        if not (exe_dir / uplay_candidate).exists():  # neither is there: the proxy was removed, so its record has the name
+            record = _last_proxy_record(folder, eff_manifest_path) or {}
+            if any(isinstance(p, dict) and p.get("orig_name") == upc_candidate for p in record.get("renamed_originals") or []):
+                loader_name = upc_candidate
 
     report.proxy_source = proxy_src
     target_loader = exe_dir / loader_name
@@ -787,6 +815,23 @@ def deploy_r1_proxy(
             if on_log:
                 on_log(f"[Proxy Guard] {msg}")
             return report
+
+    sibling = exe_dir / (uplay_candidate if loader_name == upc_candidate else upc_candidate)
+    if (
+        not use_version_sideload
+        and not already_proxy
+        and is_universal_proxy_dll(sibling)
+        and orig_loader.is_file()
+        and not (target_loader.is_file() and compute_sha256(orig_loader) == compute_sha256(target_loader))
+    ):
+        # Both proxies would forward to the same file, so the first one would get the wrong loader.
+        report.errors.append(
+            f"The Light Proxy is already installed for '{sibling.name}' in this folder and keeps the game's loader as "
+            f"'{orig_name}'. Click Rollback Last Setup first, or use ach_core, which can watch both loaders."
+        )
+        if on_log:
+            on_log(f"[Proxy Guard] {report.errors[-1]}")
+        return report
 
     if use_version_sideload:
         report.deployment_mode = "sideload_version_iat"
@@ -855,6 +900,32 @@ def deploy_r1_proxy(
             report.errors.append(f"Failed to deploy '{dst.name}': {res.message}")
             return None
         return res
+
+    def _hub_created(path: Path, *, without_record: bool = True) -> bool:
+        """Whether the last proxy setup created `path`; `without_record` is the answer if there is no record of one."""
+        last = _last_proxy_record(folder, eff_manifest_path)
+        if last is None:
+            return without_record
+        return _path_key(path) in {_path_key(str(created)) for created in last.get("created_files") or []}
+
+    def _restore_preserved(lost: BackupEntry) -> bool:
+        """Put the loader that belongs behind the proxy back from the Hub's backup."""
+        source = Path(lost.backup_path)
+        if is_ali213_emulator_dll(source)[0]:  # it cannot run under another name; a CODEX loader stood here instead
+            fallback = find_compatible_codex_fallback(
+                arch, inspection.exe_report.imported_uplay_functions or (), fallback_root=codex_fallback_dir
+            ) if allow_codex_fallback and not is_r2 else None
+            if fallback is None:
+                report.errors.append(
+                    f"'{orig_name}' is missing, and the backup is an ALI213 loader, which cannot run behind the proxy. "
+                    "Click Rollback Last Setup: it puts that loader back in its place. Then run the setup again."
+                )
+                return False
+            source = fallback[0]
+        if _deploy(source, orig_loader) is None:
+            return False
+        report.warnings.append(f"'{orig_name}' was missing; restored it.")
+        return True
 
     if use_version_sideload:
         already_sideload = is_universal_sideload_dll(version_target)
@@ -994,6 +1065,8 @@ def deploy_r1_proxy(
                 report.warnings.append(
                     f"Updated '{orig_name}' from modified non-proxy '{loader_name}' (previous copy backed up)."
                 )
+            elif not dry_run and _hub_created(orig_loader, without_record=False):
+                report.created_files.append(orig_loader)  # still ours: the store only put the same loader back
     elif already_proxy and orig_loader.is_file():
         report.warnings.append(f"Existing proxy detected; keeping preserved {orig_name}.")
     elif already_proxy:
@@ -1001,9 +1074,12 @@ def deploy_r1_proxy(
         if lost is None:
             report.errors.append(f"'{orig_name}' (the game's original loader) is missing and no backup of it was found.")
             return report
-        if _deploy(Path(lost.backup_path), orig_loader) is None:
+        if not _restore_preserved(lost):
             return report
-        report.warnings.append(f"'{orig_name}' was missing; restored it from the Hub's backup.")
+    elif not target_loader.exists() and not orig_loader.exists():
+        lost = _find_latest_non_proxy_backup(deployer, target_loader)  # the antivirus may have removed both
+        if lost is not None and not _restore_preserved(lost):
+            return report
 
     # C1: Skip overwriting if proxy is already installed with identical SHA-256, and preserve original rollback record
     if already_proxy:
@@ -1032,7 +1108,7 @@ def deploy_r1_proxy(
             prior_bkp = _find_latest_non_proxy_backup(deployer, target_loader)
             if prior_bkp is not None and all(b.backup_id != prior_bkp.backup_id for b in report.backups):
                 report.backups.append(prior_bkp)
-            if orig_loader.is_file() and not _has_backup_for_path(deployer, orig_loader):
+            if orig_loader.is_file() and not _has_backup_for_path(deployer, orig_loader) and _hub_created(orig_loader):
                 if orig_loader not in report.created_files:
                     report.created_files.append(orig_loader)
     else:
@@ -1046,7 +1122,7 @@ def deploy_r1_proxy(
             prior_bkp = _find_latest_non_proxy_backup(deployer, target_loader)
             if prior_bkp is not None:
                 report.backups.append(prior_bkp)
-            if not _has_backup_for_path(deployer, orig_loader):
+            if not _has_backup_for_path(deployer, orig_loader) and _hub_created(orig_loader):
                 report.created_files.append(orig_loader)
             already_proxy = True
 
@@ -1109,6 +1185,26 @@ def deploy_r1_proxy(
     return report
 
 
+def _needs_preserved_loader(target: Path, preserved: Path) -> bool:
+    """True if `target` is our proxy or gone, and `preserved` holds the game's own loader: it may be the last copy."""
+    return (
+        (not target.exists() or is_universal_proxy_dll(target))
+        and preserved.is_file()
+        and not is_universal_proxy_dll(preserved)
+    )
+
+
+def find_installed_proxy(exe_dir: Path, arch: Optional[str]) -> Tuple[Optional[Path], bool]:
+    """`(proxy, complete)`: the Light Proxy in place of a Ubisoft loader, and whether the loader it forwards to is there."""
+    suffix, bits = ("64", "64") if arch == "x64" else ("", "32")
+    for generation in ("r1", "r2"):
+        for prefix in ("uplay", "upc"):
+            proxy = exe_dir / f"{prefix}_{generation}_loader{suffix}.dll"
+            if is_universal_proxy_dll(proxy):
+                return proxy, (exe_dir / f"uplay_{generation}_orig{bits}.dll").is_file()
+    return None, False
+
+
 def _is_foreign_replacement(target: Path) -> bool:
     """True if the Hub's DLL at `target` was replaced from outside (game update, other tool)."""
     return target.is_file() and not (
@@ -1122,7 +1218,9 @@ def rollback_r1_proxy(
     on_log: Optional[LogCallback] = None,
 ) -> List[str]:
     """Restore backed-up original loader and remove proxy-created files."""
-    errors: List[str] = []
+    errors: List[str] = _unreadable([report.target_loader_path, report.orig_loader_path])
+    if errors:
+        return errors
     bkp_root = report.backup_root or (get_writable_data_dir() / "deploy_backups" / "r1_proxy")
     deployer = FileDeployer(
         backup_root=bkp_root,
@@ -1131,8 +1229,14 @@ def rollback_r1_proxy(
     )
 
     target_key = _path_key(report.target_loader_path) if report.target_loader_path else ""
+    is_proxy_setup = report.deployment_mode != "sideload_version_iat"
     restored: Set[str] = set()
+    failed: Dict[str, Tuple[str, str]] = {}  # path -> (error, SHA-256 of the file that belongs there)
+    orig_key = _path_key(report.orig_loader_path) if is_proxy_setup and report.orig_loader_path else ""
     for entry in reversed(report.backups):
+        entry_key = _path_key(entry.original_path)
+        if entry_key in failed or (entry_key == orig_key and target_key in failed):
+            continue  # an older copy must not take the place of the preserved loader, which is needed now
         if target_key and _path_key(entry.original_path) == target_key:
             bak_p = Path(entry.backup_path)
             if is_universal_proxy_dll(bak_p) or is_universal_sideload_dll(bak_p):
@@ -1144,30 +1248,28 @@ def rollback_r1_proxy(
             res = deployer.restore_backup(entry.backup_id, confirmed=True)
             restored.add(_path_key(entry.original_path))
             if res.status != "completed":
-                errors.append(f"Restore failed for {entry.original_path}: {res.message}")
+                failed[entry_key] = (f"Restore failed for {entry.original_path}: {res.message}", entry.sha256)
         except Exception as exc:
-            errors.append(f"Restore error for {entry.original_path} ({entry.backup_id}): {exc}")
+            failed[entry_key] = (f"Restore error for {entry.original_path} ({entry.backup_id}): {exc}", entry.sha256)
 
-    # Defensive fallback: if target_loader is still a proxy DLL, restore from latest non-proxy backup or preserved orig_loader
-    if report.target_loader_path and is_universal_proxy_dll(report.target_loader_path):
-        fallback_bkp = _find_latest_non_proxy_backup(deployer, report.target_loader_path)
+    # Defensive fallback: if target_loader is still a proxy DLL or gone, restore from latest non-proxy backup or preserved orig_loader
+    if report.target_loader_path and (
+        is_universal_proxy_dll(report.target_loader_path)
+        or (is_proxy_setup and report.orig_loader_path and _needs_preserved_loader(report.target_loader_path, report.orig_loader_path))
+    ):
+        fallback_bkp = _find_latest_non_proxy_backup(deployer, report.target_loader_path) if target_key not in failed else None
         if fallback_bkp is not None:
             try:
                 res = deployer.restore_backup(fallback_bkp.backup_id, confirmed=True)
                 if res.status != "completed":
                     errors.append(f"Fallback restore failed for {report.target_loader_path}: {res.message}")
             except Exception as exc:
-                errors.append(f"Fallback restore error for {report.target_loader_path}: {exc}")
-        if (
-            is_universal_proxy_dll(report.target_loader_path)
-            and report.orig_loader_path
-            and report.orig_loader_path.is_file()
-            and not is_universal_proxy_dll(report.orig_loader_path)
-        ):
+                failed[target_key] = (f"Fallback restore error for {report.target_loader_path}: {exc}", fallback_bkp.sha256)
+        if report.orig_loader_path and _needs_preserved_loader(report.target_loader_path, report.orig_loader_path):
             res = deployer.deploy_file(
                 report.orig_loader_path,
                 report.target_loader_path,
-                mode="replace",
+                mode="replace" if report.target_loader_path.exists() else "copy",
                 create_backup=False,
                 verify_hash=True,
                 confirmed=True,
@@ -1175,9 +1277,21 @@ def rollback_r1_proxy(
             if res.status != "completed":
                 errors.append(f"Orig fallback restore failed for {report.target_loader_path}: {res.message}")
         restored.add(target_key)
+        if target_key in failed and report.target_loader_path.is_file() and compute_sha256(report.target_loader_path) == failed[target_key][1]:
+            del failed[target_key]  # the preserved loader is the same file, and it is back in its place
+    errors.extend(message for message, _sha in failed.values())
 
     for created in reversed(report.created_files):
         if _path_key(created) in restored:
+            continue
+        if (
+            is_proxy_setup
+            and report.target_loader_path
+            and report.orig_loader_path
+            and _path_key(created) == _path_key(report.orig_loader_path)
+            and _needs_preserved_loader(report.target_loader_path, created)
+        ):
+            errors.append(f"Kept '{created.name}': it is the only copy of the game's loader.")
             continue
         if created.exists():
             if not _can_safely_unlink_created_file(
@@ -2157,7 +2271,16 @@ def rollback_from_manifest_entry(
         on_log=on_log,
     )
 
+    pairs = [p for p in entry.get("renamed_originals") or [] if isinstance(p, dict)]
+    touched = [Path(str(f)) for f in entry.get("deployed_files") or []]
+    touched += [exe_dir / Path(str(p.get(k) or "")).name for p in pairs for k in ("orig_name", "renamed_name") if p.get(k)]
+    errors.extend(_unreadable(f for f in touched if _resolve_contained_game_path(str(f), game_dir=game_dir, exe_dir=exe_dir)[0] is not None))
+    if errors:
+        return errors
+
     restored: Set[str] = set()
+    failed: Dict[str, Tuple[str, str]] = {}  # path -> (error, SHA-256 of the file that belongs there)
+    last_copies: Set[str] = set()
     raw_backups = entry.get("backups") or []
     for b_dict in reversed(raw_backups):
         if not isinstance(b_dict, dict):
@@ -2213,6 +2336,8 @@ def rollback_from_manifest_entry(
         else:
             bak_check_path = bak_resolved
 
+        if _path_key(safe_orig_p) in failed:
+            continue  # an older copy must not take the place of the newest one
         if mode != "lumaplay" and bak_check_path.is_file() and (
             is_universal_proxy_dll(bak_check_path)
             or is_universal_sideload_dll(bak_check_path)
@@ -2226,11 +2351,11 @@ def rollback_from_manifest_entry(
             res = deployer.restore_backup(bid, dest_override=safe_orig_p, confirmed=True)
             restored.add(_path_key(safe_orig_p))
             if res.status != "completed":
-                errors.append(f"Restore failed for {safe_orig_p}: {res.message}")
+                failed[_path_key(safe_orig_p)] = (f"Restore failed for {safe_orig_p}: {res.message}", str(b_dict.get("sha256") or ""))
         except Exception as exc:
-            errors.append(f"Restore error for {safe_orig_p} ({bid}): {exc}")
+            failed[_path_key(safe_orig_p)] = (f"Restore error for {safe_orig_p} ({bid}): {exc}", str(b_dict.get("sha256") or ""))
 
-    # Defensive restore from renamed_originals if proxy loader is still present on disk
+    # Defensive restore from renamed_originals if the proxy loader is still present on disk, or nothing is
     for pair in entry.get("renamed_originals") or []:
         if not isinstance(pair, dict):
             continue
@@ -2265,11 +2390,11 @@ def rollback_from_manifest_entry(
                 f"Blocked out-of-bounds renamed_originals ({orig_err or ren_err})."
             )
             continue
-        if is_universal_proxy_dll(orig_p) and renamed_p.is_file() and not is_universal_proxy_dll(renamed_p):
+        if _needs_preserved_loader(orig_p, renamed_p):
             res = deployer.deploy_file(
                 renamed_p,
                 orig_p,
-                mode="replace",
+                mode="replace" if orig_p.exists() else "copy",
                 create_backup=False,
                 verify_hash=True,
                 confirmed=True,
@@ -2277,6 +2402,11 @@ def rollback_from_manifest_entry(
             restored.add(_path_key(orig_p))
             if res.status != "completed":
                 errors.append(f"Fallback restore failed for {orig_p}: {res.message}")
+            if _needs_preserved_loader(orig_p, renamed_p):
+                last_copies.add(_path_key(renamed_p))
+            elif _path_key(orig_p) in failed and compute_sha256(orig_p) == failed[_path_key(orig_p)][1]:
+                del failed[_path_key(orig_p)]  # the preserved loader is the same file, and it is back in its place
+    errors.extend(message for message, _sha in failed.values())
 
     manifest_artifacts = entry.get("deployed_artifacts")
     artifact_list = manifest_artifacts if isinstance(manifest_artifacts, list) else []
@@ -2288,6 +2418,9 @@ def rollback_from_manifest_entry(
             _warn_reject(f"Blocked out-of-bounds created_files deletion '{created_raw}': {cp_err}")
             continue
         if _path_key(safe_cp) in restored:
+            continue
+        if _path_key(safe_cp) in last_copies:
+            errors.append(f"Kept '{safe_cp.name}': it is the only copy of the game's loader.")
             continue
         if safe_cp.exists():
             # Safety invariant: never unlink version.dll / dinput8.dll / .asi unless Hub-owned
@@ -2650,6 +2783,20 @@ def _resolve_quick_play_plan_impl(
             cta_text="▶   Anti-Cheat Game (Blocked)",
         )
 
+    installed_proxy, proxy_complete = find_installed_proxy(exe_dir, insp.arch)
+    if installed_proxy is not None and not proxy_complete:
+        return QuickPlayPlan(
+            action="setup_r2_proxy" if "_r2_" in installed_proxy.name.lower() else "setup_r1_proxy",
+            status_line=(
+                "Repair: the game's own loader behind the Light Proxy is missing (often removed by the antivirus) "
+                "-> will restore it from the Hub's backup"
+            ),
+            badge_text="  NEEDS REPAIR  ",
+            badge_tone="amber",
+            cta_text="▶   Repair & Play Now",
+            luma_ready=luma_ready,
+        )
+
     installed_ach = find_installed_ach_core_carrier(exe_dir, bundled_proxy_dir=p_dir)
     ach_core_ready = installed_ach is not None and (exe_dir / "ach_core.ini").is_file()
     if (
@@ -2685,15 +2832,7 @@ def _resolve_quick_play_plan_impl(
             luma_ready=luma_ready,
         )
 
-    loader_candidates = (
-        ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
-        if arch == "x64"
-        else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
-    )
-    proxy_ready = (
-        any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
-        and (exe_dir / "uplay_ach_map.ini").is_file()
-    )
+    proxy_ready = proxy_complete and (exe_dir / "uplay_ach_map.ini").is_file()
     sideload_ready = (
         is_universal_sideload_dll(exe_dir / "version.dll")
         and (exe_dir / "uplay_ach_map.ini").is_file()

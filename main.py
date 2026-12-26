@@ -156,6 +156,7 @@ from core.proxy_deployer import (  # noqa: E402
     is_universal_proxy_dll,
     is_universal_sideload_dll,
     load_deployment_manifest,
+    find_installed_proxy,
     parse_proxy_log,
     QuickPlayLaunch,
     record_deployment_in_manifest,
@@ -3047,14 +3048,9 @@ class UbisoftAchHubGUI:
         # Smart route: 2011 Orbit+R1 games OR folders already using our Light Proxy launch directly!
         if pre_insp.main_exe:
             exe_dir = pre_insp.main_exe.parent
-            loader_candidates = (
-                ("uplay_r1_loader64.dll", "upc_r1_loader64.dll", "uplay_r2_loader64.dll", "upc_r2_loader64.dll")
-                if pre_insp.arch == "x64"
-                else ("uplay_r1_loader.dll", "upc_r1_loader.dll", "uplay_r2_loader.dll", "upc_r2_loader.dll")
-            )
             proxy_installed = (
                 (
-                    any(is_universal_proxy_dll(exe_dir / name) for name in loader_candidates)
+                    find_installed_proxy(exe_dir, pre_insp.arch)[1]
                     or is_universal_sideload_dll(exe_dir / "version.dll")
                 )
                 and (exe_dir / "uplay_ach_map.ini").is_file()

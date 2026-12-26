@@ -470,6 +470,7 @@ _DBG_MODULE_KV_RE = re.compile(r"\bModule=(?P<mod>[^\s|]+)")
 _DBG_SESSION_START_RE = re.compile(r"\b(?:UPLAY_Init|UPLAY_Start|UPLAY_Startup|UPC_Init) called\b")
 _SESSION_START_FUNCTIONS = frozenset({"UPLAY_Init", "UPLAY_Start", "UPLAY_Startup", "UPC_Init"})
 _DBG_SAVED_LATER_RE = re.compile(r"^Saved in the background: (?P<key>\S+)")
+_LOADER_MISSING_RE = re.compile(r"Original loader '([^']+)' reported MISSING")
 _UBISOFT_MODULE_RE = re.compile(r"(?:uplay|upc)_r(?P<gen>[12])", re.IGNORECASE)
 _DBG_UNLOCK_LINE_RE = re.compile(
     r"(?:UPLAY_ACH_EarnAchievement|UPLAY_ACH_Write|UPC_AchievementUnlock)\s*->\s*"
@@ -508,6 +509,7 @@ def parse_uplay_ach_debug_log(
 
     session_text = _extract_last_proxy_session(raw_text) if last_session_only else raw_text
     hooked_seen: List[str] = []
+    saved_later: Dict[str, int] = {}
 
     def _add_module(mod_name: str) -> None:
         clean = mod_name.strip()
@@ -616,10 +618,8 @@ def parse_uplay_ach_debug_log(
             continue
 
         m_later = _DBG_SAVED_LATER_RE.match(body)
-        if m_later:  # what was reported about this achievement before is settled
-            about_key = re.compile(rf"(?<!\w){re.escape(m_later.group('key'))}(?!\w)")
-            summary.errors = [e for e in summary.errors if not about_key.search(e)]
-            summary.warnings = [w for w in summary.warnings if not about_key.search(w)]
+        if m_later:
+            saved_later[m_later.group("key")] = saved_later.get(m_later.group("key"), 0) + 1
             continue
 
         upper_body = body.upper()
@@ -631,6 +631,16 @@ def parse_uplay_ach_debug_log(
             or "HAS NO EXPORT DIRECTORY" in upper_body
         ):
             summary.warnings.append(body)
+
+    for key, saves in saved_later.items():
+        # The line does not say which folder was saved. So the problem is settled only if every folder that failed was
+        # saved later, and none of them holds a file that cannot be saved to at all.
+        about_key = re.compile(rf"(?<!\w){re.escape(key)}(?!\w)")
+        reported = [e for e in summary.errors if about_key.search(e)]
+        lasting = any("is damaged" in e or "nested too deeply" in e for e in reported)
+        if not lasting and saves >= sum("[failed]" in e for e in reported):
+            summary.errors = [e for e in summary.errors if e not in reported]
+            summary.warnings = [w for w in summary.warnings if not about_key.search(w)]
 
     summary.hooked_modules = hooked_seen
     summary.healthy = bool(summary.exists and summary.carrier_dll and not summary.errors)
@@ -664,6 +674,12 @@ def explain_missing_unlocks(summary: AchCoreDebugLogSummary, exe_dir: Path | str
             "The game has not loaded the DLL yet. Start the game's own EXE once, then check again.",
             "Still no log? Then this game does not load a DLL with this name, or the antivirus removed it. "
             "Try another Capture Engine in the settings.",
+        ]
+    lost = next((m for e in summary.errors if (m := _LOADER_MISSING_RE.search(e))), None)
+    if lost:
+        return [
+            f"The proxy could not load the game's own loader '{lost.group(1)}': the file is gone, often because the antivirus "
+            "removed it. Click Setup & Play Now, which restores it from the Hub's backup, and add an exclusion for the game folder.",
         ]
     if summary.captured_unlock_count and summary.errors:
         reason = next((e for e in summary.errors if e.upper().startswith("ERROR:")), summary.errors[0])
@@ -745,6 +761,8 @@ def suggest_next_step(log_path: Path | str, methods: Sequence[str]) -> str:
             continue
         session = parse_uplay_ach_debug_log(text + "\n", last_session_only=False)
         current = _method_of(session, text)
+        if any(_LOADER_MISSING_RE.search(e) for e in session.errors):
+            continue  # the proxy was broken, so this session says nothing about the game
         history.setdefault(current, []).append(session)
 
     def quiet(method: str) -> str:

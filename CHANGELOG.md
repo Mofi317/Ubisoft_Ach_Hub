@@ -9,6 +9,13 @@ All notable changes to **Universal Ubisoft Achievements Hub** are documented in 
 
 ### Fixed
 - **Quick Play ignored a Light Proxy that you had installed yourself** and put `ach_core` on top of it. It now starts the game with the proxy. To go back, click Rollback Last Setup.
+- **Rollback could delete the last copy of the game's own loader** if both the Hub's backup and the Light Proxy were gone, for example after the antivirus removed them. The preserved loader is now put back in its place, and it is never deleted while it is the only copy. If a file is blocked by another program, Rollback changes nothing and says so, and it reports success only if the right loader is back.
+- **A Light Proxy whose original loader is missing was shown as ready.** Quick Play now offers to repair it from the backup, also after the Hub folder was moved and if the antivirus removed the proxy too, and Check Game Log names the missing file instead of telling you to start a new game.
+- **Two games in one folder with different Ubisoft loaders:** a second Light Proxy setup replaced the loader behind the first one. It is refused now, before anything is changed.
+- **The check whether a game accepts the Light Proxy** follows the game's DLLs through all levels, not only the first two.
+- **Rollback after a repeated setup** no longer removes an `uplay_r1_orig64.dll` that was there before the Hub.
+- **Check Game Log** no longer calls an achievement saved if only one of two save folders got it.
+- **`ach_core`:** a save folder that stays blocked no longer keeps the other ones waiting; an achievement that the Hub saved first is no longer reported as lost; an achievement from `[ActionMap]` that could not be saved is in the journal, so the Hub can add it; extremely short loader functions and imports that another tool has redirected are left alone instead of being hooked in an unsafe way.
 
 ## [1.3.2] - 2026-12-26
 

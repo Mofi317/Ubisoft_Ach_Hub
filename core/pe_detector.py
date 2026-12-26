@@ -1802,6 +1802,7 @@ def is_ach_core_binary(
 ACH_CORE_CARRIER_DLLS: Tuple[str, ...] = ("version.dll", "dinput8.dll")
 _CARRIER_SCAN_MAX_LOCAL_DLLS = 16
 _CARRIER_SCAN_MAX_DEPTH = 2
+_SAFETY_SCAN_MAX_LOCAL_DLLS = 256  # a check that decides whether the game still starts looks at every level
 
 
 @dataclass(frozen=True)
@@ -1831,7 +1832,14 @@ def _pe_import_names(pe: ParsedPE) -> List[Tuple[str, str]]:
     return names
 
 
-def _walk_game_modules(main_exe: Path, folder: Path, skip: Iterable[str] = ()) -> Iterator[Tuple[Path, ParsedPE]]:
+def _walk_game_modules(
+    main_exe: Path,
+    folder: Path,
+    skip: Iterable[str] = (),
+    *,
+    max_dlls: int = _SAFETY_SCAN_MAX_LOCAL_DLLS,
+    max_depth: int = _SAFETY_SCAN_MAX_LOCAL_DLLS,
+) -> Iterator[Tuple[Path, ParsedPE]]:
     """The EXE and the DLLs of `folder` that it imports, directly or through each other (same architecture, bounded)."""
     exe_pe = parse_pe(main_exe)
     if not exe_pe.is_pe or exe_pe.is_dll:
@@ -1841,12 +1849,12 @@ def _walk_game_modules(main_exe: Path, folder: Path, skip: Iterable[str] = ()) -
     except OSError:
         local_files = {}
     visited: Set[str] = {name.lower() for name in skip}
-    budget = _CARRIER_SCAN_MAX_LOCAL_DLLS
+    budget = max_dlls
     queue: List[Tuple[Path, ParsedPE, int]] = [(main_exe, exe_pe, 0)]
     while queue:
         path, pe, depth = queue.pop(0)
         yield path, pe
-        if depth >= _CARRIER_SCAN_MAX_DEPTH:
+        if depth >= max_depth:
             continue
         for dll_low, _kind in _pe_import_names(pe):
             local = local_files.get(dll_low)
@@ -1931,7 +1939,9 @@ def analyze_ach_core_carrier_imports(
     carrier_set = set(ACH_CORE_CARRIER_DLLS)
     importers: Dict[str, List[str]] = {}
     scanned: List[str] = []
-    for path, cur_pe in _walk_game_modules(exe, folder, skip=carrier_set):
+    for path, cur_pe in _walk_game_modules(
+        exe, folder, skip=carrier_set, max_dlls=_CARRIER_SCAN_MAX_LOCAL_DLLS, max_depth=_CARRIER_SCAN_MAX_DEPTH
+    ):
         if path != exe:
             scanned.append(path.name)
         for dll_low, kind in _pe_import_names(cur_pe):
